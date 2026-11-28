@@ -199,6 +199,41 @@ traversal. It blocked at least one untraversed input ring in 56 of the 154.
 These cases exercise both the boundary walk and the selection of input
 rings that the walk leaves untraversed.
 
+### Turn classification at rounded endpoints
+
+The same geographic point can be an endpoint for coordinate output and
+a crossing for traversal. In the triangle fixture, the upper contact is
+at the latitude-ordered end of both arcs. The side tests still straddle
+in both directions. Boost uses a source endpoint for the intersection
+coordinate and gives the two arcs opposing union and intersection
+operations. At the lower contact, one arc starts at the other arc's
+interior according to the side tests. Its departure also produces
+opposing operations. In both operand orders, the union operation at each
+contact continues on the A-minus-B ring. Coordinate equality alone loses
+this distinction.
+[Geographic segment relations](https://github.com/boostorg/geometry/blob/boost-1.84.0/include/boost/geometry/strategies/geographic/intersection.hpp)
+[Areal turn classification](https://github.com/boostorg/geometry/blob/boost-1.84.0/include/boost/geometry/algorithms/detail/overlay/get_turn_info.hpp)
+
+An experimental boundary walk used these two kinds of turns on exterior
+rings with distinct contact positions. It matched the triangle's type,
+area, validity, and ordered vertices within `1e-8` degrees in both operand
+orders. On the 400-case reduction sweep it improved symmetric-difference
+matches from 189 to 191, with the existing matches preserved. The 40
+translated symmetric differences and 440 directed differences were
+unchanged. Touches and clustered turns still need classification and
+traversal rules. Of the 154 type or area mismatches explained by the
+Boost replay, 56 have only unclustered touch and start turns. Another
+48 contain at least one cluster. A coincident turn cluster needs a
+separate traversal decision from a single touch.
+
+Pinned MySQL's explicit `ST_Union` of the serialized subtraction results
+agreed with its `ST_SymDifference` on type, validity, and rounded area
+within 1 m² in 342 of 400 observations. That count held for subtraction
+output from either engine. Given the same serialized inputs, the
+experimental walk improved Fsdb's matches against MySQL's explicit union
+from 186 to 188 for each source. The two SQL forms exercise different
+precision paths and need separate reference results.
+
 ### Linux rounding in directed differences
 
 Directed geographic polygon differences on ARM64 and x64 Linux now use

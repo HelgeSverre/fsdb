@@ -3744,7 +3744,9 @@ implementation effort:
    union's turn traversal and ring selection can change the output area
    when the operands are swapped. A [reduced triangle case](torture/findings/2026-11-28-spatial-area.md#triangle-reproduction-and-blocked-rings)
    also needs to exclude a blocked input ring that the final union did
-   not traverse. Recognizing rounded endpoint contacts
+   not traverse. [Turn classification at rounded endpoints](torture/findings/2026-11-28-spatial-area.md#turn-classification-at-rounded-endpoints)
+   distinguishes the coordinate chosen for a contact from the direction
+   of the boundary walk. Recognizing rounded endpoint contacts
    now produces valid results for ten previously rejected explicit unions
    in the sample. Seven of those still differ from MySQL in type or area.
    [Linux rounding in directed differences](torture/findings/2026-11-28-spatial-area.md#linux-rounding-in-directed-differences)
