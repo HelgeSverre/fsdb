@@ -177,10 +177,19 @@ by MySQL still return 1267 in Fsdb.
 When the outer key uses `utf8mb4_bin` and the view key uses
 `utf8mb4_0900_ai_ci`, MySQL can retain a shared lock on a matching row.
 With the equality on the view column, the audited missing interval
-stays free in both engines. An equality directly on the outer key makes
-MySQL lock the existing row even if the join returns zero rows. At
-REPEATABLE READ it protects an interval for an absent outer key too.
-These mixed-collation row locks and explicit gap locks remain open in Fsdb.
+stays free in both engines. An equality directly on the outer key now
+locks the existing row in both engines even if the join returns zero
+rows. At REPEATABLE READ it protects an interval for an absent outer key
+too. Pending inserts of the explicit key also wait and follow the owner's
+commit or rollback in both engines.
+
+The planner keeps each explicit bound on its original side of a mixed
+comparison. A view-side literal such as `'g'` can select a row that stores
+`'G'`. MySQL uses the stored spelling for the binary comparison, waits for
+a pending insert of that spelling, and ignores an insert of the alternate
+spelling. If another transaction changes the stored spelling, the update
+uses the spelling visible after the wait. Fsdb still lacks the associated
+view-driven row lock.
 
 ## Prepared XA and restart
 

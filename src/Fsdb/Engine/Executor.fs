@@ -42197,6 +42197,17 @@ let internal transactionWriteReadClaims
                             let first, second = outerColumns.Value.[left], outerColumns.Value.[right]
                             not (isText first.Type)
                             || (first.Charset = second.Charset && first.Collation = second.Collation))
+                    let comparesAsBinary edge =
+                        joinEdge isKey columnTypes edge
+                        |> Option.exists (fun (left, right) ->
+                            let first, second = outerColumns.Value.[left], outerColumns.Value.[right]
+                            if not (allInner && isText first.Type && first.Charset = second.Charset) then false
+                            else
+                                match first.Collation |> Option.bind Collation.tryFind, second.Collation |> Option.bind Collation.tryFind with
+                                | Some first, Some second ->
+                                    charsetOfCollation first = charsetOfCollation second
+                                    && isBinaryCollation first <> isBinaryCollation second
+                                | _ -> false)
                     let accepts key expression =
                         match Map.tryFind key columnTypes, expression with
                         | Some(TBinary _ | TVarBinary _), LiteralValue(VBytes _ | VBinaryLiteral _)
@@ -42206,12 +42217,15 @@ let internal transactionWriteReadClaims
                         | _ -> false
                     let conditions = update.Joins |> List.collect (_.On >> conjuncts)
                     let edges = qualifiedColumnEqualities conditions
+                    let exactEdges, mixedEdges = List.partition comparable edges
                     let where = optionalConjuncts update.Where
 
                     if edges.Length <> conditions.Length
-                       || not (edges |> List.forall comparable)
+                       || not (mixedEdges |> List.forall comparesAsBinary)
                        || not (where |> List.forall (isJoinPredicateWith accepts)) then Map.empty
-                    else joinBounds isKey (fun _ -> true) columnTypes edges where
+                    // The binary comparison can use each side's own bounds.
+                    // A folded bound cannot identify the other side's spelling.
+                    else joinBounds isKey (fun _ -> true) columnTypes exactEdges where
 
                 let planReads (sources: (string * PhysicalProjection) list) =
                     let written =

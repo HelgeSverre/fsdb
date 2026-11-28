@@ -7154,6 +7154,48 @@ let tests =
                       finally
                           run writer "ROLLBACK" 0UL |> ignore
 
+          testCase "joined-view updates lock explicit keys across mixed collations"
+          <| fun _ ->
+              let run session sql expected =
+                  let next, result = handle session sql
+                  Expect.equal result (Affected expected) sql
+                  next
+
+              let store = Fsdb.Storage.create ()
+              let setup = create 1 store
+              let driverKey = "VARCHAR(12) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"
+              for sql, affected in
+                  [ $"CREATE TABLE parent(id {driverKey} PRIMARY KEY,n INT)", 0UL
+                    $"CREATE TABLE partner(id {driverKey},seq INT,PRIMARY KEY(id,seq))", 0UL
+                    "CREATE TABLE gate(id VARCHAR(12) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,delta INT)", 0UL
+                    "INSERT INTO parent VALUES('G',10)", 1UL
+                    "INSERT INTO partner VALUES('G',20)", 1UL
+                    "INSERT INTO gate VALUES('A',1),('G',2),('g',3)", 3UL
+                    "CREATE VIEW active AS SELECT p.id,p.n,s.seq FROM parent p JOIN partner s ON p.id=s.id", 0UL ] do
+                  run setup sql affected |> ignore
+
+              let contender = run (create 3 store) "SET SESSION innodb_lock_wait_timeout=1" 0UL
+              let probe sql =
+                  let transaction = run contender "START TRANSACTION" 0UL
+                  let transaction, result = handle transaction sql
+                  run transaction "ROLLBACK" 0UL |> ignore
+                  result
+
+              for isolation in [ "READ COMMITTED"; "REPEATABLE READ" ] do
+                  let writer = run (create 2 store) ("SET SESSION TRANSACTION ISOLATION LEVEL " + isolation) 0UL
+                  let writer = run writer "START TRANSACTION" 0UL
+                  let update predicate = "UPDATE active a JOIN gate g ON g.id=a.id SET a.n=a.n+g.delta WHERE " + predicate
+                  let writer = run writer (update "g.id='g'") 0UL
+                  let writer = run writer (update "g.id='B'") 0UL
+                  try
+                      TestSupport.Sql.expectError 1205 (probe "UPDATE gate SET delta=9 WHERE id='g'") "the explicitly probed row waits"
+                      Expect.equal (probe "UPDATE gate SET delta=9 WHERE id='G'") (Affected 1UL) "the other spelling stays unlocked"
+                      let inserted = probe "INSERT INTO gate VALUES('B',0)"
+                      if isolation = "REPEATABLE READ" then TestSupport.Sql.expectError 1205 inserted "the explicit missing key protects its gap"
+                      else Expect.equal inserted (Affected 1UL) "the missing key takes no gap lock"
+                  finally
+                      run writer "ROLLBACK" 0UL |> ignore
+
           testCase "joined-view primary gaps follow savepoints and consistent read views"
           <| fun _ ->
               let run session sql expected =

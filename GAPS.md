@@ -3610,7 +3610,9 @@ implementation effort:
    [unsigned integer keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#unsigned-primary-keys),
    [exact decimal keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#exact-decimal-keys),
    and [binary literals, same-collation text, and typed dates](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#binary-text-and-date-keys)
-   on outer read operands.
+   on outer read operands. An explicit outer key also takes row and gap
+   locks when a binary collation governs the mixed text comparison. A
+   probe driven by the view row's stored spelling remains open.
    [Audited materialized scans](benchmarks/results/2026-11-25-bound-joined-view-update.md#locks-through-materialized-outer-sources)
    retain shared locks according to scan order, early termination, and
    isolation. At REPEATABLE READ and SERIALIZABLE, an absent fully bound
