@@ -3740,6 +3740,8 @@ implementation effort:
    not traverse. Recognizing rounded endpoint contacts
    now produces valid results for ten previously rejected explicit unions
    in the sample. Seven of those still differ from MySQL in type or area.
+   [Linux rounding in directed differences](torture/findings/2026-11-28-spatial-area.md#linux-rounding-in-directed-differences)
+   improves exact boundary coordinates on the audited polygons.
    Shared-edge intersection now follows the source ring and preserves its
    vertices.
    [Clipping-ring start cuts](torture/findings/2026-11-26-geographic-polygon-union.md#clipping-ring-start-cuts)

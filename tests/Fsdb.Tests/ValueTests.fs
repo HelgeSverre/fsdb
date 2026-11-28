@@ -931,6 +931,22 @@ let tests =
                             Expect.equal (List.last ring) start "the ring closes at the crossing"
                         | actual -> failtestf "expected one clipped ring, got %A" actual
 
+                testCase "geographic polygon difference rounds Linux crossings like MySQL"
+                <| fun _ ->
+                    let axis = VString "axis-order=long-lat"
+                    let geometry wkt = call "ST_GeomFromText" [ VString wkt; VInt 4326L; axis ]
+                    let source = geometry "POLYGON((2.6 0.8,4.3 2.1,2.5 1.7,2.6 0.8))"
+                    let clip = geometry "POLYGON((4.2 -0.4,3.6 2.5,0.7 1.2,4.2 -0.4))"
+                    let result = call "ST_Difference" [ source; clip ]
+                    Expect.equal (call "ST_IsValid" [ result ]) (VInt 1L) "the clipped ring is valid"
+
+                    if OperatingSystem.IsLinux()
+                       && (match Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
+                           | Runtime.InteropServices.Architecture.Arm64 | Runtime.InteropServices.Architecture.X64 -> true
+                           | _ -> false) then
+                        let expected = "POLYGON((3.709962863325782 1.9691077543159308,3.767147834832065 1.6928406656768045,4.3 2.1,3.709962863325782 1.9691077543159308))"
+                        Expect.equal (call "ST_AsText" [ result; axis ]) (VString expected) "the crossing has the oracle's exact coordinates"
+
                 testCase "geographic polygon difference orders split rings by their starting crossings"
                 <| fun _ ->
                     let axis = VString "axis-order=long-lat"

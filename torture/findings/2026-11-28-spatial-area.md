@@ -199,6 +199,27 @@ traversal. It blocked at least one untraversed input ring in 56 of the 154.
 These cases exercise both the boundary walk and the selection of input
 rings that the walk leaves untraversed.
 
+### Linux rounding in directed differences
+
+Directed geographic polygon differences on ARM64 and x64 Linux now use
+the uncontracted crossing calculation for their boundary cuts. On both
+architectures, exact ordered WKT matches against pinned MySQL rose from
+87 to 224 of 360 seeded small-polygon cases and from 11 to 56 of 120 cases
+with 18–72 vertices. All cases still match within `1e-8` degrees at each
+vertex, in order.
+
+The reduced regression varies the latitude of one crossing in a triangle
+by one representable step. MySQL 8.4 returns `1.6928406656768045` on both
+Linux architectures. The previous Fsdb calculation returns
+`1.6928406656768047`.
+
+The intermediate subtractions in symmetric difference retain their
+existing crossing calculation. Switching the entire path to uncontracted
+cuts lost one match in the translated quadrilateral replay. Its final
+union still needs turn classification and ring selection. The directed
+change leaves all 440 symmetric-difference observations in the reduction
+and translation replays unchanged on both Linux architectures.
+
 ### Ring starts in geographic differences
 
 MySQL visits pairs of monotone source and clipping sections before it

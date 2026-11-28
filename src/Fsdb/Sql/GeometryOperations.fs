@@ -2573,9 +2573,11 @@ let private supportedGeographicOverlaySegment ((startLatitude, startLongitude), 
     abs startLatitude < 90.0 && abs endLatitude < 90.0
     && not (boostGeoEqual (abs (longitudeDistance startLongitude endLongitude)) 180.0)
 
-let private tryGeographicCrossingPoint mapLongitude referenceSystem first second =
-    tryGeographicSegmentCrossing referenceSystem first second
+let private tryGeographicCrossingPointWith rounding mapLongitude referenceSystem first second =
+    tryGeographicSegmentCrossingWith rounding referenceSystem first second
     |> Option.map (fun (latitude, longitude) -> latitude / mysqlRadians 1.0, mapLongitude longitude / mysqlRadians 1.0)
+
+let private tryGeographicCrossingPoint = tryGeographicCrossingPointWith ContractedCrossing
 
 let private geographicAxisOffset equatorial (firstLatitude, firstLongitude) (secondLatitude, secondLongitude) =
     if equatorial then longitudeDistanceRadians (mysqlRadians firstLongitude) (mysqlRadians secondLongitude)
@@ -3710,7 +3712,7 @@ type private GeographicPolygonFragment =
 let private undirectedGeographicSegment (start, endpoint) =
     min start endpoint, max start endpoint
 
-let private splitGeographicPolygonEdges referenceSystem flattening kind clockwise includePointTurn polygons =
+let private splitGeographicPolygonEdges referenceSystem flattening rounding kind clockwise includePointTurn polygons =
     let pointTurns = ResizeArray()
     let roundedContacts = ResizeArray()
     let edges =
@@ -3764,7 +3766,7 @@ let private splitGeographicPolygonEdges referenceSystem flattening kind clockwis
                             let directed (edge: GeographicPolygonEdge) =
                                 let start, endpoint = edge.Segment
                                 if clockwise edge.Polygon then endpoint, start else start, endpoint
-                            tryGeographicCrossingPoint normalizedLongitudeRadians referenceSystem (directed first) (directed second)
+                            tryGeographicCrossingPointWith rounding normalizedLongitudeRadians referenceSystem (directed first) (directed second)
                             |> Option.toList
                     | shared -> shared
                 first.Cuts.AddRange cuts
@@ -3891,7 +3893,8 @@ let private tryGeographicPolygonUnion referenceSystem polygons =
         let indexedPolygons = List.indexed polygons
         if not (supportsGeographicPolygonOverlay polygons) then None
         else
-            let fragments, _, contacts = splitGeographicPolygonEdges referenceSystem flattening OverlayKind.Union (fun _ -> true) None polygons
+            let fragments, _, contacts =
+                splitGeographicPolygonEdges referenceSystem flattening ContractedCrossing OverlayKind.Union (fun _ -> true) None polygons
             fragments
             |> List.groupBy (_.Segment >> undirectedGeographicSegment)
             |> List.choose (fun (_, coincident) ->
@@ -4195,7 +4198,7 @@ let private walkGeographicRingContacts referenceSystem (start, turns: Set<_>) ri
         let ring = output.[first .. size - 1] |> Array.toList
         List.rev (ring @ [ List.head ring ])
 
-let private tryGeographicPolygonBoundaryOverlay referenceSystem kind srid left right =
+let private tryGeographicPolygonBoundaryOverlay referenceSystem rounding kind srid left right =
     let polygons = prepareGeographicOverlayPolygons referenceSystem (left @ right)
     if not (supportsGeographicPolygonOverlay polygons) then None
     else
@@ -4214,7 +4217,7 @@ let private tryGeographicPolygonBoundaryOverlay referenceSystem kind srid left r
             if intersection then Some(fun a b -> belongsToLeft a <> belongsToLeft b) else None
         let fragments, pointTurns, _ =
             let clockwise index = kind <> OverlayKind.Difference || belongsToLeft index
-            splitGeographicPolygonEdges referenceSystem flattening kind clockwise pointOutput polygons
+            splitGeographicPolygonEdges referenceSystem flattening rounding kind clockwise pointOutput polygons
         let classified =
             fragments
             |> List.groupBy (_.Segment >> undirectedGeographicSegment)
@@ -4354,9 +4357,14 @@ let private tryGeographicPolygonBoundaryOverlay referenceSystem kind srid left r
                 | shapes -> GGeometryCollection(shapes |> List.map (fun shape -> { Srid = srid; Shape = shape })))
 
 let private tryGeographicPolygonOverlay referenceSystem kind srid left right =
-    let overlay operation = tryGeographicPolygonBoundaryOverlay referenceSystem operation srid
-    if kind <> OverlayKind.SymmetricDifference then overlay kind left right
-    else
+    let overlay rounding operation = tryGeographicPolygonBoundaryOverlay referenceSystem rounding operation srid
+    match kind with
+    | OverlayKind.Difference when usesPinnedLinuxGeographicOverlayRounding ->
+        overlay LinuxOverlayCrossing kind left right
+    | OverlayKind.SymmetricDifference ->
+        // Until the final union tracks turns, its fragment-based ring selection
+        // depends on the existing rounding of these intermediate cuts.
+        let overlay = overlay ContractedCrossing
         let subtract source clip =
             overlay OverlayKind.Difference source clip
             |> Option.map (function
@@ -4371,6 +4379,7 @@ let private tryGeographicPolygonOverlay referenceSystem kind srid left right =
         |> Option.bind (tryGeographicPolygonUnion referenceSystem)
         |> Option.map geographicAreaShape
         |> Option.orElseWith (fun () -> overlay kind left right)
+    | _ -> overlay ContractedCrossing kind left right
 
 let private geographicCoveredPoint referenceSystem = function
     | GLineString line -> Some(geographicLineworkCoversPoint referenceSystem [ line ])
