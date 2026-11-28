@@ -236,6 +236,10 @@ let private isUsefulEqualityCardinality tableRows candidateRows =
 let private isUsefulEqualityAccess (plan: EqualityAccessPlan) =
     isUsefulEqualityCardinality plan.TableRowCount plan.CandidateCount
 
+type private CorrelatedEqualityPolicy =
+    | IncludeTransientEquality
+    | MaintainedEqualityOnly
+
 type private IndexAccessPolicy =
     | CostedRead
     | CandidateNarrowing
@@ -976,6 +980,8 @@ type private CteNumericOutput =
       MaterializedBounds: CteNumericRange option
       Nullable: bool }
 
+type private CorrelatedEqualityKey = string * string * string
+
 type private StatementMemo =
     { FromSubqueries: Dictionary<FromItem, Result<ColumnDef list * Value[] list, QueryResult>>
       MaterializedDerivedSources: HashSet<FromItem>
@@ -986,7 +992,8 @@ type private StatementMemo =
       ExpressionSubqueries: Dictionary<SelectStmt, MemoizedSubquery>
       LiteralMemberships: Dictionary<Expr, EqualityMembership option>
       Regexes: Dictionary<Expr, MemoizedRegex>
-      CorrelatedEqualities: Dictionary<string * string * string, Storage.TransientEqualityLookup option>
+      CorrelatedEqualities: Dictionary<CorrelatedEqualityKey, Storage.TransientEqualityLookup option>
+      SparseCorrelatedEqualities: Dictionary<CorrelatedEqualityKey * Value * int64, (RowId * Value[]) list option>
       MaterializedCorrelatedEqualities: Dictionary<FromItem, Dictionary<string list, MaterializedEqualityLookup option>>
       MaterializedCorrelatedIntegerExpressions: Dictionary<FromItem, Dictionary<Expr, MaterializedEqualityLookup option>>
       MaterializedCorrelatedDecimalExpressions: Dictionary<FromItem, Dictionary<Expr, MaterializedEqualityLookup option>>
@@ -1031,7 +1038,8 @@ let private freshStatementMemo () =
       ExpressionSubqueries = Dictionary<SelectStmt, MemoizedSubquery>(HashIdentity.Reference)
       LiteralMemberships = Dictionary<Expr, EqualityMembership option>(HashIdentity.Reference)
       Regexes = Dictionary<Expr, MemoizedRegex>(HashIdentity.Reference)
-      CorrelatedEqualities = Dictionary<string * string * string, Storage.TransientEqualityLookup option>()
+      CorrelatedEqualities = Dictionary()
+      SparseCorrelatedEqualities = Dictionary()
       MaterializedCorrelatedEqualities =
         Dictionary<FromItem, Dictionary<string list, MaterializedEqualityLookup option>>(HashIdentity.Reference)
       MaterializedCorrelatedIntegerExpressions =
@@ -10580,7 +10588,7 @@ and private tryCorrelatedCount (outer: EvalContext) (select: SelectStmt) : Resul
                     Some(Ok(VInt count))
                 | Some lookup -> countRangeCandidates (fun _ -> true) lookup
                 | None ->
-                    tryCorrelatedSourceAccess outer.Store outer.Registry outer.DbName source select.Where (Some outer)
+                    tryCorrelatedSourceAccess IncludeTransientEquality outer.Store outer.Registry outer.DbName source select.Where (Some outer)
                     |> countCandidates (fun _ -> true)
         else
             match select.Projections with
@@ -17918,7 +17926,11 @@ and private runUnlockedSelectStmt
                                 let projectedLookup =
                                     if hasUnavailableIndexes then None
                                     else
-                                        tryCorrelatedSourceLookup store registry dbName fromItem select outer
+                                        let equalityPolicy =
+                                            if indexOrder.IsSome && select.Limit.IsSome && not select.OrderBy.IsEmpty then
+                                                MaintainedEqualityOnly
+                                            else IncludeTransientEquality
+                                        tryCorrelatedSourceLookup equalityPolicy store registry dbName fromItem select outer
                                         |> Option.orElseWith (fun () ->
                                             tryProjectedPhysicalLiteralLookup store registry dbName fromItem select.Where
                                             |> Option.map (fun (columns, rows) -> columns, rows, select))
@@ -17927,7 +17939,15 @@ and private runUnlockedSelectStmt
                                 | Some(columns, rows, planned) -> runArbitrary columns rows None planned
                                 | None ->
                                     match indexOrder with
-                                    | Some plan -> withIndexes [ plan.KeyName ] (fun () -> runArbitrary plan.Columns plan.Rows None { select with OrderBy = [] })
+                                    | Some plan ->
+                                        withIndexes [ plan.KeyName ] (fun () ->
+                                            let rows =
+                                                if hasUnavailableIndexes then plan.Rows
+                                                else
+                                                    trySparseOrderedCorrelatedEquality store registry dbName tref select outer plan
+                                                    |> Option.map Seq.ofList
+                                                    |> Option.defaultValue plan.Rows
+                                            runArbitrary plan.Columns rows None { select with OrderBy = [] })
                                     | None ->
                                         let fullScanIndex () =
                                             restrictedTable
@@ -17970,7 +17990,7 @@ and private runUnlockedSelectStmt
                 runArbitrary columns rows None (if ordered then { select with OrderBy = [] } else select)
             | None ->
                 let projectedLookup =
-                    tryCorrelatedSourceLookup store registry dbName fromItem select outer
+                    tryCorrelatedSourceLookup IncludeTransientEquality store registry dbName fromItem select outer
                     |> Option.orElseWith (fun () ->
                         tryProjectedPhysicalLiteralLookup store registry dbName fromItem select.Where
                         |> Option.map (fun (columns, rows) -> columns, rows, select))
@@ -19246,7 +19266,81 @@ and private correlatedFunctionalRangeBounds
 
     functionalRangeLookupBounds indexed (tryCorrelatedProbeValue source context) whereExpr
 
+and private correlatedEqualityKey (tableDb: string) (tableName: string) (column: string) : CorrelatedEqualityKey =
+    tableDb.ToLowerInvariant(), tableName.ToLowerInvariant(), column.ToLowerInvariant()
+
+and private transientCorrelatedEquality store tableDb tableName column =
+    getMemoized (currentStatementMemo ()).CorrelatedEqualities (correlatedEqualityKey tableDb tableName column) (fun () ->
+        Storage.tryBuildTransientEqualityLookup store tableDb tableName column)
+
+and private trySparseOrderedCorrelatedEquality store registry dbName (tref: TableRef) (select: SelectStmt) outer (plan: IndexOrderPlan) =
+    match outer, select.Limit with
+    | Some context, Some limit when not select.OrderBy.IsEmpty && not (hasZeroRowLimit select) ->
+        physicalFastPathTable store dbName tref
+        |> Option.filter (fun table -> table.RowsArray.Count = plan.EstimatedRows && not (QueryPlanner.preferScanForSmallSecondaryRead plan.EstimatedRows))
+        |> Option.bind (fun table ->
+            let qualifier = tref.Alias |> Option.defaultValue tref.Table
+            let source = correlatedProbeSource qualifier table.Columns
+            let innerColumn = tryCorrelatedInnerColumn source
+            let innerDefinition name = table.Columns |> List.tryFind (fun definition -> equalsIgnoreCase definition.Name name)
+            let isIntegerColumn = Option.exists (_.Type >> isExactIntegerIndexType)
+            let tableDb = tref.Database |> Option.defaultValue dbName
+            let demand = int64 (rowCount limit) + int64 (select.Offset |> Option.map rowCount |> Option.defaultValue 0)
+            let rec exactInteger = function
+                | Lit(VInt _ | VUInt _ | VNull) -> true
+                | BinOp((Add | Sub), left, right) -> exactInteger left && exactInteger right
+                | Neg value -> exactInteger value
+                | (Col _ | QualifiedCol _) as expression ->
+                    let definition =
+                        match innerColumn expression with
+                        | Some name -> innerDefinition name
+                        | None -> tryColumnDefForExpr context expression
+                    isIntegerColumn definition
+                | _ -> false
+
+            let isExactIntegerComparison = function
+                | BinOp((Eq | Neq | Lt | Lte | Gt | Gte), left, right) -> exactInteger left && exactInteger right
+                | _ -> false
+
+            let simpleBound expression =
+                match expression with
+                | LiteralValue((VInt _ | VUInt _) as value) -> Some value
+                | Col _ | QualifiedCol _ ->
+                    tryCorrelatedOuterValue source context expression
+                    |> Option.filter (function VInt _ | VUInt _ -> true | _ -> false)
+                | _ -> None
+
+            let sparseBucket equality =
+                tryEqualityPredicate innerColumn simpleBound equality
+                |> Option.filter (fun (column, _) -> innerDefinition column |> isIntegerColumn)
+                |> Option.bind (fun (column, value) ->
+                    let key = correlatedEqualityKey tableDb tref.Table column, value, demand
+                    getMemoized (currentStatementMemo ()).SparseCorrelatedEqualities key (fun () ->
+                        transientCorrelatedEquality store tableDb tref.Table column
+                        |> Option.bind (fun lookup -> lookup.FindRows value)
+                        |> Option.filter (fun rows ->
+                            let count = rows.Length
+                            let estimatedScan = min (int64 plan.EstimatedRows) (demand * int64 plan.EstimatedRows / int64 (max 1 count))
+                            QueryPlanner.shouldSortRangeBeforeIndexOrder (int estimatedScan) count)))
+
+            // MySQL can apply an exact equality before the other integer comparisons.
+            // Keep effectful predicates in their original evaluation order.
+            let rec findSparseBucket = function
+                | (BinOp(Eq, _, _) as equality) :: rest ->
+                    sparseBucket equality
+                    |> Option.orElseWith (fun () ->
+                        if isExactIntegerComparison equality then findSparseBucket rest else None)
+                | expression :: rest when isExactIntegerComparison expression -> findSparseBucket rest
+                | _ -> None
+
+            let sparse = optionalConjuncts select.Where |> findSparseBucket
+            Option.map2 (fun terms rows -> storageOrderTerms terms, rows) (indexOrderTerms registry tref select) sparse
+            |> Option.bind (fun (terms, rows) ->
+                Storage.trySortIndexCandidatesInTableWith (equalsIgnoreCase plan.KeyName) table terms rows))
+    | _ -> None
+
 and private tryCorrelatedEqualityLookup
+    equalityPolicy
     (store: Store)
     (registry: Registry)
     (dbName: string)
@@ -19260,9 +19354,6 @@ and private tryCorrelatedEqualityLookup
     let restrictsIndexes = hints |> List.exists (fun hint -> hint.Kind = UseIndex || hint.Kind = ForceIndex)
 
     let transientLookup (tableDb: string) (column: string) (value: Value) =
-        let key = tableDb.ToLowerInvariant(), tref.Table.ToLowerInvariant(), column.ToLowerInvariant()
-        let lookups = (currentStatementMemo ()).CorrelatedEqualities
-
         let hasStringBetween =
             whereExpr |> optionalConjuncts |> List.exists (function
                 | Between(_, LiteralValue(VString _), _)
@@ -19288,7 +19379,7 @@ and private tryCorrelatedEqualityLookup
 
         if restrictsIndexes || diagnosticRange then None
         else
-            getMemoized lookups key (fun () -> Storage.tryBuildTransientEqualityLookup store tableDb tref.Table column)
+            transientCorrelatedEquality store tableDb tref.Table column
             |> Option.bind (fun lookup ->
                 lookup.FindRows value
                 |> Option.map (fun rows -> lookup.TableColumns, rows))
@@ -19309,9 +19400,12 @@ and private tryCorrelatedEqualityLookup
                     |> List.tryFind (fun index -> allowed index.Name)
                     |> Option.bind (fun index -> Storage.tryEqualityLookupForIndex store table index [ value ])
                     |> Option.map (fun rows -> table.Columns, rows)
-                    |> Option.orElseWith (fun () -> transientLookup tableDb column value)))))
+                    |> Option.orElseWith (fun () ->
+                        if equalityPolicy = IncludeTransientEquality then transientLookup tableDb column value
+                        else None)))))
 
 and private tryCorrelatedEqualityUnionLookup
+    equalityPolicy
     (store: Store)
     (registry: Registry)
     (dbName: string)
@@ -19333,7 +19427,7 @@ and private tryCorrelatedEqualityUnionLookup
     tryCompleteOrCandidates
         whereExpr
         (fun _ _ -> false)
-        (fun branch -> tryCorrelatedEqualityLookup store registry dbName tref (Some branch) outer)
+        (fun branch -> tryCorrelatedEqualityLookup equalityPolicy store registry dbName tref (Some branch) outer)
         merge
         (snd >> List.length)
 
@@ -21470,6 +21564,7 @@ and private tryMaterializedCorrelatedLookup
     | _ -> None
 
 and private tryCorrelatedSourceAccess
+    equalityPolicy
     (store: Store)
     (registry: Registry)
     (dbName: string)
@@ -21659,7 +21754,7 @@ and private tryCorrelatedSourceAccess
         (if hasRangePredicate then rangePreferredToEstimatedRef table else None)
         |> Option.orElseWith (fun () ->
             let equality =
-                tryCorrelatedEqualityLookup store registry dbName table whereExpr outer
+                tryCorrelatedEqualityLookup equalityPolicy store registry dbName table whereExpr outer
                 |> Option.map (fun (columns, rows) ->
                     { SourceColumns = columns; SourceRows = rows |> List.map snd; RangeAccesses = [] })
 
@@ -21668,7 +21763,7 @@ and private tryCorrelatedSourceAccess
                 // A pair is cheaper to filter than to probe through every other eligible index.
                 | Some candidate when candidate.SourceRows.Length <= 2 -> equality
                 | _ ->
-                    let equalityUnion = rowsOnly (tryCorrelatedEqualityUnionLookup store registry dbName table whereExpr outer)
+                    let equalityUnion = rowsOnly (tryCorrelatedEqualityUnionLookup equalityPolicy store registry dbName table whereExpr outer)
                     let projectedUnion =
                         if hasRangePredicate || equalityUnion.IsNone then
                             rowsOnly (tryProjectedPhysicalCorrelatedUnionLookup store registry dbName source whereExpr outer)
@@ -21830,13 +21925,13 @@ and private tryPlanCorrelatedAggregateRange registry source (select: SelectStmt)
             else None)
     | _ -> None
 
-and private tryCorrelatedSourceLookup store registry dbName source select outer =
+and private tryCorrelatedSourceLookup equalityPolicy store registry dbName source select outer =
     tryPlanCorrelatedAggregateRange registry source select outer
     |> Option.map (fun range ->
         { SourceColumns = range.Lookup.Columns
           SourceRows = Seq.toList range.Lookup.Rows
           RangeAccesses = [] })
-    |> Option.orElseWith (fun () -> tryCorrelatedSourceAccess store registry dbName source select.Where outer)
+    |> Option.orElseWith (fun () -> tryCorrelatedSourceAccess equalityPolicy store registry dbName source select.Where outer)
     |> Option.map (fun candidate ->
         candidate.SourceColumns, candidate.SourceRows, prepareCorrelatedRangeSelect select candidate)
 

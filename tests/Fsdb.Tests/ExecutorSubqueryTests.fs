@@ -157,6 +157,39 @@ let tests =
                   Expect.stringContains analyzed "Ordered index lookup on e using edge" "the observed lookup uses the leading key"
               | other -> failtestf "expected an analyzed plan, got %A" other
 
+          testCase "correlated top-N keeps index order with an unindexed equality filter"
+          <| fun _ ->
+              let store = newStore ()
+              for sql in
+                  [ "CREATE TABLE requests(id INT PRIMARY KEY, cutoff INT)"
+                    "INSERT INTO requests VALUES (1,0),(2,NULL)"
+                    "CREATE TABLE events(id INT PRIMARY KEY, stamp BIGINT, state INT, KEY edge(stamp DESC,id))"
+                    "INSERT INTO events VALUES (1,-9223372036854775808,1),(2,10,1),(3,9,0),(4,8,1),(5,7,1)" ] do
+                  TestSupport.Sql.expectOk (runDefault store sql) sql
+
+              let query hint outer =
+                  "SELECT o.id,(SELECT e.id FROM events e " + hint
+                  + " WHERE e.state=1 AND o.cutoff<=e.stamp-1 ORDER BY e.stamp DESC,e.id LIMIT 1 OFFSET 1) AS chosen "
+                  + "FROM requests o " + outer
+              let expected = ResultSet([ "id"; "chosen" ], [ [ Some "1"; Some "4" ] ])
+              Expect.equal (runDefault store (query "" "WHERE o.id=1")) expected "ordered access reaches LIMIT before the overflowing row"
+              Expect.equal (runDefault store (query "FORCE INDEX (edge)" "WHERE o.id=1")) expected "the forced ordered read agrees"
+              Expect.equal (runDefault store (query "" "ORDER BY o.id"))
+                  (ResultSet([ "id"; "chosen" ], [ [ Some "1"; Some "4" ]; [ Some "2"; None ] ])) "each request keeps its own cutoff"
+              TestSupport.Sql.expectError 1690 (runDefault store (query "IGNORE INDEX (edge)" "WHERE o.id=1"))
+                  "an unordered read still evaluates the overflowing row"
+
+              let filler = [ 100..199 ] |> List.map (fun id -> $"({id},{id},0)") |> String.concat ","
+              TestSupport.Sql.expectOk (runDefault store ("INSERT INTO events VALUES " + filler)) "make the equality selective"
+              let result, rows = withExaminedRows (fun () -> runDefault store (query "" "WHERE o.id=1"))
+              Expect.equal result expected "the sparse candidates keep the index order"
+              Expect.isLessThan rows 30L "the sparse lookup avoids reading the leading nonmatches"
+              let ascending = (query "" "WHERE o.id=1").Replace("e.stamp DESC,e.id", "e.stamp,e.id DESC")
+              TestSupport.Sql.expectError 1690 (runDefault store ascending) "backward traversal encounters the overflowing row first"
+              TestSupport.Sql.expectOk (runDefault store "UPDATE events SET state=0 WHERE id=1") "put the overflowing row outside the equality bucket"
+              let lateGuard = ascending.Replace("e.state=1 AND o.cutoff<=e.stamp-1", "o.cutoff<=e.stamp-1 AND e.state=1")
+              Expect.equal (runDefault store lateGuard) expected "MySQL can apply an exact equality before another integer comparison"
+
           testCase "correlated top-N seeks exact decimal keys before applying its limit"
           <| fun _ ->
               let store = newStore ()

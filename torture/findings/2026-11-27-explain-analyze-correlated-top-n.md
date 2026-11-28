@@ -227,3 +227,26 @@ with the index ignored. In the larger seeded query, non-NULL cutoffs can
 still reach the overflowing row where MySQL stops at LIMIT. `FORCE INDEX
 (edge)` preserves the ordered read in that fixture and returns the same
 rows as MySQL.
+
+### Transient equality with ordered LIMIT
+
+An unindexed equality such as `e.state = 1` could build a transient key
+map and send its rows to filesort. On the audited correlated query that
+evaluated an overflowing subtraction beyond the requested slice. Fsdb
+now keeps the maintained index order when it can serve the bounded read.
+For a sparse exact integer equality it can sort the matching subset by
+the stored index key, including its tie-break and traversal direction,
+and apply the remaining predicates lazily.
+
+In the reduced MySQL fixture, both the automatic and forced ordered reads
+return the second qualifying row. Ignoring the index still raises 1690
+on the unordered read. The seeded 300-query replay now matches MySQL.
+The 42-case guard comparison agrees in 41 cases, including late integer
+equalities, backward traversal, and named-index hints. The existing
+forced-index difference with a NULL outer equality key remains.
+
+With 10,000 events and 50 requests, the median in-memory query time fell
+from 236.46 ms to 12.20 ms when one third of the events passed the equality.
+With four matching events it was 12.44 ms before and 11.46 ms after. Both
+native macOS Release builds returned the same rows in seven alternating
+query pairs after three warm-up queries each.

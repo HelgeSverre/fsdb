@@ -201,6 +201,11 @@ let private compareIndexedKeys
         | _ -> invalidArg "left" "Index values, collations, and directions must have matching widths"
     walk 0 collations directions left right
 
+let inline private compareIndexedRows collations directions left (leftId: RowId) right (rightId: RowId) =
+    match compareIndexedKeys collations directions left right with
+    | 0 -> Operators.compare leftId rightId
+    | comparison -> comparison
+
 [<CustomEquality; CustomComparison>]
 type SecondaryOrderEntry = private { CollationNames: string option list; Directions: Direction list; Values: Value list; RowId: RowId } with
 
@@ -223,9 +228,7 @@ type SecondaryOrderEntry = private { CollationNames: string option list; Directi
                 | 0 ->
                     match Operators.compare this.Directions other.Directions with
                     | 0 ->
-                        match compareIndexedKeys this.CollationNames this.Directions this.Values other.Values with
-                        | 0 -> Operators.compare this.RowId other.RowId
-                        | comparison -> comparison
+                        compareIndexedRows this.CollationNames this.Directions this.Values this.RowId other.Values other.RowId
                     | comparison -> comparison
                 | comparison -> comparison
             | _ -> invalidArg "other" "SecondaryOrderEntry expected"
@@ -8662,12 +8665,15 @@ let internal isExactTemporalIndexBound columnType value =
     | TTime _, VTime _ -> true
     | _ -> false
 
-let internal tryOrderedIndexNameWith allowed (table: Table) terms =
+let private tryMaintainedOrderTraversal allowed (table: Table) terms =
     terms
     |> traverse (fun term -> resolveColumn table.Columns term.OrderedColumnName)
     |> Result.toOption
     |> Option.bind (tryOrderedKeyTraversal allowed table terms)
     |> Option.filter (fun (group, _) -> Map.containsKey group.Name table.SecondaryOrder)
+
+let internal tryOrderedIndexNameWith allowed table terms =
+    tryMaintainedOrderTraversal allowed table terms
     |> Option.map (fun (group, _) -> group.Name)
 
 let private tryOrderedIndexWithPrefixUsing
@@ -8950,6 +8956,22 @@ let tryOrderedIndexLookup store dbName tableName terms =
 let internal tryOrderedIndexRowIdsInTableWith allowed store table terms =
     tryOrderedIndexSliceWithPrefix allowed store (Some table) terms [] None None
     |> Option.map (fun (_, slice, traversal) -> orderedEntries traversal slice |> Seq.map _.RowId)
+
+let internal trySortIndexCandidatesInTableWith allowed table terms rows =
+    tryMaintainedOrderTraversal allowed table terms
+    |> Option.map (fun (group, traversal) ->
+        let collations = group.Indices |> List.map (fun index -> table.Columns.[index].Collation)
+        let compareRows (left, leftId) (right, rightId) =
+            compareIndexedRows collations group.Directions left leftId right rightId
+        let compareKeys =
+            match traversal with
+            | Forward -> compareRows
+            | Backward -> fun left right -> compareRows right left
+        withoutIndexExpressionDiagnostics (fun () ->
+            rows
+            |> List.map (fun (rowId, row) -> (indexValues table.Columns group row, rowId), row)
+            |> List.sortWith (fun (left, _) (right, _) -> compareKeys left right)
+            |> List.map snd))
 
 let internal tryOrderedIndexPrefixLookupWith
     (allowed: string -> bool)
