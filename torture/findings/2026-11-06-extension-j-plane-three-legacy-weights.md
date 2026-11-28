@@ -66,7 +66,10 @@ uv run --with pymysql python torture/scripts/ngram-multicol-oracle.py --legacy-r
 The same 4,304-position index under `utf8mb4_unicode_520_ci` also matches
 25,824 searches at each of token sizes 1 and 3. Membership and relevance
 agree in natural, Boolean, and query expansion modes at both sizes.
+The `utf8mb4_unicode_ci` trigram run also matches all 25,824 searches
+against native MySQL 8.4.11.
 
 ```sh
 uv run --with pymysql python torture/scripts/ngram-multicol-oracle.py --legacy-range 323B0:33480 --all-range-scalars --collation utf8mb4_unicode_520_ci 1 3
+uv run --with pymysql python torture/scripts/ngram-multicol-oracle.py --legacy-range 323B0:33480 --all-range-scalars --collation utf8mb4_unicode_ci 3
 ```
