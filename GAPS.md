@@ -3735,7 +3735,9 @@ implementation effort:
    [symmetric difference lobes](torture/findings/2026-11-28-spatial-area.md#where-symmetric-difference-diverges).
    The two subtractions agree within 1 m² in the audited pairs. The final
    union's turn traversal and ring selection can change the output area
-   when the operands are swapped. Recognizing rounded endpoint contacts
+   when the operands are swapped. A [reduced triangle case](torture/findings/2026-11-28-spatial-area.md#triangle-reproduction-and-blocked-rings)
+   also needs to exclude a blocked input ring that the final union did
+   not traverse. Recognizing rounded endpoint contacts
    now produces valid results for ten previously rejected explicit unions
    in the sample. Seven of those still differ from MySQL in type or area.
    Shared-edge intersection now follows the source ring and preserves its

@@ -162,6 +162,43 @@ from traversal and kept neither input ring. In 18 of those 28 cases the
 returned type and rounded area matched one of the directed differences.
 The other ten require reconstructing the traversed boundary.
 
+### Triangle reproduction and blocked rings
+
+The [triangle fixture](2026-11-28-geographic-symmetric-difference.sql)
+reproduces the discrepancy in both operand orders using three vertices per
+input and one decimal place. Both engines return valid polygons from each
+directed subtraction, with rounded areas of 33,327,316,996 and 31,109,677,775
+m². For symmetric difference and the explicit union of the subtractions,
+MySQL returns one valid polygon of 33,327,316,996 m². Fsdb returns a valid
+multipolygon of 64,436,994,771 m². The explicit union still diverges when
+both engines import either pair of intermediate WKB polygons, using SRID
+4326 and longitude-latitude axis order.
+
+In an ARM64 Linux Boost 1.84 trace with floating-point contraction disabled,
+the union walk follows the A-minus-B boundary in both operand orders.
+The ring from B minus A is untraversed. Its turns are
+classified as intersection operations, which make it ineligible for union
+ring selection in this case. The equatorial quadrilaterals above also
+exercise the separate case where both input rings were traversed.
+[Boost ring eligibility](https://github.com/boostorg/geometry/blob/boost-1.84.0/include/boost/geometry/algorithms/detail/overlay/overlay.hpp)
+
+The reduction replay combined the original quadrilaterals and their
+single-vertex deletions at 12, 8, 6, 4, 3, 2, 1, and 0 decimal places,
+yielding 200 pairs.
+Fsdb matched the pinned MySQL image on type, rounded area, and validity
+for all 400 directed subtractions and 189 of 400 symmetric differences.
+Using the direct symmetric-difference boundary matched 128. Keeping the
+subtract-then-union path but disabling rounded endpoint contacts matched
+151. Routing the final union through the general boundary overlay matched
+159, with two gains and 32 losses.
+
+The instrumented Boost replay agreed with MySQL's type and area within
+1 m² in 362 of the 400 symmetric differences. In the 154 of those cases
+where Fsdb differed on type or area, Boost kept only rings produced by
+traversal. It blocked at least one untraversed input ring in 56 of the 154.
+These cases exercise both the boundary walk and the selection of input
+rings that the walk leaves untraversed.
+
 ### Ring starts in geographic differences
 
 MySQL visits pairs of monotone source and clipping sections before it
