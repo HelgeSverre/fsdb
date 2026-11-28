@@ -159,6 +159,29 @@ On the 10,000-event, 50-request fixture, `EXPLAIN ANALYZE` changed from
 seven alternating query pairs was 32.86 ms before and 12.57 ms after.
 Both Release builds ran in memory with three warm-up queries each.
 
+### Leading signed-integer ranges
+
+With `edge(stamp DESC,id)`, a correlated cutoff can now seek on `stamp`
+without an equality prefix. The planner accepts direct comparisons,
+`BETWEEN`, and bounded signed offsets on either side. A NULL comparison
+rejects the slice before any rows are read. The original SQL still
+filters rows before OFFSET and LIMIT.
+
+On the 10,000-event, 50-request fixture, `EXPLAIN ANALYZE` now reports
+two inner rows per request on `edge`. All 50 results matched between
+Release builds. On native macOS, in memory, the median over seven
+alternating query pairs fell from 262.16 ms to 3.41 ms after three
+warm-up queries per build.
+
+The pinned MySQL 8.4.11 comparison matched all 74 targeted observations,
+including derived and lateral reads. In 300 seeded comparisons, both
+Fsdb revisions matched 299. The remaining case uses a subtraction that
+can overflow. MySQL's ordered read stops at LIMIT before reaching the
+overflowing row. When the cutoff is NULL on the left, MySQL skips the
+subtraction even in the ignored-index scan. Both Fsdb revisions evaluate
+that right operand and return error 1690. Reversing the comparison, or
+scanning with a non-NULL cutoff, produces 1690 in both engines.
+
 ### Signed BIGINT overflow and empty reads
 
 SQL addition and subtraction over signed BIGINT now raise error 1690

@@ -130,6 +130,33 @@ let tests =
               | Err(1690, _) -> ()
               | result -> failtestf "expected signed overflow from the original predicate, got %A" result
 
+          testCase "correlated top-N seeks on a leading signed integer range"
+          <| fun _ ->
+              let store = newStore ()
+              seedOrderedTenantEvents store
+              TestSupport.Sql.expectOk (runDefault store "ALTER TABLE events ADD KEY edge(stamp DESC,id)") "leading index"
+              TestSupport.Sql.expectOk (runDefault store "INSERT INTO requests VALUES (5,1,NULL)") "nullable outer bound"
+
+              let query predicate hint =
+                  "SELECT o.id,(SELECT e.id FROM events e " + hint
+                  + " WHERE " + predicate + " ORDER BY e.stamp DESC,e.id LIMIT 1 OFFSET 1) AS chosen FROM requests o ORDER BY o.id"
+              let check predicate expected =
+                  let result, rows = withExaminedRows (fun () -> runDefault store (query predicate ""))
+                  let expected =
+                      (expected |> List.mapi (fun index id -> [ Some(string (index + 1)); Some(string id) ]))
+                      @ [ [ Some "5"; None ] ]
+                  Expect.equal result (ResultSet([ "id"; "chosen" ], expected)) "the slice matches pinned MySQL"
+                  Expect.equal (runDefault store (query predicate "IGNORE INDEX (edge)")) result "the scan agrees"
+                  Expect.isLessThan rows 30L "each loop seeks directly to the cutoff"
+              check "e.stamp<=o.cutoff" [ 194; 144; 199; 199 ]
+              check "e.stamp+1<=o.cutoff" [ 193; 143; 199; 199 ]
+              check "e.stamp BETWEEN o.cutoff-9 AND o.cutoff" [ 194; 144; 199; 199 ]
+              match runDefault store ("EXPLAIN ANALYZE " + query "e.stamp<=o.cutoff" "") with
+              | ResultSet(_, rows) ->
+                  let analyzed = rows |> List.choose (List.tryHead >> Option.flatten) |> String.concat "\n"
+                  Expect.stringContains analyzed "Ordered index lookup on e using edge" "the observed lookup uses the leading key"
+              | other -> failtestf "expected an analyzed plan, got %A" other
+
           testCase "correlated top-N seeks exact decimal keys before applying its limit"
           <| fun _ ->
               let store = newStore ()

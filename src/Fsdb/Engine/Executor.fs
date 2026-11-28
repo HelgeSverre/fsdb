@@ -553,12 +553,12 @@ type private CorrelatedTopOrderPlan =
       Terms: IndexOrderTerm list option
       Pins: PointEquality list
       References: (string * Expr) list
-      LeadingTimestampRange: bool
+      LeadingCorrelatedRange: bool
       Projection: (PhysicalProjection * (Value[] -> bool) list) option }
 
 type private OrderedRangeBounds =
     | StoredBounds
-    | CorrelatedBounds of leadingTimestampRange: bool
+    | CorrelatedBounds of leadingCorrelatedRange: bool
 
 let private projectionFilterColumn (projection: PhysicalProjection) index =
     let column = projection.PhysicalOutputs.[index]
@@ -4447,7 +4447,7 @@ type private CorrelatedTopOrderBindings =
       Predicate: Expr
       Terms: IndexOrderTerm list option
       Pins: (PointEquality * Expr option) list
-      LeadingTimestampRange: bool }
+      LeadingCorrelatedRange: bool }
 
 type private JoinEvaluationScope =
     { QueryOuter: EvalContext option
@@ -22763,7 +22763,7 @@ and private bindCorrelatedTopOrder registry (tref: TableRef) columns canSeekNull
                     |> Option.filter (function VInt _ | VNull -> true | _ -> false)
                 else None
 
-            let tryShiftedRange expression =
+            let trySignedRange expression =
                 let rec affineKey expression =
                     let shift operator indexed constant constantFirst =
                         match trySignedIntegerConstant constant with
@@ -22788,20 +22788,20 @@ and private bindCorrelatedTopOrder registry (tref: TableRef) columns canSeekNull
                         |> Option.map (fun bounds -> expression, 1I, 0I, bounds)
                     | _ -> None
 
-                let shiftedKey = function
-                    | BinOp((Add | Sub), _, _) as key -> affineKey key
-                    | _ -> None
                 let bound = function
-                    | LiteralValue VNull -> Some VNull
+                    | LiteralValue VNull -> Some(VNull, false)
                     | expression ->
                         match trySignedIntegerConstant expression with
-                        | Some value -> Some(VInt(int64 value))
-                        | None -> tryBoundedOuterInteger expression
+                        | Some value -> Some(VInt(int64 value), false)
+                        | None -> tryBoundedOuterInteger expression |> Option.map (fun value -> value, true)
+
+                let indexed key =
+                    affineKey key |> Option.map (fun ((column, _, _, _) as affine) -> affine, key <> column)
 
                 // Translate only the index predicate. Execution still evaluates the original SQL.
-                let translate (range: RangeLookupBounds<_, Value>) =
-                    let column, coefficient, offset, _ = range.Column
-                    let cut isLower (value, inclusive) =
+                let translate (range: RangeLookupBounds<_, Value * bool>) =
+                    let (column, coefficient, offset, _), _ = range.Column
+                    let cut isLower ((value, _), inclusive) =
                         let value =
                             match value with
                             | VInt integer ->
@@ -22817,7 +22817,18 @@ and private bindCorrelatedTopOrder registry (tref: TableRef) columns canSeekNull
                         BinOp(operator, column, Lit value)
                     [ Option.map (cut true) range.Lower; Option.map (cut false) range.Upper ] |> List.choose id
 
-                rangePredicatesFor shiftedKey bound expression |> List.collect translate |> combineConjuncts
+                match rangePredicatesFor indexed bound expression with
+                | [] -> None
+                | first :: _ as ranges ->
+                    let (column, _, _, _), shifted = first.Column
+                    let correlated =
+                        ranges |> List.exists (fun range -> Option.exists (fst >> snd) range.Lower || Option.exists (fst >> snd) range.Upper)
+                    if shifted || correlated then
+                        ranges |> List.collect translate |> combineConjuncts
+                        |> Option.map (fun predicate ->
+                            let correlatedColumn = if correlated then tryCorrelatedInnerColumn source column else None
+                            predicate, correlatedColumn)
+                    else None
 
             let hasCorrelatedTimestampRange columnName =
                 let timestampColumn expression =
@@ -22900,10 +22911,11 @@ and private bindCorrelatedTopOrder registry (tref: TableRef) columns canSeekNull
 
             let bindClause expression =
                 let pin = tryPrefixPin expression
-                match pin with
-                | Some(_, Some(BinOp((Add | Sub), _, _))) -> Some(expression, None, pin)
+                match pin, trySignedRange expression with
+                | _, Some range -> Some(expression, Some range, pin)
+                | Some(_, Some(BinOp((Add | Sub), _, _))), None -> Some(expression, None, pin)
                 | _ when isPlainRowPredicate expression && (pin.IsSome || safeResidual expression) -> Some(expression, None, pin)
-                | _ -> tryShiftedRange expression |> Option.map (fun shifted -> expression, Some shifted, pin)
+                | _ -> None
 
             predicate |> conjuncts |> List.map bindClause |> tryAllSome
             |> Option.bind (fun clauses ->
@@ -22921,16 +22933,20 @@ and private bindCorrelatedTopOrder registry (tref: TableRef) columns canSeekNull
                     let terms =
                         indexOrderTerms registry tref select
                         |> Option.filter (fun terms -> not terms.IsEmpty && List.forall safeOrder terms)
-                    let timestampRange =
+                    let leadingRange =
                         terms |> Option.exists (function
-                            | first :: _ -> hasCorrelatedTimestampRange first.Column
+                            | first :: _ ->
+                                let signedRange =
+                                    clauses |> List.exists (fun (_, range, _) ->
+                                        range |> Option.bind snd |> Option.exists (equalsIgnoreCase first.Column))
+                                signedRange || hasCorrelatedTimestampRange first.Column
                             | [] -> false)
-                    if not timestampRange && not (pins |> List.exists (snd >> Option.isSome)) then None
+                    if not leadingRange && not (pins |> List.exists (snd >> Option.isSome)) then None
                     else
                         let lookupPredicate =
                             if clauses |> List.exists (fun (_, shifted, _) -> shifted.IsSome) then
                                 clauses
-                                |> List.map (fun (original, shifted, _) -> Option.defaultValue original shifted)
+                                |> List.map (fun (original, range, _) -> range |> Option.map fst |> Option.defaultValue original)
                                 |> combineConjuncts
                                 |> Option.defaultValue predicate
                             else predicate
@@ -22939,7 +22955,7 @@ and private bindCorrelatedTopOrder registry (tref: TableRef) columns canSeekNull
                                Predicate = lookupPredicate
                                Terms = terms
                                Pins = pins
-                               LeadingTimestampRange = timestampRange }))
+                               LeadingCorrelatedRange = leadingRange }))
 
 and private planCorrelatedTopOrder store registry dbName fromItem (select: SelectStmt) outer readOuter bindPredicate =
     let scopedSource =
@@ -22976,7 +22992,7 @@ and private planCorrelatedTopOrder store registry dbName fromItem (select: Selec
                       Terms = terms
                       Pins = pins
                       References = references
-                      LeadingTimestampRange = bindings.LeadingTimestampRange
+                      LeadingCorrelatedRange = bindings.LeadingCorrelatedRange
                       Projection = projected }
 
                 match projected with
@@ -23003,7 +23019,7 @@ and private planCorrelatedTopOrder store registry dbName fromItem (select: Selec
                         bindings.Terms
                         |> Option.bind (List.map (fun term -> column term.Column |> Option.map (fun name -> { term with Column = name })) >> tryAllSome)
 
-                    if physicalReferences.IsEmpty && (not bindings.LeadingTimestampRange || physicalTerms.IsNone) then None
+                    if physicalReferences.IsEmpty && (not bindings.LeadingCorrelatedRange || physicalTerms.IsNone) then None
                     else Some(plan physicalRef (combineConjuncts physicalConjuncts) physicalTerms physicalPins physicalReferences)))
 
 and private correlatedOrderAccesses store dbName (plan: CorrelatedTopOrderPlan) =
@@ -23052,16 +23068,22 @@ and private tryCorrelatedTopOrder store registry dbName fromItem select outer =
         | _ -> false
     let lookup =
         plan |> Option.bind (fun plan ->
+            let rejectsRows, predicate =
+                match plan.Predicate with
+                | Some predicate ->
+                    let clauses = conjuncts predicate
+                    // Keep the index choice for a NULL-rejected slice without passing a NULL cut to storage.
+                    if List.exists rejectsNull clauses then true, clauses |> List.filter (rejectsNull >> not) |> combineConjuncts
+                    else false, plan.Predicate
+                | None -> false, None
             correlatedOrderAccesses store dbName plan
             |> Seq.tryPick (fun (scope, terms, correlatedPins) ->
-                let bounds = CorrelatedBounds(plan.LeadingTimestampRange && not terms.IsEmpty)
-                tryIndexPrefixOrder bounds scope store registry dbName plan.TableRef plan.Predicate terms correlatedPins plan.Pins
+                let bounds = CorrelatedBounds(plan.LeadingCorrelatedRange && not terms.IsEmpty)
+                tryIndexPrefixOrder bounds scope store registry dbName plan.TableRef predicate terms correlatedPins plan.Pins
                 |> Option.map (fun lookup -> lookup, not terms.IsEmpty))
             |> Option.map (fun (lookup, ordered) ->
-                // A NULL comparison cannot pass a top-level AND. Keep the
-                // ordered plan but skip the rejected slice, even in metadata probes.
-                if plan.Predicate |> Option.exists (conjuncts >> List.exists rejectsNull) then
-                    { lookup with OrderedRows = Seq.empty }, ordered
+                if rejectsRows then
+                    { lookup with OrderedRows = Seq.empty; OrderedGroups = Seq.empty; OrderedRowCount = 0 }, ordered
                 else lookup, ordered))
 
     let projectedTable =
@@ -31597,7 +31619,7 @@ let private explainCorrelatedOrder store registry dbName outer fromItem select =
         let labels = plan.References |> Map.ofList
         let describeAccess (scope, terms, correlatedPins) =
             let allowed = indexAllowedForOrderedAccess scope tref
-            let allowLeadingRange = plan.LeadingTimestampRange && not (List.isEmpty terms)
+            let allowLeadingRange = plan.LeadingCorrelatedRange && not (List.isEmpty terms)
             orderedIndexPrefixMatches scope store registry dbName tref plan.Predicate terms plan.Pins
             |> preferEqualityPrefix allowLeadingRange
             |> List.tryPick (fun resolved ->

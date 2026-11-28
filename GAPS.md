@@ -3309,6 +3309,8 @@ implementation effort:
    seek directly to an inner range boundary after an exact correlated prefix.
    The planner handles bounded addition and subtraction on the sort column
    and keeps the SQL predicate for row filtering.
+   [Leading signed-integer ranges](torture/findings/2026-11-27-explain-analyze-correlated-top-n.md#leading-signed-integer-ranges)
+   also seek without an equality prefix. NULL bounds return an empty slice.
    [Signed BIGINT overflow](torture/findings/2026-11-27-explain-analyze-correlated-top-n.md#signed-bigint-overflow-and-empty-reads)
    now follows the audited evaluation order for constant-empty filters,
    ordered probes, and result metadata.
