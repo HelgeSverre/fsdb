@@ -3607,8 +3607,9 @@ implementation effort:
    published row, including after a delete and reinsert. The same holds
    through [unfiltered derived projections and simple CTEs](benchmarks/results/2026-11-25-bound-joined-view-update.md#locks-through-projected-outer-sources),
    including renamed keys. Exact primary-key probes also support
-   [unsigned integer keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#unsigned-primary-keys)
-   and [exact decimal primary keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#exact-decimal-keys)
+   [unsigned integer keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#unsigned-primary-keys),
+   [exact decimal keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#exact-decimal-keys),
+   and [binary literals, same-collation text, and typed dates](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#binary-text-and-date-keys)
    on outer read operands.
    [Audited materialized scans](benchmarks/results/2026-11-25-bound-joined-view-update.md#locks-through-materialized-outer-sources)
    retain shared locks according to scan order, early termination, and

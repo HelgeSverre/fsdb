@@ -7105,6 +7105,11 @@ let private tryPrimaryGapLockValues width (key: string) =
         | 'B' ->
             try Some(VBytes(Convert.FromHexString(payload)))
             with :? FormatException -> None
+        | 'T' ->
+            match Int32.TryParse payload with
+            | true, day when day >= DateOnly.MinValue.DayNumber && day <= DateOnly.MaxValue.DayNumber ->
+                Some(VDate(DateOnly.FromDayNumber day))
+            | _ -> None
         | 'S' -> Some(VString(payload.ToString()))
         | _ -> None
 
@@ -7253,15 +7258,18 @@ let private supportsNonTextPrimaryRange = function
     | TDecimal _ | TBinary _ | TVarBinary _ -> true
     | columnType -> isIntegerKeyType columnType
 
-let private supportsPrimaryPointGap columnType =
+let private supportsPrimaryRangeSuffix columnType =
     supportsNonTextPrimaryRange columnType || isTextPrimaryKeyType columnType
+
+let private supportsPrimaryPointGap columnType =
+    supportsPrimaryRangeSuffix columnType || columnType = TDate
 
 // Physical text ties can break by spelling before the suffix. A text
 // range is contiguous when the text column is the final key part.
 let internal supportsPrimaryRangeKeyTypes types =
     let rec check = function
         | [] -> true
-        | [ final ] -> supportsPrimaryPointGap final
+        | [ final ] -> supportsPrimaryRangeSuffix final
         | first :: rest -> supportsNonTextPrimaryRange first && check rest
     check types
 

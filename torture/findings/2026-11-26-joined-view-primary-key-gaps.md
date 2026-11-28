@@ -159,6 +159,29 @@ projections. The four pending-insert schedules also match.
 The scientific-notation control still updates two targets on Fsdb where
 MySQL updates one.
 
+## Binary, text, and date keys
+
+Exact joined probes also cover `VARBINARY` with binary literals,
+`VARCHAR` with a shared character set and collation, and ordinary `DATE`
+keys with typed date literals. The date lock key uses a day number so
+its neighbors retain calendar order. The text probe uses the column's
+collation, including case and accent equivalence, when checking bounds.
+
+The pinned MySQL 8.4.11 schedules match for `_binary` and quoted hex
+literals, accent-insensitive text, and typed dates. Existing partner rows
+keep a shared lock at READ COMMITTED and REPEATABLE READ. Missing keys
+protect the interval at REPEATABLE READ. Exterior inserts and the
+READ COMMITTED missing-key probes stay free. Collation pairs rejected
+by MySQL still return 1267 in Fsdb.
+
+When the outer key uses `utf8mb4_bin` and the view key uses
+`utf8mb4_0900_ai_ci`, MySQL can retain a shared lock on a matching row.
+With the equality on the view column, the audited missing interval
+stays free in both engines. An equality directly on the outer key makes
+MySQL lock the existing row even if the join returns zero rows. At
+REPEATABLE READ it protects an interval for an absent outer key too.
+These mixed-collation row locks and explicit gap locks remain open in Fsdb.
+
 ## Prepared XA and restart
 
 A branch with only the zero-row update allows gap inserts after

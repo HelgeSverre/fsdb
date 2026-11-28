@@ -30845,17 +30845,19 @@ let private joinEdge isKey columnTypes (left, right) =
     | Some leftType, Some rightType when leftType = rightType && isKey leftType -> Some(left, right)
     | _ -> None
 
-let private isJoinPredicate isKey isLiteral columnTypes expression =
-    let isKeyColumn owner column =
-        Map.tryFind (mutationColumnKey (owner, column)) columnTypes |> Option.exists isKey
-
-    match expression with
-    | BinOp((Eq | Neq | Lt | Lte | Gt | Gte), QualifiedCol(owner, column), LiteralValue value)
-    | BinOp((Eq | Neq | Lt | Lte | Gt | Gte), LiteralValue value, QualifiedCol(owner, column)) ->
-        isLiteral value && isKeyColumn owner column
-    | Between(QualifiedCol(owner, column), LiteralValue lower, LiteralValue upper) ->
-        isLiteral lower && isLiteral upper && isKeyColumn owner column
+let private isJoinPredicateWith accepts = function
+    | BinOp((Eq | Neq | Lt | Lte | Gt | Gte), QualifiedCol(owner, column), value)
+    | BinOp((Eq | Neq | Lt | Lte | Gt | Gte), value, QualifiedCol(owner, column)) ->
+        accepts (mutationColumnKey (owner, column)) value
+    | Between(QualifiedCol(owner, column), lower, upper) ->
+        let key = mutationColumnKey (owner, column)
+        accepts key lower && accepts key upper
     | _ -> false
+
+let private isJoinPredicate isKey isLiteral columnTypes =
+    isJoinPredicateWith (fun key -> function
+        | LiteralValue value -> isLiteral value && (Map.tryFind key columnTypes |> Option.exists isKey)
+        | _ -> false)
 
 let private joinBounds isKey isLiteral columnTypes equalities conditions =
     let edges = equalities |> List.choose (joinEdge isKey columnTypes)
@@ -42125,7 +42127,7 @@ let internal transactionWriteReadClaims
                 | FromSubquery _ when update.Ctes.IsEmpty -> physicalProjection input
                 | _ -> None)
 
-        let outerColumnTypes =
+        let outerColumns =
             lazy (
                 outerSources
                 |> List.collect (fun input ->
@@ -42139,9 +42141,11 @@ let internal transactionWriteReadClaims
                             | _ -> None)
                     match FromItem.tryQualifier input, columns with
                     | Some qualifier, Some columns ->
-                        columns |> List.map (fun column -> mutationColumnKey (qualifier, column.Name), column.Type)
+                        columns |> List.map (fun column -> mutationColumnKey (qualifier, column.Name), column)
                     | _ -> [])
                 |> Map.ofList)
+
+        let outerColumnTypes = lazy (outerColumns.Value |> Map.map (fun _ column -> column.Type))
 
         let innerJoin = function InnerJoin | StraightJoin -> true | _ -> false
         let outerSignedBounds =
@@ -42179,18 +42183,35 @@ let internal transactionWriteReadClaims
                     | value -> isIntegerJoinLiteral value
 
                 let readBounds () =
-                    let isKey = function
+                    let isText = function TChar _ | TVarchar _ -> true | _ -> false
+                    let isNumericKey = function
                         | TDecimal _ -> true
                         | columnType -> Storage.isIntegerKeyType columnType
+                    let isKey = function
+                        | TBinary _ | TVarBinary _ | TChar _ | TVarchar _ | TDate -> true
+                        | columnType -> isNumericKey columnType
                     let columnTypes = outerColumnTypes.Value
+                    let comparable edge =
+                        joinEdge isKey columnTypes edge
+                        |> Option.exists (fun (left, right) ->
+                            let first, second = outerColumns.Value.[left], outerColumns.Value.[right]
+                            not (isText first.Type)
+                            || (first.Charset = second.Charset && first.Collation = second.Collation))
+                    let accepts key expression =
+                        match Map.tryFind key columnTypes, expression with
+                        | Some(TBinary _ | TVarBinary _), LiteralValue(VBytes _ | VBinaryLiteral _)
+                        | Some TDate, LiteralValue(VDate _)
+                        | Some(TChar _ | TVarchar _), (Lit(VString _) | ConnectionLiteral(VString _, _)) -> true
+                        | Some columnType, LiteralValue value -> isNumericKey columnType && isExactJoinNumber value
+                        | _ -> false
                     let conditions = update.Joins |> List.collect (_.On >> conjuncts)
                     let edges = qualifiedColumnEqualities conditions
                     let where = optionalConjuncts update.Where
 
                     if edges.Length <> conditions.Length
-                       || not (edges |> List.forall (joinEdge isKey columnTypes >> Option.isSome))
-                       || not (where |> List.forall (isJoinPredicate isKey isExactJoinNumber columnTypes)) then Map.empty
-                    else joinBounds isKey isExactJoinNumber columnTypes edges where
+                       || not (edges |> List.forall comparable)
+                       || not (where |> List.forall (isJoinPredicateWith accepts)) then Map.empty
+                    else joinBounds isKey (fun _ -> true) columnTypes edges where
 
                 let planReads (sources: (string * PhysicalProjection) list) =
                     let written =
@@ -42210,7 +42231,9 @@ let internal transactionWriteReadClaims
                     let conflicts =
                         outerLiterals |> List.exists (fun (owner, column, literal) ->
                             match literal, Map.tryFind (mutationColumnKey (owner, column)) bounds with
-                            | LiteralValue value, Some bound when isExactJoinNumber value -> Value.compare value bound <> 0
+                            | LiteralValue value, Some bound ->
+                                let column = outerColumns.Value.[mutationColumnKey (owner, column)]
+                                Storage.comparePrimaryRangeValues column.Collation value bound <> 0
                             | _ -> false)
 
                     match written with

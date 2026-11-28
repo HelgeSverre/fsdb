@@ -7106,6 +7106,54 @@ let tests =
                   finally
                       run writer "ROLLBACK" 0UL |> ignore
 
+          testCase "joined-view updates lock binary text and date partner keys"
+          <| fun _ ->
+              let cases =
+                  [ "VARBINARY(4)", "X'10'", "X'50'", "X'40'", "X'20'", "X'60'", "X'50'"
+                    "VARCHAR(12) COLLATE utf8mb4_0900_ai_ci", "'A'", "'G'", "'É'", "'B'", "'H'", "'g'"
+                    "DATE", "DATE '2026-01-01'", "DATE '2026-01-05'", "DATE '2026-01-03'", "DATE '2026-01-02'", "DATE '2026-01-06'", "DATE '2026-01-05'" ]
+              for keyType, lower, upper, missing, inside, outside, hit in cases do
+                  let store = Fsdb.Storage.create ()
+                  let run session sql expected =
+                      let next, result = handle session sql
+                      Expect.equal result (Affected expected) sql
+                      next
+
+                  let setup = create 1 store
+                  for sql, affected in
+                      [ $"CREATE TABLE parent(id {keyType} PRIMARY KEY,n INT)", 0UL
+                        $"CREATE TABLE partner(id {keyType}, seq INT, PRIMARY KEY(id,seq))", 0UL
+                        $"CREATE TABLE gate(id {keyType} PRIMARY KEY,delta INT)", 0UL
+                        $"INSERT INTO parent VALUES({missing},10),({upper},10)", 2UL
+                        $"INSERT INTO partner VALUES({missing},20),({upper},20)", 2UL
+                        $"INSERT INTO gate VALUES({lower},1),({upper},2)", 2UL
+                        "CREATE VIEW active AS SELECT p.id,p.n,s.seq FROM parent p JOIN partner s ON p.id=s.id", 0UL ] do
+                      run setup sql affected |> ignore
+
+                  let contender = run (create 3 store) "SET SESSION innodb_lock_wait_timeout=1" 0UL
+                  let probe sql =
+                      let transaction = run contender "START TRANSACTION" 0UL
+                      let transaction, result = handle transaction sql
+                      run transaction "ROLLBACK" 0UL |> ignore
+                      result
+
+                  let update key =
+                      $"UPDATE active a JOIN gate g ON g.id=a.id SET a.n=a.n+g.delta WHERE a.id={key} AND a.seq=20"
+
+                  for isolation in [ "READ COMMITTED"; "REPEATABLE READ" ] do
+                      let writer = run (create 2 store) ("SET SESSION TRANSACTION ISOLATION LEVEL " + isolation) 0UL
+                      let writer = run writer "START TRANSACTION" 0UL
+                      let writer = run writer (update missing) 0UL
+                      let writer = run writer (update hit) 1UL
+                      try
+                          let result = probe $"INSERT INTO gate VALUES({inside},0)"
+                          if isolation = "REPEATABLE READ" then TestSupport.Sql.expectError 1205 result keyType
+                          else Expect.equal result (Affected 1UL) keyType
+                          Expect.equal (probe $"INSERT INTO gate VALUES({outside},0)") (Affected 1UL) keyType
+                          TestSupport.Sql.expectError 1205 (probe $"UPDATE gate SET delta=4 WHERE id={upper}") keyType
+                      finally
+                          run writer "ROLLBACK" 0UL |> ignore
+
           testCase "joined-view primary gaps follow savepoints and consistent read views"
           <| fun _ ->
               let run session sql expected =
