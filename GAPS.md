@@ -1926,8 +1926,8 @@ matches all 65,536 singletons and 65,535 internal adjacent pairs in
 U+30000–U+3FFFF under those three legacy collations. First, middle, and
 final Extension J pages also match 41,472 two-column ngram searches at
 sizes 1–3. [Whole-block bigrams](torture/findings/2026-11-06-extension-j-plane-three-legacy-weights.md#whole-block-bigrams)
-match under legacy Unicode 4.0, legacy Unicode 5.2, and accent-insensitive
-Unicode 9.0.
+match under `utf8mb4_general_ci`, legacy Unicode 4.0, legacy Unicode 5.2,
+and accent-insensitive Unicode 9.0.
 [Whole-block unigrams and trigrams](torture/findings/2026-11-06-extension-j-plane-three-legacy-weights.md#whole-block-unigrams-and-trigrams)
 also match under legacy Unicode 5.2.
 Other full-block token sizes, collations, and MeCab remain open.
