@@ -234,6 +234,49 @@ experimental walk improved Fsdb's matches against MySQL's explicit union
 from 186 to 188 for each source. The two SQL forms exercise different
 precision paths and need separate reference results.
 
+### Touch turns and region switching
+
+The [touch-turn fixture](2026-11-28-geographic-touch-turns.sql) includes
+two triangles whose directed subtractions agree in both engines. At one
+contact, a departure connects the two rings. At the other, a touch admits
+both outgoing arcs. Boost switches rings at that touch because both rings
+belong to the same overlay region. The walk produces one valid polygon
+of 76,682,078,477 m². Fsdb's fragment union returns two lobes totaling
+64,128,917,866 m². Both results are reproducible in either operand order.
+[Boost traversal region selection](https://github.com/boostorg/geometry/blob/boost-1.84.0/include/boost/geometry/algorithms/detail/overlay/traversal_switch_detector.hpp)
+
+An experimental walk tracks the incoming ring at the touch. A second
+arc pair near that contact also appears to straddle, but its intersection
+is outside the finite arcs. Rejecting that second turn recovers the
+triangle result. Across 440 symmetric differences, the experiment gains
+42 matches and loses eight against pinned MySQL on both ARM64 and x64
+Linux. It leaves all 440 directed differences and 242 direct-union
+controls unchanged. On the separate explicit-union replay it gains 44
+matches and loses four for each source of serialized operands.
+
+The fixture's rounded quadrilaterals expose one of those tradeoffs. In
+MySQL, symmetric difference returns an invalid multipolygon of
+87,095,141,737 m², while the explicit union returns a valid polygon of
+110,776,063,837 m². Current Fsdb returns the multipolygon for both forms.
+The experimental walk returns the polygon for both. A single traversal
+result cannot satisfy both SQL contracts for these inputs.
+
+Passing the subtraction solver's radians to the final turn classifier
+preserves the distinction in that fixture. With the Linux crossing
+calculation used for the two subtractions, the experiment gains 44
+matches and loses four across the 440 symmetric differences. The four
+remaining losses preserve the geometry type and rounded area while
+reporting valid results where MySQL reports invalid ones. The walk still
+represents near-endpoint positions as vertices. A turn fraction can place
+a contact just before or after that vertex and change which source
+coordinates the walk emits. Copying intermediate vertices by source arc
+restored the rounded areas of four other multipolygons. Exchanging the
+two engines' WKB for the remaining validity losses isolates a separate
+`ST_IsValid` divergence. MySQL rejects the prototype's WKB in both
+operand orders for both input pairs. Fsdb accepts that same WKB. Fsdb
+also accepts MySQL's WKB in one order for each pair. The near-tangent
+lobes in the SQL fixture reproduce one of these pairs.
+
 ### Linux rounding in directed differences
 
 Directed geographic polygon differences on ARM64 and x64 Linux now use

@@ -3747,7 +3747,9 @@ implementation effort:
    also needs to exclude a blocked input ring that the final union did
    not traverse. [Turn classification at rounded endpoints](torture/findings/2026-11-28-spatial-area.md#turn-classification-at-rounded-endpoints)
    distinguishes the coordinate chosen for a contact from the direction
-   of the boundary walk. Recognizing rounded endpoint contacts
+   of the boundary walk. [Touch turns](torture/findings/2026-11-28-spatial-area.md#touch-turns-and-region-switching)
+   also need the connected ring region and the subtraction solver's
+   coordinates for symmetric difference. Recognizing rounded endpoint contacts
    now produces valid results for ten previously rejected explicit unions
    in the sample. Seven of those still differ from MySQL in type or area.
    [Linux rounding in directed differences](torture/findings/2026-11-28-spatial-area.md#linux-rounding-in-directed-differences)
