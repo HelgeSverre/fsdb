@@ -62,6 +62,29 @@ let private emptyComparison =
       MySql = { Tables = [||] }
       Fsdb = { Tables = [||] } }
 
+let private itemsTable rows nextAutoId : Table =
+    { OriginalName = "items"
+      Columns = [ column "id" true false true ]
+      RowsArray = Fsdb.RowStore.ofSeq rows
+      NextAutoId = nextAutoId
+      Indexes = []
+      ForeignKeys = []
+      TableCharset = None
+      TableCollation = None
+      TableComment = ""
+      Partitioning = None
+      CreateTime = DateTime.UtcNow
+      SchemaRevision = 0L
+      ReadLayoutRevision = 0L
+      ReadIndexRevisions = Map.empty
+      UnavailableReadIndexes = Set.empty
+      Statistics = None
+      UniqueIndex = Map.empty
+      SecondaryIndex = Map.empty
+      SecondaryOrder = Map.empty
+      FullTextIndexes = Map.empty
+      SpatialIndexes = Map.empty }
+
 let tests =
     testList
         "FSDB torture harness"
@@ -824,30 +847,19 @@ let tests =
                                  |> Array.exists (fun item -> item.Axis = axis && item.Source = "wire-corpus"))
                                 (name + " " + axis) ]
 
+          testCase "commit event summaries distinguish full-text syncs and flushes"
+          <| fun _ ->
+              for event, expected in
+                  [ FullTextCacheSynced("search", "articles"), "full_text_cache_synced db=search table=articles"
+                    FullTextPostingsFlushed("search", "articles"), "full_text_postings_flushed db=search table=articles" ] do
+                  Expect.equal (CommitEvents.summarize event) expected "the trace identifies the event and its table"
+
           testList
               "Catalog invariants"
               [ testCase "accepts a valid primary key and auto-id"
                 <| fun _ ->
                     let store = Fsdb.Storage.create ()
-                    let table =
-                        { OriginalName = "items"
-                          Columns = [ column "id" true false true ]
-                          RowsArray = Fsdb.RowStore.ofSeq [ [| VInt 1L |]; [| VInt 2L |] ]
-                          NextAutoId = 3L
-                          Indexes = []
-                          ForeignKeys = []
-                          TableCharset = None
-                          TableCollation = None
-                          TableComment = ""
-                          Partitioning = None
-                          CreateTime = DateTime.UtcNow
-                          SchemaRevision = 0L
-                          Statistics = None
-                          UniqueIndex = Map.empty
-                          SecondaryIndex = Map.empty
-                          SecondaryOrder = Map.empty
-                          FullTextIndexes = Map.empty
-                          SpatialIndexes = Map.empty }
+                    let table = itemsTable [ [| VInt 1L |]; [| VInt 2L |] ] 3L
 
                     store.Catalog <- Map.ofList [ defaultDatabase, Map.ofList [ "items", table ] ]
                     Expect.isEmpty (Invariants.validate store) "valid store"
@@ -855,25 +867,7 @@ let tests =
                 testCase "reports arity, duplicate key, and stale auto-id together"
                 <| fun _ ->
                     let store = Fsdb.Storage.create ()
-                    let table =
-                        { OriginalName = "items"
-                          Columns = [ column "id" true false true ]
-                          RowsArray = Fsdb.RowStore.ofSeq [ [| VInt 1L |]; [| VInt 1L |]; [| VInt 2L; VInt 3L |] ]
-                          NextAutoId = 1L
-                          Indexes = []
-                          ForeignKeys = []
-                          TableCharset = None
-                          TableCollation = None
-                          TableComment = ""
-                          Partitioning = None
-                          CreateTime = DateTime.UtcNow
-                          SchemaRevision = 0L
-                          Statistics = None
-                          UniqueIndex = Map.empty
-                          SecondaryIndex = Map.empty
-                          SecondaryOrder = Map.empty
-                          FullTextIndexes = Map.empty
-                          SpatialIndexes = Map.empty }
+                    let table = itemsTable [ [| VInt 1L |]; [| VInt 1L |]; [| VInt 2L; VInt 3L |] ] 1L
 
                     store.Catalog <- Map.ofList [ defaultDatabase, Map.ofList [ "items", table ] ]
                     let errors = Invariants.validate store

@@ -222,6 +222,8 @@ module CommitEvents =
             sprintf "auto_increment_advanced db=%s table=%s next=%d" db table nextId
         | TableStatisticsRefreshed(db, table, statistics) ->
             sprintf "table_statistics_refreshed db=%s table=%s rows=%d" db table statistics.RowEstimate
+        | FullTextPostingsFlushed(db, table) -> sprintf "full_text_postings_flushed db=%s table=%s" db table
+        | FullTextCacheSynced(db, table) -> sprintf "full_text_cache_synced db=%s table=%s" db table
         | SchemaChanged(db, statement) -> sprintf "schema_changed db=%s statement=%s" db (AstKind.ofStatement statement)
         | SchemaChangedAt(db, statement, createTime) ->
             sprintf "schema_changed db=%s statement=%s create_time=%s" db (AstKind.ofStatement statement) (createTime.ToString("O", CultureInfo.InvariantCulture))
