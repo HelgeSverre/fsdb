@@ -184,12 +184,18 @@ too. Pending inserts of the explicit key also wait and follow the owner's
 commit or rollback in both engines.
 
 The planner keeps each explicit bound on its original side of a mixed
-comparison. A view-side literal such as `'g'` can select a row that stores
-`'G'`. MySQL uses the stored spelling for the binary comparison, waits for
-a pending insert of that spelling, and ignores an insert of the alternate
-spelling. If another transaction changes the stored spelling, the update
-uses the spelling visible after the wait. Fsdb still lacks the associated
-view-driven row lock.
+comparison. For an inner join with a single-column primary key on the
+writable view source and a binary primary key on the outer operand, both
+engines lock the driver before reading its stored spelling. A view-side
+literal such as `'g'` can select a row that stores `'G'`. The partner probe
+uses the spelling published after a wait, including after a pending driver
+insert or a replacement row. The same lookup works through an unfiltered
+projection that renames the outer key.
+
+An initially missing partner leaves its gap free. At REPEATABLE READ, a
+partner observed before a lock wait protects its gap if the row disappears
+during that wait. An absent driver also protects its own primary-key gap
+at REPEATABLE READ. At READ COMMITTED that driver gap stays free.
 
 ## Prepared XA and restart
 

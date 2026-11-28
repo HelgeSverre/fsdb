@@ -3611,8 +3611,10 @@ implementation effort:
    [exact decimal keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#exact-decimal-keys),
    and [binary literals, same-collation text, and typed dates](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#binary-text-and-date-keys)
    on outer read operands. An explicit outer key also takes row and gap
-   locks when a binary collation governs the mixed text comparison. A
-   probe driven by the view row's stored spelling remains open.
+   locks when a binary collation governs the mixed text comparison. In
+   the audited inner join, a writable view row selected by its primary
+   key drives the binary partner lookup using its stored spelling after
+   the write lock is acquired. Other driving shapes remain open.
    [Audited materialized scans](benchmarks/results/2026-11-25-bound-joined-view-update.md#locks-through-materialized-outer-sources)
    retain shared locks according to scan order, early termination, and
    isolation. At REPEATABLE READ and SERIALIZABLE, an absent fully bound

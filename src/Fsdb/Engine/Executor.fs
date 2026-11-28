@@ -41709,12 +41709,26 @@ type internal MaterializedWriteRead =
     { Retained: RowId list
       Offset: RowId list }
 
+type internal PrimaryWriteReadProbe =
+    { Values: Value list
+      ProtectGap: bool }
+
+type internal DrivingWritePoint =
+    { DriverDatabase: string
+      DriverTable: string
+      DriverColumnIndex: int
+      DriverTarget: WriteLockTargets }
+
 type internal WriteReadDependencies =
     { RetainedRows: RowId list
       WaitKeys: string list
       WaitRows: RowId list
-      PrimaryProbes: Value list list
+      PrimaryProbes: PrimaryWriteReadProbe list
+      DrivingPoints: DrivingWritePoint list
       Materialized: MaterializedWriteRead option }
+
+let private noWriteReadDependencies =
+    { RetainedRows = []; WaitKeys = []; WaitRows = []; PrimaryProbes = []; DrivingPoints = []; Materialized = None }
 
 let private materializedWriteScan store registry scope (reference: TableRef) (select: SelectStmt) (table: Table) =
     let literalLimit = function None | Some(Lit(VInt _ | VUInt _)) -> true | _ -> false
@@ -41917,11 +41931,10 @@ let internal plainJoinReadClaims pendingConnection store registry dbName stateme
                             if present || incoming then Some(key, claim) else None))
                     |> Seq.toList
                 Some [ database, partnerRef.Table,
-                       { RetainedRows = selected |> List.collect (fun (_, claim) -> claim.RowIds)
-                         WaitKeys = selected |> List.collect (fun (_, claim) -> if claim.RowIds.IsEmpty then claim.Keys else [])
-                         WaitRows = []
-                         PrimaryProbes = selected |> List.map (fun (key, _) -> [ key ])
-                         Materialized = None } ]
+                       { noWriteReadDependencies with
+                           RetainedRows = selected |> List.collect (fun (_, claim) -> claim.RowIds)
+                           WaitKeys = selected |> List.collect (fun (_, claim) -> if claim.RowIds.IsEmpty then claim.Keys else [])
+                           PrimaryProbes = selected |> List.map (fun (key, _) -> { Values = [ key ]; ProtectGap = true }) } ]
         | _ -> None
 
     tryPlainJoinPartners store dbName statement |> Option.bind plan
@@ -41952,13 +41965,12 @@ let private tryMaterializedReadTargets scope store registry dbName select (sourc
                             else keys, rows) (keys, rows)) ([], [])
 
             database, source.Table,
-            { RetainedRows = []; WaitKeys = keys; WaitRows = rows
-              PrimaryProbes = []; Materialized = Some planned }))
+            { noWriteReadDependencies with WaitKeys = keys; WaitRows = rows; Materialized = Some planned }))
 
 let private tryJoinedRangeReadTargets scope store database (source: BoundUpdateSource) range retains (pendingConnection: int option) =
     let transientBoundary = scope = WriteReadScope.JoinedRanges && pendingConnection.IsSome
     let lockingPartners = scope = WriteReadScope.LockingPartners
-    let empty = { RetainedRows = []; WaitKeys = []; WaitRows = []; PrimaryProbes = []; Materialized = None }
+    let empty = noWriteReadDependencies
 
     // A moved row retains its identity across snapshots. A new row has
     // only its insertion key in common until the transaction publishes it.
@@ -41992,6 +42004,7 @@ let private tryJoinedRangeReadTargets scope store database (source: BoundUpdateS
             (if transientBoundary then rows @ Option.toList range.FollowingRow else [])
             @ (pending |> List.collect _.WaitRows)
           PrimaryProbes = []
+          DrivingPoints = []
           Materialized = None })
 
 let internal transactionWriteReadClaims
@@ -42227,6 +42240,57 @@ let internal transactionWriteReadClaims
                     // A folded bound cannot identify the other side's spelling.
                     else joinBounds isKey (fun _ -> true) columnTypes exactEdges where
 
+                let drivingPoint bounds (written: ViewColumnTarget list) alias projection keyColumn =
+                    let viewOwner = qualifier viewRef
+                    let gateFilter =
+                        update.Where |> Option.exists (Expression.exists (function
+                            | QualifiedCol(owner, _) -> equalsIgnoreCase owner alias
+                            | _ -> false))
+
+                    match update.Joins with
+                    | [ join ] when allInner && not gateFilter && view.Definition.Ctes.IsEmpty
+                                    && (view.UpdateJoins |> List.forall (fun join -> innerJoin join.Kind)) ->
+                        let columns = outerColumns.Value
+                        let orient (left, leftColumn) (right, rightColumn) =
+                            if equalsIgnoreCase left viewOwner && equalsIgnoreCase right alias then Some(leftColumn, rightColumn)
+                            else None
+                        match qualifiedColumnEqualities [ join.On ] with
+                        | [ left, right ] ->
+                            orient left right |> Option.orElseWith (fun () -> orient right left)
+                        | _ -> None
+                        |> Option.bind (fun (driverName, gateName) ->
+                            let driverKey = mutationColumnKey (viewOwner, driverName)
+                            let gateKey = mutationColumnKey (alias, gateName)
+                            match Map.tryFind driverKey bounds, Map.tryFind driverKey columns,
+                                  Map.tryFind gateKey columns, tryPhysicalProjectionColumn projection gateName with
+                            | Some(VString _ as value), Some driver, Some gate, Some physicalGate
+                                when equalsIgnoreCase physicalGate.Name keyColumn && gate.Collation = physicalGate.Collation
+                                     && gate.Charset = physicalGate.Charset && driver.Charset = gate.Charset
+                                     && not (isBinaryCollation (Collation.findOrDefault driver.Collation))
+                                     && isBinaryCollation (Collation.findOrDefault gate.Collation) ->
+                                let reference = { view.UpdateFrom with Database = Some view.Database }
+                                Map.tryFind (driverName.ToLowerInvariant()) view.Targets
+                                |> Option.filter (fun target ->
+                                    equalsIgnoreCase target.Qualifier (qualifier reference)
+                                    && equalsIgnoreCase target.Database view.Database
+                                    && equalsIgnoreCase target.Table reference.Table
+                                    && List.exists (sameViewTarget target) written)
+                                |> Option.bind (fun target ->
+                                    physicalFastPathTable store dbName reference
+                                    |> Option.bind (fun table ->
+                                        match Storage.primaryKeyColumns table, resolveColumn table.Columns target.Column with
+                                        | [ column ], Ok index when equalsIgnoreCase column target.Column
+                                                                     && table.Columns[index].Type = driver.Type
+                                                                     && table.Columns[index].Collation = driver.Collation
+                                                                     && table.Columns[index].Charset = driver.Charset ->
+                                            Storage.tryPrimaryWriteLockTargets store table [ value ]
+                                            |> Option.map (fun claim ->
+                                                { DriverDatabase = target.Database; DriverTable = target.Table
+                                                  DriverColumnIndex = index; DriverTarget = claim })
+                                        | _ -> None))
+                            | _ -> None)
+                    | _ -> None
+
                 let planReads (sources: (string * PhysicalProjection) list) =
                     let written =
                         update.Assignments
@@ -42281,16 +42345,24 @@ let internal transactionWriteReadClaims
                                     |> List.choose (fun (name, value) -> if equalsIgnoreCase name column then Some value else None)
                                     |> List.distinct
                                     |> function [ value ] -> Some value | _ -> None
-                                Storage.primaryKeyColumns table
-                                |> List.map primaryBound
-                                |> tryAllSome
-                                |> Option.bind (fun values ->
+                                let primary = Storage.primaryKeyColumns table
+                                match primary |> List.map primaryBound |> tryAllSome, primary with
+                                | Some values, _ ->
                                     Storage.tryPrimaryWriteLockTargets store table values
                                     |> Option.map (fun target ->
                                         // An insert may own the key before its row is visible.
                                         let waitKeys = if pendingConnection.IsSome && target.RowIds.IsEmpty then target.Keys else []
                                         sourceDb, source.Table,
-                                        { RetainedRows = target.RowIds; WaitKeys = waitKeys; WaitRows = []; PrimaryProbes = [ values ]; Materialized = None })))
+                                        { noWriteReadDependencies with
+                                            RetainedRows = target.RowIds
+                                            WaitKeys = waitKeys
+                                            PrimaryProbes = [ { Values = values; ProtectGap = true } ] })
+                                | None, [ keyColumn ] ->
+                                    drivingPoint bounds targets alias projection keyColumn
+                                    |> Option.map (fun driver ->
+                                        sourceDb, source.Table,
+                                        { noWriteReadDependencies with DrivingPoints = [ driver ] })
+                                | _ -> None)
                     | _ -> []
 
                 if allInner || singleLeft then sources |> Option.map planReads |> Option.defaultValue []
@@ -42435,7 +42507,7 @@ let internal transactionWriteReadClaims
                                     let indexedRows () = table.RowsArray.Indexed |> Seq.map fst |> Seq.toList
                                     let fallback rows =
                                         if scope = WriteReadScope.LockingPartners then
-                                            Some { RetainedRows = rows (); WaitKeys = []; WaitRows = []; PrimaryProbes = []; Materialized = None }
+                                            Some { noWriteReadDependencies with RetainedRows = rows () }
                                         else None
 
                                     let claims =
@@ -42499,6 +42571,7 @@ let internal transactionWriteReadClaims
               WaitKeys = collect _.WaitKeys
               WaitRows = collect _.WaitRows
               PrimaryProbes = collect _.PrimaryProbes
+              DrivingPoints = collect _.DrivingPoints
               Materialized =
                   match sources |> List.choose (fun (_, _, claims) -> claims.Materialized) with
                   | [] -> None

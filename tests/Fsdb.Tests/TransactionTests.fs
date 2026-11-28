@@ -7196,6 +7196,75 @@ let tests =
                   finally
                       run writer "ROLLBACK" 0UL |> ignore
 
+          testCase "joined-view mixed-collation probes follow the locked driver spelling"
+          <| fun _ ->
+              let run session sql expected =
+                  let next, result = handle session sql
+                  Expect.equal result (Affected expected) sql
+                  next
+
+              let store = Fsdb.Storage.create ()
+              let setup = create 1 store
+              for sql in
+                  [ "CREATE TABLE parent(id VARCHAR(12) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY,n INT)"
+                    "CREATE TABLE partner(id VARCHAR(12) COLLATE utf8mb4_0900_ai_ci,seq INT,PRIMARY KEY(id,seq))"
+                    "CREATE TABLE gate(id VARCHAR(12) COLLATE utf8mb4_bin PRIMARY KEY,delta INT)"
+                    "INSERT INTO parent VALUES('G',10)"
+                    "INSERT INTO partner VALUES('G',20)"
+                    "INSERT INTO gate VALUES('G',3),('g',5)"
+                    "CREATE VIEW active AS SELECT p.id,p.n,s.seq FROM parent p JOIN partner s ON p.id=s.id" ] do
+                  TestSupport.Sql.expectOk (handle setup sql |> snd) sql
+
+              let probeSession = run (create 4 store) "SET SESSION innodb_lock_wait_timeout=1" 0UL
+              let probe key =
+                  let session = run probeSession "START TRANSACTION" 0UL
+                  let session, result = handle session $"UPDATE gate SET delta=99 WHERE id='{key}'"
+                  run session "ROLLBACK" 0UL |> ignore
+                  result
+
+              let owner = run (create 2 store) "START TRANSACTION" 0UL
+              let owner, locked = handle owner "SELECT id FROM parent WHERE id='G' FOR UPDATE"
+              Expect.equal locked (ResultSet([ "id" ], [ [ Some "G" ] ])) "the driver is locked before it changes"
+              let writer = run (create 3 store) "START TRANSACTION" 0UL
+              let update = "UPDATE active a JOIN (SELECT id AS gate_id,delta FROM gate) g ON g.gate_id=a.id SET a.n=a.n+g.delta WHERE a.id='g'"
+              let waiting = Threading.Tasks.Task.Run(fun () -> handle writer update)
+              try
+                  Expect.isFalse (waiting.Wait(TimeSpan.FromMilliseconds 100.0)) "the update waits for the driver"
+                  Expect.equal (probe "G") (Affected 1UL) "the old gate stays unlocked while the driver is held"
+                  let owner = run owner "UPDATE parent SET id='g' WHERE id='G'" 1UL
+                  run owner "COMMIT" 0UL |> ignore
+                  Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) "the update resumes after the driver commits"
+                  let writer, result = waiting.GetAwaiter().GetResult()
+                  try
+                      Expect.equal result (Affected 1UL) "the new binary key matches"
+                      Expect.equal (handle writer "SELECT id,n FROM parent" |> snd)
+                          (ResultSet([ "id"; "n" ], [ [ Some "g"; Some "15" ] ])) "the update used the newly published spelling"
+                      Expect.equal (probe "G") (Affected 1UL) "the old spelling stays unlocked"
+                      TestSupport.Sql.expectError 1205 (probe "g") "the newly matched gate row stays locked"
+                  finally
+                      run writer "ROLLBACK" 0UL |> ignore
+              finally
+                  handle owner "ROLLBACK" |> ignore
+
+              run setup "DELETE FROM parent WHERE id='g'" 1UL |> ignore
+              let inserter = run (create 5 store) "START TRANSACTION" 0UL
+              let inserter = run inserter "INSERT INTO parent VALUES('G',10)" 1UL
+              let writer = run (create 6 store) "START TRANSACTION" 0UL
+              let waiting = Threading.Tasks.Task.Run(fun () -> handle writer update)
+              try
+                  Expect.isFalse (waiting.Wait(TimeSpan.FromMilliseconds 100.0)) "the update waits for the pending driver insert"
+                  run inserter "COMMIT" 0UL |> ignore
+                  Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) "the update resumes after the insert commits"
+                  let writer, result = waiting.GetAwaiter().GetResult()
+                  try
+                      Expect.equal result (Affected 1UL) "the committed driver participates in the update"
+                      TestSupport.Sql.expectError 1205 (probe "G") "the inserted driver's spelling identifies the locked gate row"
+                      Expect.equal (probe "g") (Affected 1UL) "the alternate spelling stays unlocked"
+                  finally
+                      run writer "ROLLBACK" 0UL |> ignore
+              finally
+                  handle inserter "ROLLBACK" |> ignore
+
           testCase "joined-view primary gaps follow savepoints and consistent read views"
           <| fun _ ->
               let run session sql expected =

@@ -3060,8 +3060,79 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                 | RepeatableRead | Serializable ->
                     Executor.transactionWriteReadClaims Executor.WriteReadScope.LockingPartners pending transaction.Snapshot registry dbName statement
 
+        let tableAt (database: string) table (tx: Transaction) =
+            match tx.Snapshot.Databases.TryGetValue (database.ToLowerInvariant()) with
+            | true, tables -> Map.tryFind (normalizeTableName table) tables.Value
+            | false, _ -> None
+
+        let lockPublishedWriteRows (snapshot: Store) database table (target: WriteLockTargets) =
+            // An exact key can now name a row absent from the old write view.
+            match Storage.rowsAtClaimedUniqueKeys session.Store database table target.Keys with
+            | [] -> ()
+            | rows ->
+                let held = Set.ofList target.RowIds
+                let unclaimed = rows |> List.filter (fun row -> not (Set.contains row held))
+                if not unclaimed.IsEmpty then
+                    Storage.acquireTransactionWriteTargets timeout snapshot database table unclaimed []
+
+        let resolveDrivingReads waitForPending (transaction: Transaction) claims =
+            let resolveClaim = function
+            | (_, _, claim: Executor.WriteReadDependencies) as entry when claim.DrivingPoints.IsEmpty -> entry
+            | database, table, claim ->
+                let resolve (driver: Executor.DrivingWritePoint) =
+                    match tableAt driver.DriverDatabase driver.DriverTable transaction, tableAt database table transaction with
+                    | Some source, Some gate ->
+                        match Storage.rowsAtClaimedUniqueKeys transaction.Snapshot driver.DriverDatabase driver.DriverTable driver.DriverTarget.Keys with
+                        | [ id ] ->
+                            source.RowsArray.TryFind id
+                            |> Option.bind (fun row ->
+                                let values = [ row[driver.DriverColumnIndex] ]
+                                Storage.tryPrimaryWriteLockTargets transaction.Snapshot gate values
+                                |> Option.map (fun target -> values, target))
+                        | _ -> None
+                    | _ -> None
+
+                let resolved = List.choose resolve claim.DrivingPoints
+                let rows = resolved |> List.collect (snd >> _.RowIds)
+                let keys =
+                    if waitForPending then
+                        resolved |> List.collect (fun (_, target) -> if target.RowIds.IsEmpty then target.Keys else [])
+                    else []
+                let probes: Executor.PrimaryWriteReadProbe list =
+                    // A miss in the driving lookup does not take a gap. A
+                    // row found by that lookup may disappear while waiting.
+                    resolved |> List.map (fun (values, target) -> { Values = values; ProtectGap = not target.RowIds.IsEmpty })
+                database, table,
+                { claim with
+                    RetainedRows = claim.RetainedRows @ rows
+                    WaitKeys = claim.WaitKeys @ keys
+                    PrimaryProbes = claim.PrimaryProbes @ probes }
+            List.map resolveClaim claims
+
         let initialReadSnapshot = readSnapshot transaction
-        let readTargets = readClaims pendingConnection initialReadSnapshot
+        let plannedReads = readClaims pendingConnection initialReadSnapshot
+        let drivingPoints = plannedReads |> List.collect (fun (_, _, claim) -> claim.DrivingPoints) |> List.distinct
+        let initialReadSnapshot, plannedReads =
+            if drivingPoints.IsEmpty then initialReadSnapshot, plannedReads
+            else
+                let releases =
+                    drivingPoints |> List.collect (fun driver ->
+                        driver.DriverTarget.Keys |> List.choose (Storage.prepareUniqueProbeRelease initialReadSnapshot.Snapshot driver.DriverDatabase driver.DriverTable))
+                // The update owns the driver before reading its stored key.
+                // A collation-equivalent replacement can change the binary probe.
+                for driver in drivingPoints do
+                    let target = driver.DriverTarget
+                    Storage.acquireTransactionWriteSearchTargets timeout initialReadSnapshot.Snapshot driver.DriverDatabase driver.DriverTable target.RowIds target.Keys
+                    lockPublishedWriteRows initialReadSnapshot.Snapshot driver.DriverDatabase driver.DriverTable target
+                let refreshed = refreshCommitted initialReadSnapshot
+                if protectGaps then
+                    for driver in drivingPoints do
+                        for key in driver.DriverTarget.Keys do
+                            Storage.protectMissingPrimaryWriteKey timeout session.Store refreshed.Snapshot driver.DriverDatabase driver.DriverTable key
+                releases |> List.iter (fun release -> release refreshed.Snapshot)
+                refreshed, readClaims pendingConnection refreshed
+
+        let readTargets = resolveDrivingReads pendingConnection.IsSome initialReadSnapshot plannedReads
         let acquireScanOffset timeout (transaction: Transaction) database table (scan: Executor.MaterializedWriteRead option) =
             match scan with
             | Some { Offset = (_ :: _) as rows } ->
@@ -3084,7 +3155,19 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                 // An owner can commit a new row or move an existing row
                 // across the boundary while the range scan waits.
                 let refreshed = refreshCommitted initialReadSnapshot
-                refreshed, readClaims None refreshed
+                let observed =
+                    readTargets |> List.collect (fun (database, table, claim) ->
+                        claim.PrimaryProbes |> List.choose (fun probe ->
+                            if probe.ProtectGap then Some(database, table, probe.Values) else None))
+                    |> Set.ofList
+                let refreshedReads =
+                    readClaims None refreshed |> resolveDrivingReads false refreshed
+                    |> List.map (fun (database, table, claim) ->
+                        let probes = claim.PrimaryProbes |> List.map (fun probe ->
+                            if probe.ProtectGap || not (Set.contains (database, table, probe.Values) observed) then probe
+                            else { probe with ProtectGap = true })
+                        database, table, { claim with PrimaryProbes = probes })
+                refreshed, refreshedReads
 
         let primaryProbes =
             readTargets
@@ -3094,8 +3177,9 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
 
         let retainPrimaryGaps remaining (transaction: Transaction) database table values =
             if transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable then
-                for key in values do
-                    Storage.acquireMissingPrimaryGap remaining session.Store transaction.Snapshot database table key
+                for probe: Executor.PrimaryWriteReadProbe in values do
+                    if probe.ProtectGap then
+                        Storage.acquireMissingPrimaryGap remaining session.Store transaction.Snapshot database table probe.Values
 
         let acquireReadRows remaining (transaction: Transaction) database table rows =
             if not (List.isEmpty rows) then
@@ -3117,11 +3201,6 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                     if timeLeft <= TimeSpan.Zero then raise (Storage.LockWaitTimeout database)
                     timeLeft
 
-                let tableAt (database: string) table (tx: Transaction) =
-                    match tx.Snapshot.Databases.TryGetValue (database.ToLowerInvariant()) with
-                    | true, tables -> Map.tryFind (normalizeTableName table) tables.Value
-                    | false, _ -> None
-
                 // A delete and insert can leave the same key on a different
                 // row. Hold a shared lock on the identity in the statement's
                 // refreshed snapshot before using that row in the update.
@@ -3140,7 +3219,7 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                                 retainPrimaryGaps (remaining database) snapshot database table values
                                 let claims =
                                     values
-                                    |> List.choose (Storage.tryPrimaryWriteLockTargets snapshot.Snapshot current)
+                                    |> List.choose (fun probe -> Storage.tryPrimaryWriteLockTargets snapshot.Snapshot current probe.Values)
                                     |> List.filter (fun claim -> claim.RowIds |> List.exists (fun row -> not (Set.contains row held)))
                                 let rows = claims |> List.collect _.RowIds |> List.distinct
 
@@ -3186,7 +3265,7 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
 
         match targets, readTargets with
         | [], [] ->
-            if pendingReads.IsEmpty && primaryProbes.IsEmpty && not scanned then session
+            if pendingReads.IsEmpty && primaryProbes.IsEmpty && drivingPoints.IsEmpty && not scanned then session
             else
                 let snapshot =
                     if transaction.Isolation = ReadUncommitted || not primaryProbes.IsEmpty then refreshReadRows transaction
@@ -3231,15 +3310,7 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
 
             if writeSearch then
                 for database, table, target in targets do
-                    // The protected key may now name a row absent from the
-                    // old write view. Wait for that row before refreshing its image.
-                    match Storage.rowsAtClaimedUniqueKeys session.Store database table target.Keys with
-                    | [] -> ()
-                    | rows ->
-                        let held = Set.ofList target.RowIds
-                        let unclaimed = rows |> List.filter (fun row -> not (Set.contains row held))
-                        if not unclaimed.IsEmpty then
-                            Storage.acquireTransactionWriteTargets timeout transaction.Snapshot database table unclaimed []
+                    lockPublishedWriteRows transaction.Snapshot database table target
             if canRefresh then
                 let refreshed = refreshReadRows transaction
                 // Take the shared gap before dropping the short-lived probe key.
