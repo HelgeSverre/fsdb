@@ -7060,6 +7060,52 @@ let tests =
 
               run contender "INSERT INTO gate VALUES (9223372036854775811,0)" 1UL |> ignore
 
+          testCase "joined-view updates lock exact decimal partner keys and gaps"
+          <| fun _ ->
+              let run session sql expected =
+                  let next, result = handle session sql
+                  Expect.equal result (Affected expected) sql
+                  next
+
+              let store = Fsdb.Storage.create ()
+              let setup = create 1 store
+              for sql in
+                  [ "CREATE TABLE parent (id DECIMAL(23,5) PRIMARY KEY,n INT)"
+                    "CREATE TABLE partner (id DECIMAL(23,5),seq INT,PRIMARY KEY(id,seq))"
+                    "CREATE TABLE gate (id DECIMAL(23,5) PRIMARY KEY,delta INT)"
+                    "INSERT INTO parent VALUES (9007199254740993.00004,10),(9007199254740993,10),(9007199254740994,10)"
+                    "INSERT INTO partner VALUES (9007199254740993.00004,20),(9007199254740993,20),(9007199254740994,20)"
+                    "INSERT INTO gate VALUES (9007199254740993.00001,7),(9007199254740993.00009,13),(9007199254740994,19)"
+                    "CREATE VIEW active AS SELECT p.id,p.n,s.seq FROM parent p JOIN partner s ON p.id=s.id" ] do
+                  TestSupport.Sql.expectOk (handle setup sql |> snd) sql
+
+              let contender = run (create 3 store) "SET SESSION innodb_lock_wait_timeout=1" 0UL
+              let probe sql =
+                  let transaction = run contender "START TRANSACTION" 0UL
+                  let transaction, result = handle transaction sql
+                  run transaction "ROLLBACK" 0UL |> ignore
+                  result
+
+              let update predicate =
+                  "UPDATE active a JOIN (SELECT id AS gate_id,delta FROM gate) g ON g.gate_id=a.id "
+                  + "SET a.n=a.n+g.delta WHERE a.seq BETWEEN 20 AND 22 AND " + predicate
+
+              for isolation, predicate, affected, competing, waits in
+                  [ "REPEATABLE READ", "a.id=9007199254740993.00004", 0UL, "INSERT INTO gate VALUES (9007199254740993.00005,0)", true
+                    "READ COMMITTED", "a.id=9007199254740993.00004", 0UL, "INSERT INTO gate VALUES (9007199254740993.00005,0)", false
+                    "REPEATABLE READ", "a.id=9007199254740993", 0UL, "INSERT INTO gate VALUES (9007199254740993,0)", true
+                    "READ COMMITTED", "a.id=9007199254740994 AND a.id=9007199254740994.0", 1UL, "UPDATE gate SET delta=32 WHERE id=9007199254740994", true
+                    "REPEATABLE READ", "a.id=9007199254740993.000041", 0UL, "INSERT INTO gate VALUES (9007199254740993.00005,0)", false ] do
+                  let writer = run (create 2 store) ("SET SESSION TRANSACTION ISOLATION LEVEL " + isolation) 0UL
+                  let writer = run writer "START TRANSACTION" 0UL
+                  let writer = run writer (update predicate) affected
+                  try
+                      let result = probe competing
+                      if waits then TestSupport.Sql.expectError 1205 result predicate
+                      else Expect.equal result (Affected 1UL) predicate
+                  finally
+                      run writer "ROLLBACK" 0UL |> ignore
+
           testCase "joined-view primary gaps follow savepoints and consistent read views"
           <| fun _ ->
               let run session sql expected =

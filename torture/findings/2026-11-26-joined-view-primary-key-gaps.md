@@ -136,6 +136,29 @@ A separate composite check used an unsigned leading key above
 order. Both engines blocked inserts and key moves between the
 neighbors and allowed inserts outside that interval.
 
+## Exact decimal keys
+
+Joined updates can use an exact `DECIMAL` equality to claim an outer
+physical primary key, including through a derived table or CTE that
+renames the key. The planner keeps fractional precision above `2^53`. An integer
+literal takes the decimal key type before storage checks whether the
+value fits the declared precision and scale. Equivalent exact numeric
+literals such as `9007199254740994` and `9007199254740994.0` agree.
+
+With a `DECIMAL(23,5)` partner key, the pinned MySQL 8.4.11 image and
+Fsdb both protect a missing key's interval at REPEATABLE READ and allow
+insertions there at READ COMMITTED. An existing key retains a shared
+row lock at both levels. Conflicting equalities and a fractional value
+that exceeds the stored scale leave the audited interval free. Both
+engines also wait for a pending insert of the exact fractional key.
+After commit, the update sees the new row and changes its target.
+After rollback, it affects zero rows.
+
+All twelve exact-number checks match through both derived and CTE
+projections. The four pending-insert schedules also match.
+The scientific-notation control still updates two targets on Fsdb where
+MySQL updates one.
+
 ## Prepared XA and restart
 
 A branch with only the zero-row update allows gap inserts after

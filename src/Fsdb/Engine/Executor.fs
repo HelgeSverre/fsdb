@@ -42174,8 +42174,14 @@ let internal transactionWriteReadClaims
                         | _ -> None)
                     |> tryAllSome
 
+                let isExactJoinNumber = function
+                    | VDecimal _ -> true
+                    | value -> isIntegerJoinLiteral value
+
                 let readBounds () =
-                    let isKey = Storage.isIntegerKeyType
+                    let isKey = function
+                        | TDecimal _ -> true
+                        | columnType -> Storage.isIntegerKeyType columnType
                     let columnTypes = outerColumnTypes.Value
                     let conditions = update.Joins |> List.collect (_.On >> conjuncts)
                     let edges = qualifiedColumnEqualities conditions
@@ -42183,8 +42189,8 @@ let internal transactionWriteReadClaims
 
                     if edges.Length <> conditions.Length
                        || not (edges |> List.forall (joinEdge isKey columnTypes >> Option.isSome))
-                       || not (where |> List.forall (isJoinPredicate isKey isIntegerJoinLiteral columnTypes)) then Map.empty
-                    else joinBounds isKey isIntegerJoinLiteral columnTypes edges where
+                       || not (where |> List.forall (isJoinPredicate isKey isExactJoinNumber columnTypes)) then Map.empty
+                    else joinBounds isKey isExactJoinNumber columnTypes edges where
 
                 let planReads (sources: (string * PhysicalProjection) list) =
                     let written =
@@ -42204,7 +42210,7 @@ let internal transactionWriteReadClaims
                     let conflicts =
                         outerLiterals |> List.exists (fun (owner, column, literal) ->
                             match literal, Map.tryFind (mutationColumnKey (owner, column)) bounds with
-                            | LiteralValue value, Some bound when isIntegerJoinLiteral value -> value <> bound
+                            | LiteralValue value, Some bound when isExactJoinNumber value -> Value.compare value bound <> 0
                             | _ -> false)
 
                     match written with
@@ -42224,7 +42230,15 @@ let internal transactionWriteReadClaims
                                         Map.tryFind (mutationColumnKey (alias, column.Name)) bounds
                                         |> Option.bind (fun value ->
                                             tryPhysicalProjectionColumn projection column.Name
-                                            |> Option.map (fun physical -> physical.Name, value)))
+                                            |> Option.map (fun physical ->
+                                                // Integer literals compare exactly with DECIMAL. Use the
+                                                // stored key type and leave scale checking to storage.
+                                                let value =
+                                                    match physical.Type, value with
+                                                    | TDecimal _, VInt number -> VDecimal(decimal number)
+                                                    | TDecimal _, VUInt number -> VDecimal(decimal number)
+                                                    | _ -> value
+                                                physical.Name, value)))
                                 let primaryBound column =
                                     boundColumns
                                     |> List.choose (fun (name, value) -> if equalsIgnoreCase name column then Some value else None)

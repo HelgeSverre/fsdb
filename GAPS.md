@@ -3607,7 +3607,9 @@ implementation effort:
    published row, including after a delete and reinsert. The same holds
    through [unfiltered derived projections and simple CTEs](benchmarks/results/2026-11-25-bound-joined-view-update.md#locks-through-projected-outer-sources),
    including renamed keys. Exact primary-key probes also support
-   [unsigned integer keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#unsigned-primary-keys).
+   [unsigned integer keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#unsigned-primary-keys)
+   and [exact decimal primary keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#exact-decimal-keys)
+   on outer read operands.
    [Audited materialized scans](benchmarks/results/2026-11-25-bound-joined-view-update.md#locks-through-materialized-outer-sources)
    retain shared locks according to scan order, early termination, and
    isolation. At REPEATABLE READ and SERIALIZABLE, an absent fully bound
@@ -3619,7 +3621,7 @@ implementation effort:
    prepared XA claims with and without WAL. Both boundaries widen
    once no writer or consistent read view retains a deleted key. Direct updates and
    `ON UPDATE CASCADE` across databases also wait on the destination
-   gap. Broader scans, noninteger key types, and other join access paths
+   gap. Broader scans, other noninteger key types, and other join access paths
    remain open. An audited
    [nested checked view LEFT JOINed to a window CTE](torture/findings/2026-11-17-nested-window-outer-view.md)
    correctly remains read only, matching MySQL's metadata, rows, CHECK OPTION
