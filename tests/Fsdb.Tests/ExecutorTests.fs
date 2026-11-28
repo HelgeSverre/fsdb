@@ -15258,6 +15258,43 @@ let tests =
                     Expect.equal (runDefault store (absent "")) emptyResult "the independent key has no candidates"
                     TestSupport.Sql.expectError 1690 (runDefault store (absent "FORCE INDEX (recent)")) "the forced ref lookup evaluates the key"
 
+                testCase "ordinary scalar comparisons skip the right operand after NULL"
+                <| fun _ ->
+                    let store = newStore ()
+                    for sql in
+                        [ "CREATE TABLE bounds(id INT PRIMARY KEY, cutoff BIGINT, stamp BIGINT)"
+                          "INSERT INTO bounds VALUES (1,NULL,-9223372036854775808),(2,0,-9223372036854775808)" ] do
+                        TestSupport.Sql.expectOk (runDefault store sql) sql
+
+                    for op in [ "="; "<>"; "<"; "<="; ">"; ">=" ] do
+                        let comparison = $"cutoff {op} stamp-1"
+                        let projected = $"SELECT {comparison} AS v FROM bounds WHERE id=1"
+                        let filtered = $"SELECT id FROM bounds WHERE id=1 AND ({comparison})"
+                        Expect.equal (runDefault store projected) (ResultSet([ "v" ], [ [ None ] ])) projected
+                        Expect.equal (runDefault store filtered) (ResultSet([ "id" ], [])) filtered
+
+                    let literal = "SELECT NULL <= (9223372036854775807+1) AS v"
+                    Expect.equal (runDefault store literal) (ResultSet([ "v" ], [ [ None ] ])) literal
+
+                    for sql in
+                        [ "SELECT stamp-1>=cutoff FROM bounds WHERE id=1"
+                          "SELECT cutoff<=stamp-1 FROM bounds WHERE id=2"
+                          "SELECT cutoff<=>stamp-1 FROM bounds WHERE id=1" ] do
+                        TestSupport.Sql.expectError 1690 (runDefault store sql) sql
+
+                    TestSupport.Sql.expectError 1054 (runDefault store "SELECT cutoff<=missing FROM bounds WHERE id=1") "bind the column"
+                    TestSupport.Sql.expectError 1305 (runDefault store "SELECT cutoff<=absent_function(stamp) FROM bounds WHERE id=1") "bind the function"
+                    TestSupport.Sql.expectError 1582 (runDefault store "SELECT cutoff<=ABS(1,2) FROM bounds WHERE id=1") "validate the call's argument count"
+                    TestSupport.Sql.expectError 1582 (runDefault store "SELECT cutoff<=ST_AREA() FROM bounds WHERE id=1") "validate a spatial call's argument count"
+                    TestSupport.Sql.expectError 1241 (runDefault store "SELECT cutoff<=(SELECT 1,2) FROM bounds WHERE id=1") "bind the scalar subquery's width"
+                    TestSupport.Sql.expectError 1241 (runDefault store "SELECT NULL<=COALESCE((SELECT 1,2),3)") "bind a nested scalar subquery's width"
+                    TestSupport.Sql.expectError 1582 (runDefault store "SELECT NULL<=(SELECT ABS(1,2))") "bind a nested native call"
+                    TestSupport.Sql.expectError 1193 (runDefault store "SELECT NULL<=@@unknown_for_null_check") "bind a system variable"
+                    TestSupport.Sql.expectError 1690 (runDefault store "SELECT cutoff<=(9223372036854775807+1) FROM bounds WHERE id=1") "convert a closed integer bound"
+                    let scalar = "SELECT cutoff<=(SELECT stamp-1 FROM bounds) AS v FROM bounds WHERE id=1"
+                    Expect.equal (runDefault store scalar) (ResultSet([ "v" ], [ [ None ] ])) "skip scalar subquery execution"
+                    TestSupport.Sql.expectOk (runDefault store "UPDATE bounds SET stamp=0 WHERE id=1 AND cutoff<=stamp-1") "skip the mutation's right operand"
+
                 testCase "correlated byte LIKE prefixes bound physical and materialized candidates"
                 <| fun _ ->
                     let mutable calls = 0

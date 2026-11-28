@@ -3572,6 +3572,12 @@ let private validateFunctionName (registry: Registry) (dbName: string) (name: st
         || (lookupScopedFunction registry dbName name |> Option.isSome)
     if known then Ok() else Error(unknownFunction name)
 
+let private scalarArityError registry dbName = function
+    | FuncCall(name, arguments) ->
+        lookupScopedFunction registry dbName name
+        |> Option.bind (fun scalar -> Functions.tryScalarArgumentError scalar arguments.Length)
+    | _ -> None
+
 /// Whether `expr` contains an aggregate call *anywhere*, not just at the
 /// top level — `SELECT COUNT(*) + 1 FROM t` or a `WHERE`-style predicate
 /// nesting one inside a `HAVING`-shaped expression both need this to switch
@@ -7541,6 +7547,15 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
         |> Result.bind (fun left -> evalRowOperand ctx b |> Result.bind (rowComparisonResult ctx op left))
     | BinOp(And, a, b) -> evalLogicalAnd (eval a) (fun () -> eval b)
     | BinOp(Or, a, b) -> evalLogicalOr (eval a) (fun () -> eval b)
+    | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq as op), left, right) ->
+        eval left
+        |> Result.bind (function
+            | VNull when op <> NullSafeEq ->
+                evalNullLeftComparison ctx op left right
+            | leftValue ->
+                eval right
+                |> Result.bind (comparisonResultWithNulls
+                    ctx left (tryColumnDefForExpr ctx left) leftValue right (tryColumnDefForExpr ctx right) op))
     | BinOp(op, a, b) ->
         // Value arithmetic has no error channel, so the closest expression
         // frame maps signed and unsigned domain exceptions to error 1690.
@@ -7549,17 +7564,6 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
             |> Result.bind (fun va ->
                 eval b
                 |> Result.bind (fun vb ->
-                    let compareWith comparison =
-                        comparisonResultWithNulls
-                            ctx
-                            a
-                            (tryColumnDefForExpr ctx a)
-                            va
-                            b
-                            (tryColumnDefForExpr ctx b)
-                            comparison
-                            vb
-
                     // An ENUM is a number in numeric context: `status + 0` is
                     // the declaration ordinal, not 0 from a non-numeric label.
                     let arith (f: Value -> Value -> Value) =
@@ -7600,13 +7604,8 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                     | Mul -> Ok(arith Value.mul)
                     | Div -> divide (Value.divWithIntermediatePrecision (divisionPrecisionIncrement ()))
                     | IntDiv -> divide Value.intDiv
-                    | Eq -> compareWith Eq
-                    | Neq -> compareWith Neq
-                    | Lt -> compareWith Lt
-                    | Lte -> compareWith Lte
-                    | Gt -> compareWith Gt
-                    | Gte -> compareWith Gte
-                    | NullSafeEq -> compareWith NullSafeEq))
+                    | Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq ->
+                        Error(1105, "comparison operator escaped scalar evaluation")))
         with
         | Value.UnsignedOutOfRange ->
             let expression = InformationSchema.exprToSql (BinOp(op, a, b))
@@ -8696,12 +8695,16 @@ and private evalConditionalResult ctx expression evaluate =
 /// Only audited, original builtins can execute during descriptor inference.
 /// Runtime bindings and subqueries retain their materialization boundary.
 and private isLiteralConstantExpression registry expression =
-    let closed = isLiteralConstantExpression registry
+    isClosedExpression registry false expression
+
+and private isClosedExpression registry allowAssignments expression =
+    let closed = isClosedExpression registry allowAssignments
     match expression with
     | Lit _ | IntroducedLiteral _ | ConnectionLiteral _ | ApproximateLiteral _ -> true
     | Neg _ | Not _ | IsNull _ | IsNotNull _ | IsTrue _ | IsFalse _
     | BinOp _ | Cast _ | Expression.CollationOverride _ | Like _ | Between _ | In _ | Case _ ->
         Expression.children expression |> List.forall closed
+    | AssignUserVariable(_, value) when allowAssignments -> closed value
     | FuncCall(name, arguments) ->
         let audited =
             match name.ToUpperInvariant() with
@@ -11948,6 +11951,7 @@ and private describeQueryColumnDescriptorsInScope
                     | argument -> metadataOfExpr context.Value argument
                 Functions.tryGeohashArgumentDiagnostic registry metadata node)
             |> Option.orElseWith (fun () -> geometryArgumentDiagnostic isGeometry node)
+            |> Option.orElseWith (fun () -> scalarArityError registry dbName node)
         validateExpressionBindings resolve
             (fun nested ->
                 match describeSelect seen dbName ctes scopes nested with
@@ -13053,9 +13057,9 @@ and private elidedWhereTruth context where =
     else None
 
 and private validateUnevaluatedExpression allowAggregates (context: EvalContext) expression =
-    let rec firstFunctionError expression =
+    let rec firstBindingError expression =
         Expression.children expression
-        |> List.tryPick firstFunctionError
+        |> List.tryPick firstBindingError
         |> Option.orElseWith (fun () ->
             match expression with
             | FuncCall _ when isAggregateCall context.Registry expression ->
@@ -13063,11 +13067,81 @@ and private validateUnevaluatedExpression allowAggregates (context: EvalContext)
             | FuncCall(name, _) ->
                 match validateFunctionName context.Registry context.DbName name with
                 | Error error -> Some error
-                | Ok() -> None
+                | Ok() -> scalarArityError context.Registry context.DbName expression
+            | SystemVariable(scope, variable) ->
+                match currentVariableContext () with
+                | None -> Some(1193, sprintf "Unknown system variable '%s'" variable)
+                | Some bindings ->
+                    match bindings.ReadSystemVariable (scope |> Option.defaultValue "") variable with
+                    | Error error -> Some error
+                    | Ok _ -> None
             | _ -> None)
     validateExpressionInContext context expression
     |> Result.bind (fun () ->
-        firstFunctionError expression |> Option.map Error |> Option.defaultValue (Ok()))
+        firstBindingError expression |> Option.map Error |> Option.defaultValue (Ok()))
+
+and private validateSkippedComparisonOperand context expression =
+    let validateSubqueryWidth expected select =
+        let scope = expressionSubqueryContext context select
+        let validateFunction = validateFunctionName context.Registry context.DbName >> Result.mapError (Err >> InvalidDescription)
+        match describeQueryColumnsInScope context.Store context.Registry context.DbName (QueryBody(PlainSelect select)) (Some scope) validateFunction with
+        | Ok columns when columns.Length <> expected -> Error(1241, sprintf "Operand should contain %d column(s)" expected)
+        | Error(InvalidDescription(Err(code, message))) -> Error(code, message)
+        | _ -> Ok()
+
+    let rec validateNestedWidths = function
+        | Subquery select -> validateSubqueryWidth 1 select
+        | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq), (Row items as row), Subquery select)
+        | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq), Subquery select, (Row items as row)) ->
+            validateSubqueryWidth items.Length select |> Result.bind (fun () -> validateNestedWidths row)
+        | nested -> Expression.children nested |> traverse validateNestedWidths |> Result.map ignore
+
+    match expression with
+    | Star _ -> Error(1054, "Invalid use of '*'")
+    | Placeholder _ -> Error(1064, "unbound prepared-statement placeholder")
+    | Subquery select -> validateSubqueryWidth 1 select
+    | _ ->
+        let allowAggregates = context.Clause <> WhereClause && context.Clause <> OnClause && context.Clause <> GroupStatement
+        validateUnevaluatedExpression allowAggregates context expression
+        |> Result.bind (fun () -> validateNestedWidths expression)
+
+and private evalNullLeftComparison context operator left right =
+    validateSkippedComparisonOperand context right
+    |> Result.bind (fun () ->
+        let leftColumn = tryDirectColumnForExpr context left |> Option.map snd
+        let closedBound =
+            leftColumn
+            |> Option.exists (fun column ->
+                match column.Type with
+                | TDate | TDateTime _ | TTimestamp _ | TTime _ -> true
+                | ty -> isExactIntegerIndexType ty)
+            && isClosedExpression context.Registry true right
+
+        // The metadata probe also checks computed ref keys before a row exists.
+        let correlatedRefBound =
+            if operator = Eq && metadataProbe.Value && context.Clause = WhereClause && context.Outer.IsSome
+               && (leftColumn |> Option.exists (_.Type >> isExactIntegerIndexType)) then
+                match right, Map.toList context.Qualifiers with
+                | BinOp((Add | Sub), _, _), [ qualifier, (columns, _) ] ->
+                    (tryCorrelatedOuterScope (correlatedProbeSource qualifier columns) right).IsSome
+                | _ -> false
+            else false
+
+        // The field comparison can evaluate a closed bound during conversion.
+        if closedBound || correlatedRefBound then
+            let evaluate () = evalExpr context right
+            if (match right with LiteralValue _ -> true | _ -> Diagnostics.isSuppressed ()) then
+                evaluate () |> Result.map (fun _ -> VNull)
+            else
+                let result, conditions = Diagnostics.capture evaluate
+                for condition in conditions do Diagnostics.record condition
+                match result with
+                | Ok value when value <> VNull ->
+                    for condition in conditions do
+                        if condition.Code = 1292 then Diagnostics.record condition
+                | _ -> ()
+                result |> Result.map (fun _ -> VNull)
+        else Ok VNull)
 
 and private deferProbeOverflow context expression fallback = function
     | Error(1690, _) -> validateUnevaluatedExpression true context expression |> Result.map (fun () -> fallback)

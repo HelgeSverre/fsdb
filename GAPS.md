@@ -3314,6 +3314,9 @@ implementation effort:
    [Signed BIGINT overflow](torture/findings/2026-11-27-explain-analyze-correlated-top-n.md#signed-bigint-overflow-and-empty-reads)
    now follows the audited evaluation order for constant-empty filters,
    ordered probes, and result metadata.
+   [NULL scalar comparisons](torture/findings/2026-11-27-explain-analyze-correlated-top-n.md#null-left-scalar-comparisons)
+   skip row-dependent right operands after binding and preserve conversion of
+   closed bounds on the audited integer and temporal fields.
    Other computed lookup keys, residual predicates, and broader
    aggregate shapes still need work.
 

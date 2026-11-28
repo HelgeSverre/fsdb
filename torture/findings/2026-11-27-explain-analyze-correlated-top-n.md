@@ -204,3 +204,26 @@ in that row's binding scope and defers the error to evaluation on
 actual result rows. The pinned MySQL 8.4.11 replay matched all 89
 observations, including grouped and windowed empty reads, prepared
 limits, wire column types, FOUND_ROWS, and writes.
+
+### NULL left scalar comparisons
+
+The six ordinary scalar comparison operators return NULL when the left
+operand is NULL. Binding still checks names, registered function arities,
+and scalar subquery width. Runtime evaluation skips a row-dependent right
+operand, including a subquery that would otherwise produce an overflow or
+multiple rows. NULL-safe equality still evaluates both operands.
+
+MySQL can convert a closed bound before comparison with an integer or
+temporal field. That conversion can raise an error, emit warnings, or
+assign a session variable. The scalar path preserves those effects for the
+audited bounds. Correlated ref lookup can also evaluate the computed key
+before reading a row. Row comparisons, constant-sort elimination, and some
+conversion diagnostics still differ.
+
+The pinned MySQL replay matches 89 of 105 evaluation cases, up from 32.
+The separate closed-bound matrix matches 130 of 135 observations. The
+isolated correlated query returns NULL for a NULL left operand, including
+with the index ignored. In the larger seeded query, non-NULL cutoffs can
+still reach the overflowing row where MySQL stops at LIMIT. `FORCE INDEX
+(edge)` preserves the ordered read in that fixture and returns the same
+rows as MySQL.

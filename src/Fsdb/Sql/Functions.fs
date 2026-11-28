@@ -370,31 +370,40 @@ let private anyNull (args: Value list) : bool =
 /// ruled NULL out, so every call site isn't re-deriving the same default.
 let private req (v: Value) : string = v |> toText |> Option.defaultValue ""
 
+let private nativeParameterCountMessage (name: string) =
+    sprintf "Incorrect parameter count in the call to native function '%s'" name
+
 let private nativeParameterCountError (name: string) : 'a =
-    raise (SqlError(1582, sprintf "Incorrect parameter count in the call to native function '%s'" name))
+    raise (SqlError(1582, nativeParameterCountMessage name))
 
-let private exactArity name expected (invoke: Scalar) : Scalar =
-    fun arguments ->
-        if List.length arguments = expected then
-            invoke arguments
-        else
-            nativeParameterCountError name
+let private scalarArgumentChecks = Runtime.CompilerServices.ConditionalWeakTable<Scalar, int -> (int * string) option>()
 
-let private minimumArity name minimum (invoke: Scalar) : Scalar =
-    fun arguments ->
-        if List.length arguments >= minimum then
-            invoke arguments
-        else
-            nativeParameterCountError name
+let private withScalarArgumentCheck check (scalar: Scalar) =
+    scalarArgumentChecks.Add(scalar, check)
+    scalar
 
-let private arityRange name minimum maximum (invoke: Scalar) : Scalar =
-    fun arguments ->
-        let count = List.length arguments
+let internal tryScalarArgumentError (scalar: Scalar) count =
+    match scalarArgumentChecks.TryGetValue scalar with
+    | true, check -> check count
+    | false, _ -> None
 
-        if count >= minimum && count <= maximum then
-            invoke arguments
-        else
-            nativeParameterCountError name
+let private arityError name accepts count =
+    if accepts count then None else Some(1582, nativeParameterCountMessage name)
+
+// Pattern-matched implementations already check arity when invoked.
+let private declareArity name minimum maximum =
+    withScalarArgumentCheck (arityError name (fun count -> count >= minimum && count <= maximum))
+
+let private checkedArity name accepts (invoke: Scalar) : Scalar =
+    let check = arityError name accepts
+    withScalarArgumentCheck check (fun arguments ->
+        match check (List.length arguments) with
+        | Some(code, message) -> raise (SqlError(code, message))
+        | None -> invoke arguments)
+
+let private exactArity name expected = checkedArity name ((=) expected)
+let private minimumArity name minimum = checkedArity name (fun count -> count >= minimum)
+let private arityRange name minimum maximum = checkedArity name (fun count -> count >= minimum && count <= maximum)
 
 /// A value as the 64-bit pattern MySQL's bit-oriented functions (BIN, OCT,
 /// CONV, HEX) read it as: those treat their argument as `BIGINT UNSIGNED`,
@@ -2686,7 +2695,7 @@ let internal tryTimeLocale (locale: string) =
 let internal defaultTimeLocale = TemporalLocale.tryFind "en_US" |> Option.get
 
 let internal dateFormatFn (locale: TemporalLocale.Names) : Scalar =
-    function
+    declareArity "DATE_FORMAT" 2 2 <| function
     | [ d; f ] when not (anyNull [ d; f ]) ->
         match dateFormatParts d, toText f with
         | Some parts, Some fmt ->
@@ -2803,7 +2812,7 @@ let private zeroAwareTimePart (fromZero: ZeroDateTime -> int) (fromTime: TimeVal
     | _ -> VNull
 
 let internal dayNameFn (locale: TemporalLocale.Names) : Scalar =
-    function
+    declareArity "DAYNAME" 1 1 <| function
     | [ v ] when not (anyNull [ v ]) ->
         tryDateTimeValue v
         |> Option.map (fun date -> VString(locale.Days.[(int date.DayOfWeek + 6) % 7]))
@@ -2812,7 +2821,7 @@ let internal dayNameFn (locale: TemporalLocale.Names) : Scalar =
     | _ -> nativeParameterCountError "DAYNAME"
 
 let internal monthNameFn (locale: TemporalLocale.Names) : Scalar =
-    function
+    declareArity "MONTHNAME" 1 1 <| function
     | [ v ] when not (anyNull [ v ]) ->
         tryDateTimeValue v
         |> Option.map (fun date -> VString(locale.Months.[date.Month - 1]))
@@ -2821,7 +2830,7 @@ let internal monthNameFn (locale: TemporalLocale.Names) : Scalar =
     | _ -> nativeParameterCountError "MONTHNAME"
 
 let internal weekFn defaultMode: Scalar =
-    function
+    declareArity "WEEK" 1 2 <| function
     | [ v ] when not (anyNull [ v ]) ->
         asDateOnly v |> Option.map (weekOf defaultMode >> fst >> int64 >> VInt) |> Option.defaultValue VNull
     | [ v; m ] when not (anyNull [ v; m ]) ->
@@ -3144,7 +3153,7 @@ let private fromDaysFn: Scalar =
 let private unixEpoch = DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Unspecified)
 
 let internal unixTimestampFn (zone: SqlTimeZone) : Scalar =
-    function
+    declareArity "UNIX_TIMESTAMP" 0 1 <| function
     | [] -> VInt(int64 (DateTime.UtcNow - unixEpoch).TotalSeconds)
     | [ VZeroDate date ] when isInvalidDate date -> VInt 0L
     | [ VZeroDateTime dateTime ] when isInvalidDate (zeroDateOfDateTime dateTime) -> VInt 0L
@@ -3170,7 +3179,7 @@ let private fromUnixSeconds (zone: SqlTimeZone) (ts: Value) : DateTime option =
         try Some(sqlTimeZoneFromUtc zone (unixEpoch.AddSeconds secs)) with :? ArgumentOutOfRangeException -> None
 
 let internal fromUnixTimeFn (zone: SqlTimeZone) (locale: TemporalLocale.Names) : Scalar =
-    function
+    declareArity "FROM_UNIXTIME" 1 2 <| function
     | [ ts ] when not (anyNull [ ts ]) -> fromUnixSeconds zone ts |> Option.map VDateTime |> Option.defaultValue VNull
     | [ ts; f ] when not (anyNull [ ts; f ]) ->
         match toText f, fromUnixSeconds zone ts with
@@ -3609,8 +3618,8 @@ let internal substringSearchFunction (name: string) (collation: Collation.Collat
         | _ -> nativeParameterCountError name
     | _ -> invalidArg (nameof name) (sprintf "Unsupported substring-search function: %s" name)
 
-let private locateFn = substringSearchFunction "LOCATE" Collation.defaultCollation
-let private instrFn = substringSearchFunction "INSTR" Collation.defaultCollation
+let private locateFn = substringSearchFunction "LOCATE" Collation.defaultCollation |> declareArity "LOCATE" 2 3
+let private instrFn = substringSearchFunction "INSTR" Collation.defaultCollation |> declareArity "INSTR" 2 2
 
 let private replaceFn: Scalar =
     function
@@ -3624,7 +3633,7 @@ let private replaceFn: Scalar =
     | _ -> VNull
 
 let private insertStringFn: Scalar =
-    function
+    declareArity "insert" 4 4 <| function
     | [ source; position; length; replacement ] when not (anyNull [ source; position; length; replacement ]) ->
         let position = integerArgument position
         let length = integerArgument length
@@ -4249,14 +4258,20 @@ let private aesDecryptBlockMode (configuration: AesConfiguration) (key: byte[]) 
         finally
             CryptographicOperations.ZeroMemory register
 
+let private aesArgumentCountError (name: string) (configuration: AesConfiguration) count =
+    if count < 2 then Some(1582, nativeParameterCountMessage name)
+    else
+        let requiresInitializationVector = configuration.CipherMode <> AesEcb
+        let reportedName = if requiresInitializationVector then name.ToLowerInvariant() else name
+        arityError reportedName (fun count -> count <= 6 && (not requiresInitializationVector || count >= 3)) count
+
 let private aesArguments (functionName: string) (configuration: AesConfiguration) (args: Value list) : (byte[] * byte[] * byte[]) option =
+    aesArgumentCountError functionName configuration args.Length
+    |> Option.iter (fun (code, message) -> raise (SqlError(code, message)))
     match args with
     | data :: key :: rest ->
         let requiresInitializationVector = configuration.CipherMode <> AesEcb
         let reportedFunctionName = if requiresInitializationVector then functionName.ToLowerInvariant() else functionName
-
-        if rest.Length > 4 || (requiresInitializationVector && rest.IsEmpty) then
-            nativeParameterCountError reportedFunctionName
 
         if not requiresInitializationVector && rest.Length = 1 then
             Diagnostics.warning 1618 "<IV> option ignored"
@@ -4305,7 +4320,7 @@ let private aesArguments (functionName: string) (configuration: AesConfiguration
 let aesEncrypt (blockEncryptionMode: string) : Scalar =
     let configuration = aesConfiguration blockEncryptionMode
 
-    fun args ->
+    withScalarArgumentCheck (aesArgumentCountError "AES_ENCRYPT" configuration) <| fun args ->
         match aesArguments "AES_ENCRYPT" configuration args with
         | None -> VNull
         | Some(input, key, initializationVector) ->
@@ -4319,7 +4334,7 @@ let aesEncrypt (blockEncryptionMode: string) : Scalar =
 let aesDecrypt (blockEncryptionMode: string) : Scalar =
     let configuration = aesConfiguration blockEncryptionMode
 
-    fun args ->
+    withScalarArgumentCheck (aesArgumentCountError "AES_DECRYPT" configuration) <| fun args ->
         match aesArguments "AES_DECRYPT" configuration args with
         | None -> VNull
         | Some(input, key, initializationVector) ->
@@ -4590,7 +4605,7 @@ let private sha2Fn: Scalar =
     | _ -> VNull
 
 let private formatFn: Scalar =
-    function
+    declareArity "FORMAT" 2 3 <| function
     | ([ n; d ] | [ n; d; _ ]) as arguments ->
         if anyNull arguments then
             VNull
@@ -5064,8 +5079,9 @@ let regexpFunctionWithCompiler compile (name: string) (collation: Collation.Coll
 let regexpFunction name collation = regexpFunctionWithCompiler Regexp.compile name collation
 
 let private requiredRegexpFunction name =
-    regexpFunction name Collation.defaultCollation
-    |> Option.defaultWith (fun () -> invalidOp (sprintf "Unknown built-in regular expression function: %s" name))
+    match regexpFunction name Collation.defaultCollation, regexpArity name with
+    | Some scalar, Some(minimum, maximum) -> declareArity name minimum maximum scalar
+    | _ -> invalidOp (sprintf "Unknown built-in regular expression function: %s" name)
 
 // ---------------------------------------------------------------------------
 // Math/misc.
@@ -5620,7 +5636,7 @@ let private bytesOfVector (fs: float32[]) : byte[] =
 /// `STRING_TO_VECTOR('[1.05, -17.8]')` / `TO_VECTOR` — MySQL rejects the
 /// empty vector, non-numeric elements, and more than 16383 dimensions.
 let private stringToVectorFn: Scalar =
-    function
+    declareArity "string_to_vector" 1 1 <| function
     | [ VNull ] -> VNull
     | [ (VBytes b | VBinaryLiteral b) ] -> VBytes b // already a vector — MySQL passes it through
     | [ v ] ->
@@ -5656,7 +5672,7 @@ let private stringToVectorFn: Scalar =
 /// rendering: 5 fractional digits, lowercase `e`, always-signed two-digit
 /// exponent, comma-separated with no spaces (`[1.05000e+00,-1.78000e+01]`).
 let private vectorToStringFn: Scalar =
-    function
+    declareArity "vector_to_string" 1 1 <| function
     | [ VNull ] -> VNull
     | [ (VBytes b | VBinaryLiteral b) ] ->
         vectorOfBytes b
@@ -5668,7 +5684,7 @@ let private vectorToStringFn: Scalar =
     | _ -> raise (SqlError(1582, "Incorrect parameter count in the call to native function 'vector_to_string'"))
 
 let private vectorDimFn: Scalar =
-    function
+    declareArity "vector_dim" 1 1 <| function
     | [ VNull ] -> VNull
     | [ (VBytes b | VBinaryLiteral b) ] -> VInt(int64 (vectorOfBytes b).Length)
     | [ v ] -> vectorError (sprintf "'%s'" (toText v |> Option.defaultValue ""))
@@ -5681,7 +5697,7 @@ let private vectorDimFn: Scalar =
 /// numbers can't be oracle-verified. COSINE is `1 - cos(a,b)`, EUCLIDEAN is
 /// the L2 norm of the difference, DOT is the raw dot product.
 let private distanceFn: Scalar =
-    function
+    declareArity "distance" 3 3 <| function
     | args when anyNull args -> VNull
     | [ (VBytes b1 | VBinaryLiteral b1); (VBytes b2 | VBinaryLiteral b2); metric ] ->
         let v1 = vectorOfBytes b1
@@ -5901,8 +5917,8 @@ let private requireSameSrid (functionName: string) (first: Geometry) (second: Ge
 
     first, second
 
-let private binaryGeometryWithSameSridFn functionName operation: Scalar =
-    function
+let private binaryGeometryWithSameSridFn (functionName: string) operation: Scalar =
+    declareArity (functionName.ToLowerInvariant()) 2 2 <| function
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
     | [ first; second ] ->
@@ -5922,7 +5938,7 @@ let private geometryFromTextFn requiredKind functionName: Scalar =
         | Some _ -> geometryError functionName (sprintf "%s is not a %s" (req value) (geometryTypeName requiredKind))
         | None -> geometryError functionName (sprintf "'%s'" (req value))
 
-    function
+    declareArity functionName 1 3 <| function
     | [ VNull ]
     | [ VNull; _ ]
     | [ _; VNull ]
@@ -5944,7 +5960,7 @@ let private geometryFromWkbFn requiredKind functionName: Scalar =
         | Some _ -> geometryError functionName "the WKB geometry has a different type"
         | None -> geometryError functionName "invalid WKB"
 
-    function
+    declareArity functionName 1 3 <| function
     | [ VNull ]
     | [ VNull; _ ]
     | [ _; VNull ]
@@ -5965,7 +5981,7 @@ let private geometryToTextFn functionName: Scalar =
         if GeometryCoordinates.hasNonFiniteCoordinates geometry then VNull
         else geometry |> prepareSerializedGeometry functionName axisOrder |> geometryToText |> VString
 
-    function
+    declareArity functionName 1 2 <| function
     | [ VNull ]
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
@@ -5980,7 +5996,7 @@ let private geometryToWkbFn functionName: Scalar =
         |> geometryToWkb
         |> VBytes
 
-    function
+    declareArity functionName 1 2 <| function
     | [ VNull ]
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
@@ -5989,7 +6005,7 @@ let private geometryToWkbFn functionName: Scalar =
     | _ -> nativeParameterCountError functionName
 
 let private geometryTypeFn: Scalar =
-    function
+    declareArity "st_geometrytype" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         match legacyGeometryArgument "ST_GEOMETRYTYPE" value |> _.Shape |> geometryKind with
@@ -6008,7 +6024,7 @@ let private geometryDimensionFn: Scalar =
         | GMultiPolygon _ -> 2
         | GGeometryCollection geometries -> geometries |> List.map (fun geometry -> dimension geometry.Shape) |> List.append [ -1 ] |> List.max
 
-    function
+    declareArity "st_dimension" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         match (geometryArgument "ST_DIMENSION" value).Shape with
@@ -6017,7 +6033,7 @@ let private geometryDimensionFn: Scalar =
     | _ -> nativeParameterCountError "st_dimension"
 
 let private geometryIsEmptyFn: Scalar =
-    function
+    declareArity "st_isempty" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         match geometryArgument "ST_ISEMPTY" value with
@@ -6026,7 +6042,7 @@ let private geometryIsEmptyFn: Scalar =
     | _ -> nativeParameterCountError "st_isempty"
 
 let private pointCoordinateFn functionName select: Scalar =
-    function
+    declareArity functionName 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         match (spatialOperationArgument functionName value).Shape with
@@ -6035,7 +6051,7 @@ let private pointCoordinateFn functionName select: Scalar =
     | _ -> nativeParameterCountError functionName
 
 let private geometrySridFn: Scalar =
-    function
+    declareArity "st_srid" 1 2 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         let geometry = geometryArgument "ST_SRID" value
@@ -6046,7 +6062,7 @@ let private geometrySridFn: Scalar =
     | _ -> nativeParameterCountError "st_srid"
 
 let private geometryTransformFn: Scalar =
-    function
+    declareArity "st_transform" 2 2 <| function
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
     | [ value; targetValue ] ->
@@ -6079,7 +6095,7 @@ let private geometryTransformFn: Scalar =
     | _ -> nativeParameterCountError "st_transform"
 
 let private geometrySwapXYFn: Scalar =
-    function
+    declareArity "st_swapxy" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         geometryArgument "ST_SwapXY" value
@@ -6087,8 +6103,8 @@ let private geometrySwapXYFn: Scalar =
         |> VGeometry
     | _ -> nativeParameterCountError "st_swapxy"
 
-let private geometryPropertyFn functionName property: Scalar =
-    function
+let private geometryPropertyFn (functionName: string) property: Scalar =
+    declareArity (functionName.ToLowerInvariant()) 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         geometryArgument functionName value
@@ -6096,8 +6112,8 @@ let private geometryPropertyFn functionName property: Scalar =
         |> Option.defaultValue VNull
     | _ -> nativeParameterCountError (functionName.ToLowerInvariant())
 
-let private indexedGeometryPropertyFn functionName property: Scalar =
-    function
+let private indexedGeometryPropertyFn (functionName: string) property: Scalar =
+    declareArity (functionName.ToLowerInvariant()) 2 2 <| function
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
     | [ value; index ] ->
@@ -6277,7 +6293,7 @@ let private geometryDistanceFn: Scalar =
                     | _ -> raise (SqlError(1235, "This version of MySQL doesn't yet support 'ST_DISTANCE for non-point geographic geometries'"))
                 metres |> Option.map (fun metres -> VDouble(metres / factor)) |> Option.defaultValue VNull
 
-    function
+    declareArity "st_distance" 2 3 <| function
     | [ VNull; _ ]
     | [ _; VNull ]
     | [ VNull; _; _ ]
@@ -6336,7 +6352,7 @@ let private geometryValidityFn (name: string) project: Scalar =
     let functionName = name.ToLowerInvariant()
     let argument = if name = "ST_Validate" then validatedGeometryArgument else gisGeometryArgument
 
-    function
+    declareArity name 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         let geometry = argument functionName value
@@ -6349,7 +6365,7 @@ let private geometryValidityFn (name: string) project: Scalar =
     | _ -> nativeParameterCountError name
 
 let private geometrySimplicityFn: Scalar =
-    function
+    declareArity "ST_IsSimple" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         let name = "st_issimple"
@@ -6384,7 +6400,8 @@ let internal jsonDoubleArgument (json: string) : float * int option =
         | _ -> 0.0, Some 3156
     with :? JsonException -> 0.0, Some 3156
 
-let private pointConstructorFn: Scalar = function
+let private pointConstructorFn: Scalar =
+    declareArity "point" 2 2 <| function
     | [ VGeometry _; _ ] | [ _; VGeometry _ ] ->
         raise (SqlError(1210, "Incorrect arguments to point"))
     | [ x; y ] ->
@@ -6578,7 +6595,7 @@ let private geometryGeohashFn: Scalar =
 
     let readLength = function VNull -> 0L | value -> geohashInteger name "geohash max length" value
 
-    function
+    declareArity "st_geohash" 2 3 <| function
     | [ value; length ] ->
         let parsedLength = readLength length
         if value = VNull || length = VNull then VNull
@@ -6620,12 +6637,14 @@ let private geohashCoordinates name hash =
         let display = if nul < 0 then text else text.Substring(0, nul)
         raise (SqlError(1411, $"Incorrect geohash value: '{display}' for function {name}")))
 
-let private geohashCoordinateFn name select: Scalar = function
+let private geohashCoordinateFn name select: Scalar =
+    declareArity name 1 1 <| function
     | [ VNull ] -> VNull
     | [ hash ] -> geohashCoordinates name hash |> select |> VDouble
     | _ -> nativeParameterCountError name
 
-let private pointFromGeohashFn: Scalar = function
+let private pointFromGeohashFn: Scalar =
+    declareArity "st_pointfromgeohash" 2 2 <| function
     | [ hash; srid ] ->
         let name = "st_pointfromgeohash"
         let sridValue = if srid = VNull then 0L else geohashInteger name "SRID" srid
@@ -6687,7 +6706,7 @@ let private pointPropertyFn (functionName: string) coordinate: Scalar =
                 | LongitudeOutOfRange _ -> raiseCoordinateDomainError name (LongitudeOutOfRange number))
             VGeometry { updated with Shape = GPoint(roundTrip nextX, roundTrip nextY) }
 
-    function
+    declareArity functionName 1 2 <| function
     | [ VNull ] -> VNull
     | [ value ] -> evaluate value None
     | [ value; newValue ] ->
@@ -6736,7 +6755,7 @@ let private geometryVertexDistanceFn (name: string) quantity measure : Scalar =
                     if referenceSystem.SemiMajorAxis.IsSome then 3618, "geographic" else 3704, "Cartesian"
                 raise (SqlError(code, $"{functionName}({firstType}, {secondType}) has not been implemented for {system} spatial reference systems."))
 
-    function
+    declareArity name 2 3 <| function
     | [ VNull; _ ]
     | [ _; VNull ]
     | [ VNull; _; _ ]
@@ -6836,7 +6855,7 @@ let private geometryDistanceSphereFn: Scalar =
             VDouble distance)
         |> Option.defaultValue VNull
 
-    function
+    declareArity "st_distance_sphere" 2 3 <| function
     | [ VNull; _ ]
     | [ _; VNull ]
     | [ VNull; _; _ ]
@@ -6847,7 +6866,7 @@ let private geometryDistanceSphereFn: Scalar =
     | _ -> nativeParameterCountError "st_distance_sphere"
 
 let private geometryAreaFn: Scalar =
-    function
+    declareArity "ST_Area" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         let geometry = gisStringGeometryArgument "st_area" value
@@ -6864,7 +6883,7 @@ let private geometryAreaFn: Scalar =
 let private geometryCentroidFn: Scalar =
     let invalid () = raise (SqlError(3037, "Invalid GIS data provided to function st_centroid."))
 
-    function
+    declareArity "ST_Centroid" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] ->
         let geometry =
@@ -6924,7 +6943,7 @@ let private geometryLengthFn: Scalar =
             )
         | Some distance, _, unit -> convertUnit unit distance |> VDouble
 
-    function
+    declareArity "st_length" 1 2 <| function
     | [ VNull ]
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
@@ -6937,7 +6956,7 @@ type private LineInterpolationMode =
     | FractionPoints
     | AbsolutePoint
 
-let private geometryLineInterpolateFn functionName mode: Scalar =
+let private geometryLineInterpolateFn (functionName: string) mode: Scalar =
     let evaluate geometryValue distanceValue =
         let geometry = spatialOperationArgument functionName geometryValue
         let points =
@@ -6988,14 +7007,14 @@ let private geometryLineInterpolateFn functionName mode: Scalar =
         let shape = if mode = FractionPoints then GMultiPoint result else GPoint(List.head result)
         VGeometry { Srid = geometry.Srid; Shape = shape }
 
-    function
+    declareArity (functionName.ToLowerInvariant()) 2 2 <| function
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
     | [ geometry; distance ] -> evaluate geometry distance
     | _ -> nativeParameterCountError (functionName.ToLowerInvariant())
 
 let private geometryEnvelopeFn: Scalar =
-    function
+    declareArity "st_envelope" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] -> geometryArgument "ST_ENVELOPE" value |> requirePlanar "ST_ENVELOPE" |> geometryEnvelope |> VGeometry
     | _ -> nativeParameterCountError "st_envelope"
@@ -7016,7 +7035,7 @@ let private geometryMakeEnvelopeFn: Scalar =
     // Equal coordinates take the second point's lower bound, including signed zero.
     let bounds first second = if first < second then first, second else second, first
 
-    function
+    declareArity "ST_MakeEnvelope" 2 2 <| function
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
     | [ first; second ] ->
@@ -7042,13 +7061,13 @@ let private geometryMakeEnvelopeFn: Scalar =
     | _ -> nativeParameterCountError "ST_MakeEnvelope"
 
 let private geometryConvexHullFn: Scalar =
-    function
+    declareArity "st_convexhull" 1 1 <| function
     | [ VNull ] -> VNull
     | [ value ] -> geometryArgument "ST_CONVEXHULL" value |> requirePlanar "ST_CONVEXHULL" |> geometryConvexHullPlanar |> VGeometry
     | _ -> nativeParameterCountError "st_convexhull"
 
 let private geometrySimplifyFn: Scalar =
-    function
+    declareArity "ST_Simplify" 2 2 <| function
     | [ value; toleranceValue ] ->
         let tolerance = geometryNumericArgument toleranceValue
 
@@ -7104,7 +7123,7 @@ let internal geometryBufferStrategyFn maxPointsPerCircle : Scalar =
 
         points
 
-    function
+    declareArity "st_buffer_strategy" 1 2 <| function
     | [ VNull ]
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
@@ -7127,7 +7146,7 @@ let internal geometryBufferStrategyFn maxPointsPerCircle : Scalar =
     | _ -> nativeParameterCountError "st_buffer_strategy"
 
 let private geometryBufferFn: Scalar =
-    function
+    declareArity "st_buffer" 2 5 <| function
     | args when args.Length < 2 || args.Length > 5 -> nativeParameterCountError "st_buffer"
     | value :: distanceValue :: strategyValues ->
         match value, distanceValue with
@@ -7321,7 +7340,7 @@ let private geometryPredicateFn functionName predicate =
         | "ST_OVERLAPS" -> None
         | _ -> invalidArg (nameof functionName) "unsupported geographic topology predicate"
 
-    function
+    declareArity (functionName.ToLowerInvariant()) 2 2 <| function
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
     | [ firstValue; secondValue ] ->
