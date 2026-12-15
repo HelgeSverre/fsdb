@@ -1802,6 +1802,29 @@ let tests =
                   check $"{expression} IN ('{bound}')" expected [ diagnostic ]
                   check $"{expression} IN ('{bound}','0y')" "1" [ truncatedDouble bound; truncatedDouble "0y" ]
 
+          testCase "correlated BIGINT and DECIMAL fields convert quoted bounds in different domains"
+          <| fun _ ->
+              let session, _ = handle (create 1 (Fsdb.Storage.create ())) "CREATE TABLE o(id INT PRIMARY KEY)"
+              let session, _ = handle session "INSERT INTO o VALUES(1),(2),(3)"
+              let session, _ = handle session "CREATE TABLE i(owner INT,k BIGINT,d DECIMAL(23,3),u BIGINT UNSIGNED)"
+              let session, _ = handle session "INSERT INTO i VALUES(1,9007199254740993,9007199254740993,9007199254740993),(2,NULL,NULL,NULL)"
+              let lower, exact = "9007199254740992x", "9007199254740993x"
+              let check predicate count warnings emptyWarnings =
+                  let sql = $"SELECT (SELECT COUNT(*) FROM i WHERE i.owner=o.id AND {predicate}) AS a FROM o"
+                  let checkRows suffix rows diagnostics =
+                      let current, result = handle session (sql + suffix)
+                      Expect.equal result (ResultSet([ "a" ], rows)) (sql + suffix)
+                      Expect.equal (conditionTriples current) diagnostics (sql + suffix)
+                  checkRows " ORDER BY o.id" [ [ Some count ]; [ Some "0" ]; [ Some "0" ] ] warnings
+                  checkRows " WHERE 0" [] emptyWarnings
+              let listWarnings = [ truncatedDouble lower; truncatedDouble "2x" ]
+              for column in [ "i.k"; "i.u" ] do
+                  check $"{column}='{exact}'" "1" [ truncatedDouble exact ] [ truncatedDouble exact ]
+                  check $"{column} IN ('{lower}','2x')" "0" listWarnings listWarnings
+              check $"i.d='{exact}'" "1" [ truncatedDecimal exact ] []
+              check $"i.d IN ('{lower}')" "0" [ truncatedDecimal lower ] []
+              check $"i.d IN ('{lower}','2x')" "1" listWarnings listWarnings
+
           testCase "decorrelated nullable counts retain conversion warning cardinality"
           <| fun _ ->
               let session = create 1 (Fsdb.Storage.create ())
