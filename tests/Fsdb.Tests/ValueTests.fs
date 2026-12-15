@@ -24,6 +24,12 @@ let private callAgg (name: string) (args: Value list) : Value =
     | Some fn -> fn args
     | None -> failwithf "no such aggregate: %s" name
 
+let private expectGeographicPair expected first second =
+    for a, b in [ first, second; second, first ] do
+        let wkt = $"MULTIPOLYGON(({a}),({b}))"
+        let shape = call "ST_GeomFromText" [ VString wkt; VInt 4326L; VString "axis-order=long-lat" ]
+        Expect.equal (call "ST_IsValid" [ shape ]) (VInt expected) wkt
+
 let tests =
     testList
         "Value"
@@ -2610,62 +2616,65 @@ let tests =
 
                 testCase "geographic multipolygon validity distinguishes rounded edge contacts from overlap"
                 <| fun _ ->
-                    let axis = VString "axis-order=long-lat"
-                    let check expected first second =
-                        for a, b in [ first, second; second, first ] do
-                            let wkt = $"MULTIPOLYGON(({a}),({b}))"
-                            let shape = call "ST_GeomFromText" [ VString wkt; VInt 4326L; axis ]
-                            Expect.equal (call "ST_IsValid" [ shape ]) (VInt expected) wkt
-
                     let right = "(5.23267894 -0.64950635,4.33267894 2.10049365,3.7426418299900632 1.969601469487996,5.23267894 -0.64950635)"
                     let lobe tip = $"({tip},1.23267894 -0.49950635,4.23267894 -0.39950635,{tip})"
-                    check 1L (lobe "3.7426418299900632 1.969601469487996") right
-                    check 0L (lobe "3.7426418299900783 1.969601469487996") right
-                    check 0L (lobe "3.7426418301 1.969601469487996") right
-                    check 1L (lobe "3.7426418299900632 1.969601469487796") right
-                    check 0L (lobe "3.7426418299900632 1.9696014694879809") right
+                    expectGeographicPair 1L (lobe "3.7426418299900632 1.969601469487996") right
+                    expectGeographicPair 0L (lobe "3.7426418299900783 1.969601469487996") right
+                    expectGeographicPair 0L (lobe "3.7426418301 1.969601469487996") right
+                    expectGeographicPair 1L (lobe "3.7426418299900632 1.969601469487796") right
+                    expectGeographicPair 0L (lobe "3.7426418299900632 1.9696014694879809") right
 
                     let north = "(0.0000000001 0,1 2,-1 2,0.0000000001 0)"
                     let south = "(0 0,-1 -1,1 -1,0 0)"
-                    check 1L north "(0 0,-1 -2,1 -2,0 0)"
-                    check 0L north south
-                    check 0L "(-0.0000000001 -0.0000000001,1 2,-1 2,-0.0000000001 -0.0000000001)" south
-                    check 1L "(0.000000001 0,-0.00000001 -0.00000001,0 1,0.000000001 0)" south
+                    expectGeographicPair 1L north "(0 0,-1 -2,1 -2,0 0)"
+                    expectGeographicPair 0L north south
+                    expectGeographicPair 0L "(-0.0000000001 -0.0000000001,1 2,-1 2,-0.0000000001 -0.0000000001)" south
+                    expectGeographicPair 1L "(0.000000001 0,-0.00000001 -0.00000001,0 1,0.000000001 0)" south
 
                     let west tip = $"(0 0,-1 2,-3 0,-1 -2,{tip},0 0)"
                     let east = "(0 0,1 -1,1 1,0 0)"
-                    check 1L (west "0 -0.0000000001") east
-                    check 0L (west "0.0000000001 0") east
-                    check 0L (west "0.000001 0") east
+                    expectGeographicPair 1L (west "0 -0.0000000001") east
+                    expectGeographicPair 0L (west "0.0000000001 0") east
+                    expectGeographicPair 0L (west "0.000001 0") east
 
                     let shared = "98.35131744062943 -11.49819400405076"
                     let close = "98.35131744058366 -11.498194004050555"
-                    check 1L $"(101 -12,{shared},{close},98 -10,99 -9,101 -12)" $"(99 -12,{shared},97 -12,99 -12)"
+                    expectGeographicPair 1L $"(101 -12,{shared},{close},98 -10,99 -9,101 -12)" $"(99 -12,{shared},97 -12,99 -12)"
 
+                testCase "geographic multipolygon validity checks both bearings at nearly equal upper tips"
+                <| fun _ ->
                     let upper = "(3.95 1.2,4 1,5 0.4,3.95 1.2)"
                     let lower tip = $"(4.1 0.6,{tip},2.5 1.9,4.1 0.6)"
-                    check 1L upper (lower "4 1")
-                    check 1L upper (lower "3.999999999999999 1")
-                    check 0L upper (lower "4.000000000000001 0.9999999999999998")
+                    expectGeographicPair 1L upper (lower "4 1")
+                    expectGeographicPair 1L upper (lower "3.999999999999999 1")
+                    expectGeographicPair 0L upper (lower "4.000000000000001 0.9999999999999998")
 
                     let left = "(-1 2,0 0,2 -1,-1 2)"
                     let shifted x = $"(-1 -2,{x} 0,-2 1,-1 -2)"
-                    check 1L left (shifted "-0.00000000000001")
-                    check 1L left (shifted "0")
-                    check 0L left (shifted "0.00000000000001")
-                    check 1L left (shifted "0.00000000000002")
+                    expectGeographicPair 1L left (shifted "-0.00000000000001")
+                    expectGeographicPair 1L left (shifted "0")
+                    expectGeographicPair 0L left (shifted "0.00000000000001")
+                    expectGeographicPair 1L left (shifted "0.00000000000002")
 
-                    check 1L
+                    expectGeographicPair 1L
                         "(6 58,6.2645643024407605 55.844377710914785,9 55,6 58)"
                         "(7 55,6.26456430244076 55.84437771091479,4 57,7 55)"
 
-                    check 1L
+                    expectGeographicPair 1L
                         "(-6.92 4.702,-6.404460077913884 3.422415011751454,-4.0246 0.9493,-6.92 4.702)"
                         "(-6 2,-6.404460077913883 3.4224150117514545,-8 0,-6 2)"
 
-                    check 1L
+                    expectGeographicPair 1L
                         "(-88 -77,-88.19848325238746 -80.97819683238131,-87 -81,-88 -77)"
                         "(-87 -84,-88.19848325238748 -80.9781968323813,-90 -81,-87 -84)"
+
+                testCase "geographic multipolygon validity follows the long arcs beside a collapsed edge"
+                <| fun _ ->
+                    let north x = $"(0.000000001 0,0.00000001 0,{x} 1,0.000000001 0)"
+                    let south = "(0 0,-1 -1,1 -1,0 0)"
+                    expectGeographicPair 0L south (north "0")
+                    expectGeographicPair 1L south (north "1")
+                    expectGeographicPair 0L "(0 0,-1 -2,1 -2,0 0)" (north "-1")
 
                 testCase "geometry validity rejects malformed in-memory component shapes"
                 <| fun _ ->

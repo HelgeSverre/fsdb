@@ -1513,22 +1513,26 @@ type private GeographicRingRelation =
 
 // Andoyer's acos rounds distinct points to zero distance when the
 // uncontracted dot product reaches one.
-let private geographicInverseRoundsToZeroWith sine (lat1, lon1) (lat2, lon2) =
-    sine lat1 * sine lat2 + cos lat1 * cos lat2 * cos (lon2 - lon1) >= 1.0
+let private geographicInverseRoundsToZeroWith sinCos (lat1, lon1) (lat2, lon2) =
+    let struct (s1, c1) = sinCos lat1
+    let struct (s2, c2) = sinCos lat2
+    s1 * s2 + c1 * c2 * cos (lon2 - lon1) >= 1.0
 
-let private geographicInverseRoundsToZero = geographicInverseRoundsToZeroWith sin
+let private geographicInverseRoundsToZero =
+    geographicInverseRoundsToZeroWith (fun latitude -> struct (sin latitude, cos latitude))
 
 let private geographicRoundedContact first second =
     // Near a pole a one-bit difference in sin can create a contact. Require
     // agreement with the sine recovered from the smaller cosine component.
-    let polarSine latitude =
-        if abs latitude <= Math.PI / 4.0 then sin latitude
-        else
-            let c = cos latitude
-            Math.CopySign(sqrt (Math.FusedMultiplyAdd(-c, c, 1.0)), latitude)
+    let polarSinCos latitude =
+        let c = cos latitude
+        let s =
+            if abs latitude <= Math.PI / 4.0 then sin latitude
+            else Math.CopySign(sqrt (Math.FusedMultiplyAdd(-c, c, 1.0)), latitude)
+        struct (s, c)
 
     geographicInverseRoundsToZero first second
-    && geographicInverseRoundsToZeroWith polarSine first second
+    && geographicInverseRoundsToZeroWith polarSinCos first second
 
 let private geographicCornerHasDirections corner =
     let collapsed = geographicInverseRoundsToZero corner.Vertex
@@ -1593,57 +1597,27 @@ let private geographicUpperArrivalCrosses side corner boundary =
     // The boundary reverses after the arrival test.
     && side destination origin incoming * side origin destination corner.Following > 0
 
-let private geographicRoundedArrival flattening azimuth side =
-    let bounds first last =
-        // Boost applies the section expansion to longitude. Latitude
-        // receives the default single epsilon on each side.
-        geographicEdgeBoundsRadians flattening (first, last) |> expandGeographicBounds 1.0
-
-    let hitsEdge incoming tip origin destination =
-        // A rounded inverse puts the tip on the latitude-ordered edge only
-        // when it faces forward and straddles the arriving arc.
-        fst incoming <= fst tip && fst origin <= fst destination
-        && abs (azimuth origin destination) <= Math.PI / 2.0
-        && side incoming tip origin * side incoming tip destination < 0
-        && geographicBoundsIntersect (bounds incoming tip) (bounds origin destination)
-
-    fun corner boundary ->
-        let tip, origin = corner.Vertex, boundary.Vertex
-        let crosses =
-            hitsEdge corner.Previous tip origin boundary.Following
-            && side origin boundary.Following corner.Previous * side origin boundary.Following corner.Following < 0
-
-        // The interior check reverses both rings. An exterior touch leaves
-        // both neighboring vertices on the left of the clockwise edge.
-        if crosses then GeographicRingRelation.Overlap
-        elif hitsEdge corner.Following tip origin boundary.Previous then
-            let outside = side origin boundary.Previous
-            if outside corner.Following > 0 && outside corner.Previous > 0
-               && side corner.Following tip corner.Previous < 0 then GeographicRingRelation.ExteriorTouch
-            else GeographicRingRelation.Overlap
-        else GeographicRingRelation.CheckContainment
-
 let private geographicSharedCornerOverlaps side first second =
     // The interior walk runs clockwise. A rounded exit has no reliable
     // bearing at the vertex, but each incoming arc still has a direction.
-    let vertex = first.Vertex
+    let vertex, other = first.Vertex, second.Vertex
     let firstIn, firstOut = first.Following, first.Previous
     let secondIn, secondOut = second.Following, second.Previous
-    let collapsed = geographicInverseRoundsToZero vertex
+    let collapsed = geographicInverseRoundsToZero
     let singleRoundedExit =
-        collapsed firstOut <> collapsed secondOut
-        && not (collapsed firstIn || collapsed secondIn)
-        && not (equalGeographicCoordinates vertex firstOut || equalGeographicCoordinates vertex secondOut)
+        collapsed vertex firstOut <> collapsed other secondOut
+        && not (collapsed vertex firstIn || collapsed other secondIn)
+        && not (equalGeographicCoordinates vertex firstOut || equalGeographicCoordinates other secondOut)
     if not singleRoundedExit then false
     else
         let firstTurn = side firstIn vertex firstOut
-        let secondTurn = side secondIn vertex secondOut
+        let secondTurn = side secondIn other secondOut
         // The intersection strategy measures the entry from the lower latitude.
         let entrySide =
             if fst firstIn <= fst vertex then side firstIn vertex secondIn
             else -(side vertex firstIn secondIn)
         let exitSide = side firstIn vertex secondOut
-        let oppositeExitSide = side secondIn vertex firstOut
+        let oppositeExitSide = side secondIn other firstOut
 
         // Only reject overlaps established by the incoming arcs. Comparing
         // the two exits would treat a rounded azimuth as due north.
@@ -1653,6 +1627,59 @@ let private geographicSharedCornerOverlaps side first second =
             not (secondTurn < 0 && outside)
         else
             not (firstTurn = entrySide && oppositeExitSide = exitSide && exitSide > 0)
+
+// Three distinct endpoints can round to one contact. Check all three
+// distances before using either long edge to classify the turn.
+let private geographicRoundedTriple tip origin neighbor =
+    let collapsed = geographicInverseRoundsToZeroWith geographicTipSinCos
+    not (equalGeographicCoordinates origin neighbor || equalGeographicCoordinates tip neighbor)
+    && geographicRoundedContact tip neighbor
+    && collapsed tip origin && collapsed tip neighbor && collapsed origin neighbor
+
+let private geographicRoundedArrival flattening azimuth side corner boundary =
+    let tip, origin = corner.Vertex, boundary.Vertex
+    let before, after = boundary.Previous, boundary.Following
+    let collapsed = geographicInverseRoundsToZero origin
+    let shortIn, shortOut = collapsed before, collapsed after
+
+    // An arrival needs both rays at the tip and at least one at the boundary.
+    let supported =
+        match shortIn, shortOut with
+        | false, false -> true
+        | true, false -> geographicRoundedTriple tip origin before
+        | false, true -> geographicRoundedTriple tip origin after
+        | true, true -> false
+
+    let bounds first last =
+        let arc = geographicEdgeBoundsRadians flattening (first, last)
+        // A corner with a collapsed ray needs the long arcs themselves
+        // to overlap. Section padding alone can create a false contact.
+        if shortIn || shortOut then arc else expandGeographicBounds 1.0 arc
+
+    let hitsEdge incoming destination =
+        fst incoming <= fst tip && fst origin <= fst destination
+        && abs (azimuth origin destination) <= Math.PI / 2.0
+        && side incoming tip origin * side incoming tip destination < 0
+        && geographicBoundsIntersect (bounds incoming tip) (bounds origin destination)
+
+    // The interior check reverses both rings. An exterior touch can only
+    // rule out containment when both boundary rays have direction.
+    let clockwiseArrival () =
+        let outside = side origin before
+        if outside corner.Following > 0 && outside corner.Previous > 0
+           && side corner.Following tip corner.Previous < 0 then
+            if shortOut then GeographicRingRelation.CheckContainment else GeographicRingRelation.ExteriorTouch
+        else GeographicRingRelation.Overlap
+
+    if not supported || not (geographicCornerHasDirections corner) then GeographicRingRelation.CheckContainment
+    elif not shortOut && hitsEdge corner.Previous after
+         && side origin after corner.Previous * side origin after corner.Following < 0 then
+        GeographicRingRelation.Overlap
+    elif shortIn && hitsEdge corner.Following after && side corner.Previous tip after <> 0
+         && geographicSharedCornerOverlaps side corner boundary then
+        GeographicRingRelation.Overlap
+    elif not shortIn && hitsEdge corner.Following before then clockwiseArrival ()
+    else GeographicRingRelation.CheckContainment
 
 let private geographicRingRelation referenceSystem =
     let _, flattening = geographicIntersectionSpheroid referenceSystem
@@ -1673,14 +1700,13 @@ let private geographicRingRelation referenceSystem =
         if a.Vertex = b.Vertex then
             if geographicSharedCornerOverlaps side a b then GeographicRingRelation.Overlap
             else GeographicRingRelation.CheckContainment
-        else
-            let coincident = equalGeographicCoordinates a.Vertex b.Vertex
-            if not (coincident || geographicRoundedContact a.Vertex b.Vertex)
-               || not (geographicCornerHasDirections a && geographicCornerHasDirections b) then
-                GeographicRingRelation.CheckContainment
-            elif not coincident then combine (arrival a b) (arrival b a)
-            elif geographicUpperArcsCross flattening side a b || upperArrival a b || upperArrival b a then GeographicRingRelation.Overlap
+        elif equalGeographicCoordinates a.Vertex b.Vertex then
+            if geographicCornerHasDirections a && geographicCornerHasDirections b
+               && (geographicUpperArcsCross flattening side a b || upperArrival a b || upperArrival b a) then
+                GeographicRingRelation.Overlap
             else GeographicRingRelation.CheckContainment
+        elif geographicRoundedContact a.Vertex b.Vertex then combine (arrival a b) (arrival b a)
+        else GeographicRingRelation.CheckContainment
 
     fun first second ->
         match geographicRingContacts referenceSystem first second with

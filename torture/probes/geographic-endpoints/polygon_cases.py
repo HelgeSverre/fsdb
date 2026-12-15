@@ -102,6 +102,13 @@ def rounded_components():
         right = [(-2, -1), (0, longitude), (1, -2)]
         yield from orientations(f"upper_tips_{i}", left, right, precision=14)
 
+    # The two southern vertices of the northern triangle give a zero
+    # inverse distance. The bearings of its long edges still matter.
+    for depth, longitude in [(1, 0), (1, 1), (2, -1)]:
+        south = [(0, 0), (-depth, -1), (-depth, 1)]
+        north = [(0, 1e-9), (0, 1e-8), (1, longitude)]
+        yield from orientations(f"short_edge_{depth}_{longitude}", south, north)
+
 
 def cases(seed=9176):
     shell = square(0, 10)
