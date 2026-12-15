@@ -636,7 +636,7 @@ let rec private predicateRejectsNullRows (qualifier: string) =
     | IsNotNull(QualifiedCol(owner, _)) -> equalsIgnoreCase owner qualifier
     | _ -> false
 
-let private nullableJoinQualifiers (select: SelectStmt) =
+let private nullableJoinSources from joins =
     let rec sourceScope = function
         | FromItem.Qualified qualifier -> Set.singleton (qualifier.ToLowerInvariant()), Set.empty
         | FromItem.Grouped(source, joins) -> joinScope source joins
@@ -650,7 +650,10 @@ let private nullableJoinQualifiers (select: SelectStmt) =
                 | RightJoin | NaturalRightJoin -> left
                 | _ -> Set.empty
             Set.union left right, Set.unionMany [ nullable; rightNullable; optional ]) (sourceScope source)
-    select.From |> Option.map (fun source -> joinScope source select.Joins |> snd) |> Option.defaultValue Set.empty
+    joinScope from joins |> snd
+
+let private nullableJoinQualifiers (select: SelectStmt) =
+    select.From |> Option.map (fun source -> nullableJoinSources source select.Joins) |> Option.defaultValue Set.empty
 
 /// Signed and unsigned integers share one key when equal: an unsigned value
 /// within the signed range is keyed as its signed twin.
@@ -27758,6 +27761,16 @@ and private fullTextScoreValues rowId computed =
     |> List.map (fun (_, _, scores) -> VDouble(tryFullTextScore rowId scores |> Option.defaultValue 0.0))
     |> Array.ofList
 
+// A missing document has zero relevance, even when an outer join inside
+// a grouped operand supplies NULL for the synthetic score column.
+and private fullTextScoreReferences nullable (qualifier: string) synthetic =
+    let nullExtended = Set.contains (qualifier.ToLowerInvariant()) nullable
+    synthetic
+    |> List.map (fun (node, name) ->
+        let score = QualifiedCol(qualifier, name)
+        if nullExtended then node, Case(None, [ IsNull score, Lit(VDouble 0.0) ], Some score)
+        else node, score)
+
 and private fullTextMutationSources
     (storeForSource: FromItem -> Store)
     (dbName: string)
@@ -27816,11 +27829,10 @@ and private fullTextMutationSources
                             )))
                 |> Result.map (List.choose id)
                 |> Result.map (fun prepared ->
+                    let scoreReferences = fullTextScoreReferences (nullableJoinSources from joins)
                     let replacements =
                         prepared
-                        |> List.collect (fun (qualifier, _, synthetic) ->
-                            synthetic
-                            |> List.map (fun (node, name) -> node, QualifiedCol(qualifier, name)))
+                        |> List.collect (fun (qualifier, _, synthetic) -> scoreReferences qualifier synthetic)
 
                     let sources =
                         prepared
@@ -28096,37 +28108,10 @@ and private runFullTextSelect
             match prepared with
             | Error error -> error, [], []
             | Ok preparedSources ->
-                let sourceQualifiers source =
-                    FromItem.leaves source
-                    |> List.choose FromItem.tryQualifier
-                    |> List.map _.ToLowerInvariant()
-                    |> Set.ofList
-
-                let nullableSources =
-                    select.Joins
-                    |> List.fold (fun (preceding, nullable) join ->
-                        let joined = sourceQualifiers join.Table
-                        let nullable =
-                            match join.Kind with
-                            | LeftJoin | NaturalLeftJoin -> Set.union nullable joined
-                            | RightJoin | NaturalRightJoin -> Set.union nullable preceding
-                            | _ -> nullable
-                        Set.union preceding joined, nullable)
-                        (sourceQualifiers fromItem, Set.empty)
-                    |> snd
-
+                let scoreReferences = fullTextScoreReferences (nullableJoinQualifiers select)
                 let replacements =
                     preparedSources
-                    |> List.collect (fun plan ->
-                        plan.Synthetic
-                        |> List.map (fun (node, name) ->
-                            let score = QualifiedCol(plan.Source.Qualifier, name)
-                            let value =
-                                if Set.contains (plan.Source.Qualifier.ToLowerInvariant()) nullableSources then
-                                    Case(None, [ IsNull score, Lit(VDouble 0.0) ], Some score)
-                                else
-                                    score
-                            node, value))
+                    |> List.collect (fun plan -> scoreReferences plan.Source.Qualifier plan.Synthetic)
 
                 let sub expression = substituteExprs replacements expression
                 let whereNodes = select.Where |> Option.map collectMatchAgainst |> Option.defaultValue []

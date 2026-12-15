@@ -37,10 +37,63 @@ let private ids (result: QueryResult) : string list =
     | ResultSet(_, rows) -> rows |> List.map (fun r -> r.[0] |> Option.defaultValue "NULL")
     | other -> failtestf "expected a resultset, got %A" other
 
+let private outerScoreTests =
+    let fixture () =
+        let store = create ()
+        for sql in
+            [ "CREATE TABLE teams(id INT PRIMARY KEY, flag INT)"
+              "CREATE TABLE people(id INT PRIMARY KEY)"
+              "CREATE TABLE stories(id INT PRIMARY KEY, pid INT, body TEXT, title TEXT, KEY(pid), FULLTEXT KEY ft(body,title) WITH PARSER ngram)"
+              "INSERT INTO teams VALUES(1,NULL),(2,NULL),(3,NULL),(4,NULL)"
+              "INSERT INTO people VALUES(1),(2),(3)"
+              "INSERT INTO stories VALUES(11,1,'生日快乐','祝福'),(22,2,'日本語','旅行'),(44,4,'生日快乐','祝福')"
+              "CREATE VIEW eligible AS SELECT id,flag FROM teams WHERE id<=3"
+              "CREATE VIEW paired AS SELECT t.id,t.flag,p.id AS pid FROM teams t JOIN people p ON t.id=p.id" ] do
+            TestSupport.Sql.expectOk (run store sql) sql
+        store
+
+    let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
+    let grouped =
+        [ "teams t JOIN (people p LEFT JOIN stories d ON p.id=d.pid) ON t.id=p.id"
+          "teams t JOIN (stories d RIGHT JOIN people p ON p.id=d.pid) ON t.id=p.id" ]
+
+    testList "outer MATCH scores" [
+        testCase "a missing document inside a grouped operand contributes zero" <| fun _ ->
+            let rows = TestSupport.Sql.rows (fixture ())
+            for source in grouped do
+                Expect.equal
+                    (rows $"SELECT t.id,d.id,ROUND({score},6) FROM {source} ORDER BY t.id")
+                    [ [ Some "1"; Some "11"; Some "0.031008" ]
+                      [ Some "2"; Some "22"; Some "0" ]
+                      [ Some "3"; None; Some "0" ] ]
+                    source
+                Expect.equal (rows $"SELECT COUNT({score}),COUNT(d.id) FROM {source}") [ [ Some "3"; Some "2" ] ] source
+                Expect.equal (rows $"SELECT t.id FROM {source} AND {score}=0 ORDER BY t.id") [ [ Some "2" ]; [ Some "3" ] ] source
+
+        testCase "joined assignments and view predicates use the same zero score" <| fun _ ->
+            for source in grouped @ [ "eligible t LEFT JOIN stories d ON d.pid=t.id"; "paired t LEFT JOIN stories d ON d.pid=t.pid" ] do
+                let store = fixture ()
+                Expect.equal (run store $"UPDATE {source} SET t.flag={score}>0") (Affected 3UL) source
+                Expect.equal (run store $"UPDATE {source} SET t.flag=7 WHERE {score}=0") (Affected 2UL) source
+                Expect.equal
+                    (TestSupport.Sql.rows store "SELECT flag FROM teams ORDER BY id")
+                    [ [ Some "1" ]; [ Some "7" ]; [ Some "7" ]; [ None ] ]
+                    source
+
+        testCase "joined deletes distinguish a zero score from a null column" <| fun _ ->
+            for source in grouped @ [ "stories d RIGHT JOIN teams t ON d.pid=t.id"; "eligible t LEFT JOIN stories d ON d.pid=t.id" ] do
+                let store = fixture ()
+                Expect.equal (run store $"DELETE t FROM {source} WHERE {score} IS NULL") (Affected 0UL) source
+                Expect.equal (run store $"DELETE t FROM {source} WHERE NOT {score}") (Affected 2UL) source
+                Expect.equal (ids (run store "SELECT id FROM teams ORDER BY id")) [ "1"; "4" ] source
+    ]
+
 let tests =
     testList
         "fulltext executor"
-        [ testCase "equality join bounds restrict fulltext row preparation"
+        [ outerScoreTests
+
+          testCase "equality join bounds restrict fulltext row preparation"
           <| fun _ ->
               let mutable calls = 0
               let registry =
