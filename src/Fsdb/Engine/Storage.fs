@@ -2346,42 +2346,54 @@ let private coerceValueWithModeAndLengths (enforceLengths: bool) (mode: Temporal
                 | Some d -> finish d
                 | None -> numericFallback None (fun () -> VDouble 0.0)
             | _ -> numericFallback None (fun () -> VDouble 0.0)
-        | TDecimal(_, scale, unsigned) ->
-            // MySQL pads/rounds every stored value to the column's declared
-            // scale (`DECIMAL(10,2)` stores `100` as `100.00`), and later
-            // reads it back at that same scale — `.NET`'s `decimal` carries
-            // its own scale, but round-tripping through `Math.Round` alone
-            // doesn't widen it (`Math.Round(100m, 2)` is still `100`, not
-            // `100.00`), so go through a fixed-point string format instead,
-            // which both rounds and pads in one step.
-            let rescale (d: decimal) =
-                let scaled = Decimal.Parse(d.ToString("F" + string scale, CultureInfo.InvariantCulture), CultureInfo.InvariantCulture)
-
-                if scaled <> d then
-                    Diagnostics.note 1265 (sprintf "Data truncated for column '%s' at row %d" col.Name (Diagnostics.currentRowNumber ()))
-
-                scaled
+        | TDecimal(precision, scale, unsigned) ->
+            let maximum = Value.tryDecimalMaximum precision scale
+            let overflow negative =
+                let bound =
+                    if negative && unsigned then Some(Value.withScale scale 0m)
+                    elif negative then maximum |> Option.map (~-)
+                    else maximum
+                match bound with
+                | Some value when not strict ->
+                    warning 1264 (sprintf "Out of range value for column '%s'" col.Name)
+                    Ok(VDecimal value)
+                | _ -> outOfRange ()
 
             let finish value =
-                if not unsigned || value >= 0m then
-                    Ok(VDecimal(rescale value))
-                elif strict then
-                    outOfRange ()
+                let scaled = Value.withScale scale value
+                // Rounding can carry into the first digit beyond the column.
+                // CAST handles its own limit and diagnostic at the expression.
+                let exceedsPrecision =
+                    enforceLengths && (maximum |> Option.exists (fun limit -> abs scaled > limit))
+                if (unsigned && value < 0m) || exceedsPrecision then overflow (value < 0m)
                 else
-                    warning 1264 (sprintf "Out of range value for column '%s'" col.Name)
-                    Ok(VDecimal(rescale 0m))
+                    let underflow =
+                        match v with
+                        | VDouble number -> number <> 0.0 && value = 0m
+                        | _ -> false
+                    if scaled <> value || underflow then
+                        Diagnostics.note 1265 (sprintf "Data truncated for column '%s' at row %d" col.Name (Diagnostics.currentRowNumber ()))
+                    Ok(VDecimal scaled)
 
+            let fallback () = numericFallback (Some "decimal") (fun () -> VDecimal(Value.withScale scale 0m))
             match v with
             | VDecimal d -> finish d
             | VInt i -> finish (decimal i)
             | VUInt u -> finish (decimal u)
             | VBit(_, value) -> finish (decimal value)
-            | VDouble d -> finish (decimal d)
+            | VDouble d when unsigned && d < 0.0 -> overflow true
+            | VDouble d ->
+                match Value.tryDecimalFromDouble d with
+                | Some number -> finish number
+                | None -> overflow (d < 0.0)
             | VString s ->
                 match parseDecimal s with
                 | Some d -> finish d
-                | None -> numericFallback (Some "decimal") (fun () -> VDecimal(rescale 0M))
-            | _ -> numericFallback (Some "decimal") (fun () -> VDecimal(rescale 0M))
+                | None ->
+                    match parseNumeric s with
+                    | Some number when abs number >= float Decimal.MaxValue -> overflow (number < 0.0)
+                    | _ -> fallback ()
+            | _ -> fallback ()
         | TChar length -> coerceText (Some length) true
         | TVarchar length -> coerceText (Some length) false
         | TTinyText
@@ -12371,8 +12383,15 @@ let internal trackAutoIncrementAssignment assigned firstGenerated lastExplicit =
     | Some(false, value) -> firstGenerated, Some value
     | None -> firstGenerated, lastExplicit
 
+// IGNORE converts the incoming row before key lookup. Skipping a failed
+// row here would also skip a matching ON DUPLICATE KEY UPDATE.
+let private insertCoercionMode store ignoreErrors =
+    let mode = temporalCoercionMode store
+    if ignoreErrors then { mode with Strict = false } else mode
+
 /// Builds one insert candidate without publishing it.
-let private prepareInsertCandidateCore
+let internal prepareInsertCandidate
+    (mode: TemporalCoercionMode)
     (store: Store)
     (dbName: string)
     (tableName: string)
@@ -12389,7 +12408,6 @@ let private prepareInsertCandidateCore
         |> Result.bind (fun indices ->
             alignInsertValues table.Columns indices values
             |> Result.bind (fun raw ->
-                let mode = temporalCoercionMode store
                 let generateAutoOnZero = not store.ExecutionSettings.SqlMode.NoAutoValueOnZero
                 let reservationCount = generatedAutoValueCount mode generateAutoOnZero table indices deferred [ values ]
                 let firstReserved, reservedNext =
@@ -12428,12 +12446,6 @@ let private prepareInsertCandidateCore
                               NextAutoId = nextAutoId
                               AssignedAutoId = assignedAutoId })))))
 
-let internal prepareInsertCandidate store dbName tableName columns values prepare =
-    prepareInsertCandidateCore store dbName tableName columns values Set.empty prepare Ok
-
-let internal prepareInsertCandidateWithDeferred store dbName tableName columns values deferred prepare finish =
-    prepareInsertCandidateCore store dbName tableName columns values deferred prepare finish
-
 type internal PreparedCheckedUpsert =
     { Candidate: PreparedInsertCandidate
       NextId: int64
@@ -12441,7 +12453,7 @@ type internal PreparedCheckedUpsert =
       SetCursor: int64 -> unit }
 
 /// Prepare one candidate against a statement-wide AUTO_INCREMENT reservation.
-let private reservedUpsertPreparation store dbName tableName columns input prepare finish =
+let private reservedUpsertPreparation mode store dbName tableName columns input prepare finish =
     match tableAt store dbName tableName with
     | None -> Error(NoSuchTable(dbName, tableName))
     | Some table ->
@@ -12450,7 +12462,6 @@ let private reservedUpsertPreparation store dbName tableName columns input prepa
         | Some autoIndex ->
             resolveInsertColumns table columns
             |> Result.map (fun indices ->
-                let mode = temporalCoercionMode store
                 let generateAutoOnZero = not store.ExecutionSettings.SqlMode.NoAutoValueOnZero
                 let reservation = checkedUpsertReservation store dbName table input
                 let mutable next = table.NextAutoId
@@ -12763,7 +12774,7 @@ let private insertRowsPreparedCore
                             catalog
                             dbName
                             store.ForeignKeyChecks
-                            (temporalCoercionMode store)
+                            (insertCoercionMode store ignoreErrors)
                             (not store.ExecutionSettings.SqlMode.NoAutoValueOnZero)
                             ignoreErrors
                             db
@@ -12901,8 +12912,10 @@ let internal insertPreparedRowsWithOrdinal
     (prepare: int -> Set<int> -> Value[] -> Result<Value[], StorageError>)
     (finish: int -> Value[] -> Result<Value[], StorageError>)
     : Result<InsertOutcome, StorageError> =
+    let mode = insertCoercionMode store ignoreErrors
     let prepareOne (ordinal, values) =
-        prepareInsertCandidateWithDeferred
+        prepareInsertCandidate
+            mode
             store
             dbName
             tableName
@@ -13288,7 +13301,7 @@ let private upsertRowsInTable
 
                 indices
                 |> Result.bind (fun idxs ->
-                    let mode = temporalCoercionMode store
+                    let mode = insertCoercionMode store ignoreDuplicates
                     let generateAutoOnZero = not store.ExecutionSettings.SqlMode.NoAutoValueOnZero
                     let prepareStandardRow next raw =
                         processRow mode generateAutoOnZero next raw table.Columns Set.empty
@@ -13348,7 +13361,7 @@ let private upsertRowsInTable
                                                 let existing = rows.[pos]
                                                 let mutable nextAfterDuplicate = nextAutoId'
                                                 applyUpdate ordinal existing candidate
-                                                |> Result.bind (coerceMutationRow (temporalCoercionMode store) table.Columns assignedColumns existing)
+                                                |> Result.bind (coerceMutationRow mode table.Columns assignedColumns existing)
                                                 |> Result.bind (fun applied ->
                                                     match checkedAuto, assigned with
                                                     | Some(index, reservation, assignsAuto, setCursor), Some(true, generatedId) ->
@@ -15195,15 +15208,16 @@ let private upsertRowsInStatement store dbName tableName rows prepareCandidate a
 
 let internal upsertRowsDynamically store dbName tableName columns rows prepare reservation applyUpdate checkChangedRow
     assignedColumns foundRows ignoreDuplicates ignoreViewCheck =
+    let mode = insertCoercionMode store ignoreDuplicates
     let preparation =
         match reservation with
         | Some(input, finish, assignsAuto) ->
-            reservedUpsertPreparation store dbName tableName columns input prepare finish
+            reservedUpsertPreparation mode store dbName tableName columns input prepare finish
             |> Result.map (fun reserve values ->
                 reserve values |> Result.map (fun row -> row.Candidate, PreparedAllocation(row, assignsAuto)))
         | None ->
             Ok(fun values ->
-                prepareInsertCandidate store dbName tableName columns values prepare
+                prepareInsertCandidate mode store dbName tableName columns values Set.empty prepare Ok
                 |> Result.map (fun candidate -> candidate, StandardAllocation))
 
     preparation

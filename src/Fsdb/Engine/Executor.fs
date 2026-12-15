@@ -4871,11 +4871,6 @@ let private oversizedCastResult binary =
         (sprintf "Result of %s() was larger than max_allowed_packet (%d) - truncated" name Limits.maxAllowedPacket)
     Ok VNull
 
-let private decimalCastMaximum precision scale =
-    // Exact maxima above 28 digits need a wider decimal representation.
-    if precision > 28 then None
-    else Some(pown 10m (precision - scale) - 1m / pown 10m scale)
-
 let private numericCastSourceText = function
     | VString text -> Some text
     | (VEncodedString _ | VBytes _) as value -> toText value
@@ -8350,11 +8345,12 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                 let warnOutOfRange () =
                     let label = ctx.ProjectionLabel |> Option.defaultValue (SqlText.expression expr)
                     Diagnostics.warning 1264 (sprintf "Out of range value for column '%s' at row %d" label (Diagnostics.currentRowNumber ()))
-                let maximum = decimalCastMaximum precision scale
-                // Storage's decimal parser falls back to zero above System.Decimal's range.
-                // A bounded CAST can still return its exact target maximum in that case.
-                let overflowingText =
+                let maximum = Value.tryDecimalMaximum precision scale
+                // A bounded CAST can still clamp a source outside System.Decimal's range.
+                let overflowBound =
                     match v, maximum with
+                    | VDouble number, Some limit when abs number >= float System.Decimal.MaxValue ->
+                        Some(if number < 0.0 then -limit else limit)
                     | VString prefix, Some limit ->
                         match System.Decimal.TryParse(prefix, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                         | true, _ -> None
@@ -8364,7 +8360,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                                 Some(if number < 0.0 then -limit else limit)
                             | _ -> None
                     | _ -> None
-                match overflowingText with
+                match overflowBound with
                 | Some bound ->
                     warnOutOfRange ()
                     Ok(VDecimal bound)
@@ -36329,7 +36325,8 @@ let rec private executeAsWithViewSources
                 Diagnostics.withRowNumber (rowNumber + 1) (fun () ->
                     result
                     |> Result.bind (fun (firstAuto, lastExplicit, affected, inserted) ->
-                        Storage.prepareInsertCandidateWithDeferred
+                        Storage.prepareInsertCandidate
+                            (temporalCoercionMode snapshot)
                             snapshot
                             db
                             table

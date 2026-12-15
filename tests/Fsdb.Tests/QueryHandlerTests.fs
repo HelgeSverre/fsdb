@@ -3091,6 +3091,61 @@ let tests =
                   | Err(1367, "Illegal double '1e309' value found during parsing") -> ()
                   | result -> failtestf "expected invalid DOUBLE literal for %s, got %A" sql result
 
+          testCase "DOUBLE to DECIMAL conversion preserves distinct round-trip digits"
+          <| fun _ ->
+              let run = queryFixture [ "CREATE TABLE prices(d DECIMAL(23,5) PRIMARY KEY)" ]
+              let insert = "INSERT INTO prices VALUES (9007199254740993.00004e0),(9007199254740993e0),(-9007199254740993.00004e0)"
+              Expect.equal (run insert) (Affected 3UL) "the adjacent DOUBLE keys stay distinct"
+              Expect.equal (run "SELECT d FROM prices ORDER BY d")
+                  (ResultSet([ "d" ], [ [ Some "-9007199254740994.00000" ]; [ Some "9007199254740992.00000" ]; [ Some "9007199254740994.00000" ] ]))
+                  "the exponent literal rounds to DOUBLE before storage"
+              Expect.equal (run "SELECT CAST(1.2345678901234567e0 AS DECIMAL(18,17)) AS f, CAST(1.2345678901234568e18 AS DECIMAL(23,2)) AS i")
+                  (ResultSet([ "f"; "i" ], [ [ Some "1.23456789012345670"; Some "1234567890123456800.00" ] ]))
+                  "CAST uses the same conversion"
+
+          testCase "DECIMAL writes check the rounded value against the column precision"
+          <| fun _ ->
+              let session = create 1 (Fsdb.Storage.create ())
+              let session, _ = handle session "CREATE TABLE amounts(d DECIMAL(5,2))"
+              let session, rejected = handle session "INSERT INTO amounts VALUES (1000e0)"
+              TestSupport.Sql.expectError 1264 rejected "strict storage rejects four integral digits"
+              let session, inserted = handle session "INSERT IGNORE INTO amounts VALUES (-1234567e0),(1e29),(999.995e0),(999.991e0),(1e-29)"
+              Expect.equal inserted (Affected 5UL) "permissive storage clips overflow"
+              Expect.equal (session.Diagnostics |> List.map _.Code) [ 1264; 1264; 1264; 1265; 1265 ] "one diagnostic per converted row"
+              Expect.equal (handle session "SELECT d FROM amounts ORDER BY d" |> snd)
+                  (ResultSet([ "d" ], [ [ Some "-999.99" ]; [ Some "0.00" ]; [ Some "999.99" ]; [ Some "999.99" ]; [ Some "999.99" ] ]))
+                  "overflow and rounding both respect the scale"
+              let session, cast = handle session "SELECT CAST(-1e29 AS DECIMAL(5,2)) AS lo, CAST(1e29 AS DECIMAL(5,2)) AS hi"
+              Expect.equal cast (ResultSet([ "lo"; "hi" ], [ [ Some "-999.99"; Some "999.99" ] ])) "bounded cast limits"
+              Expect.equal (session.Diagnostics |> List.map _.Code) [ 1264; 1264 ] "both casts warn"
+              let session, _ = handle session "CREATE TABLE positive(d DECIMAL(5,2) UNSIGNED)"
+              let session, inserted = handle session "INSERT IGNORE INTO positive VALUES (-1e-29),('1e29')"
+              Expect.equal inserted (Affected 2UL) "both values are clipped"
+              Expect.equal (session.Diagnostics |> List.map _.Code) [ 1264; 1264 ] "unsigned bounds apply before underflow"
+              Expect.equal (handle session "SELECT d FROM positive ORDER BY d" |> snd)
+                  (ResultSet([ "d" ], [ [ Some "0.00" ]; [ Some "999.99" ] ])) "unsigned limits"
+
+          testCase "INSERT IGNORE coerces selected rows and both sides of an upsert"
+          <| fun _ ->
+              let session = create 1 (Fsdb.Storage.create ())
+              let session, _ = handle session "CREATE TABLE amounts(i INT PRIMARY KEY AUTO_INCREMENT, a TINYINT, b VARCHAR(2), d DECIMAL(5,2))"
+              let session, _ = handle session "BEGIN"
+              let check session sql count codes =
+                  let next, result = handle session sql
+                  Expect.equal result (Affected count) sql
+                  Expect.equal (next.Diagnostics |> List.map _.Code) codes "warnings follow column order"
+                  next
+              let warnings = [ 1264; 1265; 1264 ]
+              let session = check session "INSERT IGNORE INTO amounts SELECT 1,200,'abc',1000e0" 1UL warnings
+              let session = check session "INSERT IGNORE INTO amounts VALUES (2,200,'abc',1000e0) ON DUPLICATE KEY UPDATE a=0" 1UL warnings
+              let session = check session "INSERT IGNORE INTO amounts VALUES (1,201,'def',-1000e0) ON DUPLICATE KEY UPDATE a=0,d=-1000e0" 2UL (warnings @ [ 1264 ])
+              let session, _ = handle session "COMMIT"
+              Expect.equal (handle session "SELECT * FROM amounts ORDER BY i" |> snd)
+                  (ResultSet([ "i"; "a"; "b"; "d" ], [ [ Some "1"; Some "0"; Some "ab"; Some "-999.99" ]; [ Some "2"; Some "127"; Some "ab"; Some "999.99" ] ]))
+                  "the duplicate branch updates the stored row"
+              let _, strict = handle session "INSERT INTO amounts VALUES (3,200,'abc',1000e0)"
+              TestSupport.Sql.expectError 1264 strict "IGNORE applies to one statement"
+
           testCase "DECIMAL casts clamp finite text outside System.Decimal range"
           <| fun _ ->
               let session = create 1 (Fsdb.Storage.create ())

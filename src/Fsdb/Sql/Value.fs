@@ -1248,6 +1248,19 @@ let private normalizeExponent (s: string) =
 let private formatDouble (value: float) =
     value.ToString(CultureInfo.InvariantCulture) |> normalizeExponent
 
+/// MySQL converts the shortest round-trip digits. A direct CLR cast
+/// rounds to 15 significant digits and can merge neighboring keys.
+let internal tryDecimalFromDouble (value: float) =
+    let text = value.ToString("R", CultureInfo.InvariantCulture)
+    match Decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture) with
+    | true, number -> Some number
+    | _ -> None
+
+let internal tryDecimalMaximum precision scale =
+    // Exact maxima above 28 digits need a wider decimal representation.
+    if precision > 28 then None
+    else Some(pown 10m (precision - scale) - 1m / pown 10m scale)
+
 /// Fixed-scale DOUBLE text stops at the shortest round-trip digits before
 /// padding zeros. Round the binary value only when those digits exceed scale.
 let formatDoubleWithScale scale (value: float) =
