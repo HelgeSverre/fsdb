@@ -244,6 +244,29 @@ INSERT INTO documents VALUES (1, '東京駅'), (2, '大阪駅');
 SELECT id FROM documents WHERE MATCH(body) AGAINST('東京' IN BOOLEAN MODE);
 ```
 
+A mergeable view can rename an indexed column. Search the name the view
+exposes. A filtered view still ranks matches against the base table's full
+index. A computed expression such as `UPPER(body)` cannot stand in for the
+indexed column. Materialized views cannot supply a full-text index.
+
+In an outer join, a missing document has a `MATCH` score of zero. Use a
+non-nullable document key to distinguish it from a real document with no
+matching terms. The following query returns both rows, with a null
+`d.id` and zero relevance for row 2.
+
+```sql
+CREATE VIEW stations AS
+    SELECT id, body AS station FROM documents WHERE id = 1;
+
+SELECT src.id, d.id, MATCH(d.station) AGAINST('東京' IN BOOLEAN MODE) AS relevance
+FROM documents AS src
+LEFT JOIN stations AS d ON d.id = src.id
+ORDER BY src.id;
+```
+
+The [join and write examples](../torture/findings/2026-12-15-fulltext-outer-joins.md)
+also cover grouped joins, search bounds and concurrent updates.
+
 ## GUI clients and introspection
 
 The introspection surface follows queries sent by real clients. Fixtures cover
@@ -453,8 +476,12 @@ bindings when a session creates a temporary table of the same name.
 
 Direct physical inner-join views accept `UPDATE` against one component table
 and `INSERT` with an explicit column list against one insertable component.
-Outer joins, join-view `DELETE`/`REPLACE`, and one statement that writes
-multiple component tables are refused with MySQL's corresponding errors.
+For views over two base tables joined by an explicit `LEFT JOIN ... ON`
+or `RIGHT JOIN ... ON`, MySQL reports `IS_UPDATABLE = 'NO'` and rejects
+a standalone update. A [joined `UPDATE`](../torture/findings/2026-12-15-fulltext-outer-joins.md#updating-an-outer-join-view)
+can still change one component. Only existing rows are updated, even on
+the nullable side. Join-view `DELETE` and `REPLACE` remain unsupported, as
+do writes to multiple components of the same view in one statement.
 
 Only direct column projections are assignable; computed columns return 1348.
 A component is insertable only when each selected projection for that

@@ -30,4 +30,5 @@ The [native MySQL 8.4.11 oracle](../scripts/fulltext-join-bounds-oracle.py)
 confirms equivalent rows and scores for left and right joins, an owner literal
 in `ON`, and an unmatched owner under `IN`. The focused regression requires
 fewer than 30 virtual preparations in each bounded case and verifies the
-unmatched owner's score is `0`.
+unmatched owner's score is `0`. The [chained and grouped join probes](2026-12-15-fulltext-outer-joins.md#restricting-the-search)
+extend this check to multiple outer joins and optional branches.

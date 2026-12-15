@@ -1435,8 +1435,11 @@ output alias](torture/findings/2026-10-16-having-aggregate-shadow-view.md)
 now retain MySQL's source-column binding, view rows, and physical-target
 UPDATE behavior.
 
-Multi-component writes, outer-join view writes, and join-view DELETE/REPLACE
-are refused with MySQL-compatible errors for the audited shapes.
+Multi-component writes, standalone outer-join view writes, and join-view
+DELETE/REPLACE are refused with MySQL-compatible errors for the audited
+shapes. A [joined UPDATE can still change one component](torture/findings/2026-12-15-fulltext-outer-joins.md#updating-an-outer-join-view)
+of a view over two physical tables connected by a LEFT or RIGHT JOIN with
+an explicit ON condition. The view continues to report IS_UPDATABLE=NO.
 An UPDATE that targets a single-table updatable view as its
 first joined mutation source rewrites to its base table and waits on the physical
 row under contention; renamed exposed columns and CHECK OPTION match the
@@ -1740,7 +1743,7 @@ of their posting and matched rows.
 
 | Gap | MySQL 8.4 | fsdb | Impact | Class |
 |---|---|---|---|---|
-| MATCH planning | optimizer can combine FULLTEXT access with every other access path | bounded AND/OR MATCH predicates stream posting candidates; compatible source-local equality, indexed `IN`, range, and spatial candidates restrict scoring for predicates and projections in single-table and all-inner-join queries; implicit relevance ordering can drive either side of a qualified two-table inner join when the other side is an exact unique probe; [equality chains](torture/findings/2026-10-07-fulltext-join-bounds.md) propagate compatible equality, range, and literal `IN` bounds across inner/cross joins without shrinking the relevance corpus; mixed comparison domains and broader join-shaped combinations still score each owning corpus before joining | medium (scale) | divergence |
+| MATCH planning | optimizer can combine FULLTEXT access with every other access path | Bounded AND/OR searches stream posting candidates. Source-local equality, indexed `IN`, range and spatial bounds can restrict scoring. A qualified inner join with an exact unique probe can follow relevance order from either side. [Inner and cross joins](torture/findings/2026-10-07-fulltext-join-bounds.md) and [eligible outer joins](torture/findings/2026-12-15-fulltext-outer-joins.md) propagate key bounds while retaining full-corpus scores. Mixed comparison domains and disjunctive join keys can still require the full index. | medium (scale) | divergence |
 | Transaction relevance | MySQL uses an approximate global table-row estimate for ranking | visibility cases agree; fsdb uses the committed corpus count rather than estimates that remain changed after rollback until ANALYZE ([controlled oracle](torture/findings/2026-10-07-fulltext-transaction-visibility.md#relevance-and-implementation-boundary)); follows the deliberate statistics policy in section 16 | high (relevance correctness) | deliberate divergence |
 | CJK | ngram and mecab parsers, WITH PARSER clause | ngram DDL, search modes, stopword and phrase boundaries, mutation, startup token sizes, and preserved postings across WAL/snapshot recovery are implemented; common metadata-only MODIFY/CHANGE column definitions also preserve historical postings ([recovery oracle](torture/findings/2026-10-07-ngram-startup-sizing.md)); [multi-column searches and relevance at startup sizes 1–10](torture/findings/2026-10-07-ngram-fulltext.md) match the audited default-collation MySQL corpus, including Unicode formatting and zero-width controls, combining-mark boundaries, decomposed and voiced kana, width and script variants, compatibility ideographs, ideographic variation selectors, CJK punctuation presentation forms, and numeric symbols, within score tolerance; [legacy `utf8mb4_unicode_ci` punctuation](torture/findings/2026-10-15-legacy-ngram-punctuation.md), [enclosed CJK forms](torture/findings/2026-10-17-enclosed-cjk-legacy-ngram.md), and [U+2100–U+21FF letterlike symbols](torture/findings/2026-10-17-letterlike-legacy-ngram.md), and [U+3000–U+31FF kana and Bopomofo forms](torture/findings/2026-10-17-kana-extension-legacy-ngram.md) match their audited MySQL ngram and equality cases; [later compatibility ideographs and sampled supplementary scalars](torture/findings/2026-10-17-compatibility-ideograph-audit.md) now match their audited native-MySQL cases; the pinned MySQL 8.4.11 build has no MeCab plugin and rejects `WITH PARSER mecab` with error 1128, which fsdb matches; exact legacy weight bytes, broader legacy-collation behavior, and MeCab on plugin-enabled servers remain open | medium (for CJK) | partial |
 
@@ -2366,8 +2369,15 @@ now applies local `ON` bounds from the nullable side of left and right joins
 before scoring and returns zero for a null-extended `MATCH` score.
 [Preserved-side literal bounds across one outer-join equality](torture/findings/2026-10-15-ngram-outer-transitive-bound.md)
 also narrow nullable ngram scoring and row preparation for audited left and
-right joins, including `IN` bounds that retain unmatched owners. Broader outer
-join graphs and MeCab remain open.
+right joins, including `IN` bounds that retain unmatched owners.
+[Chained and grouped outer joins](torture/findings/2026-12-15-fulltext-outer-joins.md)
+can follow required equalities through multiple aliases. A missing document
+scores zero in reads and writes. Direct field aliases in mergeable views
+retain the base index. [Concurrent writes](torture/findings/2026-12-15-fulltext-outer-joins.md#waiting-for-an-indexed-row)
+retain the original search results only for unchanged documents and can skip
+locked nonmatches when the full-text index drives a joined UPDATE.
+Mixed-domain and disjunctive inference, more complex view plans and MeCab
+remain open.
 
 ## 12. Wire protocol and prepared statements
 

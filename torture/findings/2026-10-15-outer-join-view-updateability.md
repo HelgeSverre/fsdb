@@ -36,5 +36,6 @@ ORDER BY TABLE_NAME;
 `The target table v_left_only of the UPDATE is not updatable`. Omitting the
 right-hand columns from the projection does not make the outer join writable.
 FSDB already reports `NO` and error 1288 for the direct left-join case in
-`ViewTests.fs`. This oracle rules out outer-join view UPDATE as a parity target
-for these shapes; it does not describe direct multi-table UPDATE semantics.
+`ViewTests.fs`. This result covers standalone updates. A
+[joined UPDATE](2026-12-15-fulltext-outer-joins.md#updating-an-outer-join-view)
+can still modify one component of the view.
