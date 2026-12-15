@@ -37091,38 +37091,33 @@ let rec private executeAsWithViewSources
                         else error)
                     |> Result.bind checkReadPaths
 
-        let savedError =
-            lazy (
+        let validateViewWrite () =
+            let checkDefinition operation (source: TableRef) =
+                let alias = source.Alias |> Option.defaultValue source.Table
+                savedViewWriteError store registry operation alias view targetKey
+
+            let definitionError =
                 match stmt, originalUpdate with
-                | Update _, Some update ->
-                    let alias = update.From.Alias |> Option.defaultValue update.From.Table
-                    savedViewWriteError store registry "UPDATE" alias view targetKey
-                | Delete { Source = SingleDeleteTable source }, _ ->
-                    let alias = source.Alias |> Option.defaultValue source.Table
-                    savedViewWriteError store registry "DELETE" alias view targetKey
+                | Update _, Some update -> checkDefinition "UPDATE" update.From
+                | Delete { Source = SingleDeleteTable source }, _ -> checkDefinition "DELETE" source
                 | _ ->
                     savedViewInsertShape stmt
                     |> Option.bind (fun (_, replacing, implicitColumns) ->
-                        savedViewInsertError store registry replacing implicitColumns view targetKey))
+                        savedViewInsertError store registry replacing implicitColumns view targetKey)
 
-        let matchError =
-            lazy (
-                let validate source joins expressions predicate order =
-                    let query = mutationSourceQuery (Some source) joins [] expressions
-                    validateViewWriteMatches executionStore dbName (Some view) { query with Where = predicate; OrderBy = order }
-                    |> function Ok() -> None | Error error -> Some error
-                match stmt, originalUpdate with
-                | Update _, Some update ->
-                    validate (FromTable update.From) update.Joins (update.Assignments |> List.map _.Value) update.Where update.OrderBy
-                | Delete delete, _ -> validate delete.From delete.Joins [] delete.Where delete.OrderBy
-                | _ -> None)
+            let checkMatches source joins expressions predicate order =
+                let query = mutationSourceQuery (Some source) joins [] expressions
+                validateViewWriteMatches executionStore dbName (Some view) { query with Where = predicate; OrderBy = order }
 
-        match authorizedRegistry with
-        | Error(code, message) -> ids, Err(code, message)
-        | Ok _ when subqueryTargetError.IsSome -> mutationTargetReadError subqueryTargetError.Value
-        | Ok _ when savedError.Value.IsSome -> ids, Err savedError.Value.Value
-        | Ok _ when matchError.Value.IsSome -> ids, matchError.Value.Value
-        | Ok authorized ->
+            match definitionError, stmt, originalUpdate with
+            | Some error, _, _ -> Error(Err error)
+            | None, Update _, Some update ->
+                let values = update.Assignments |> List.map _.Value
+                checkMatches (FromTable update.From) update.Joins values update.Where update.OrderBy
+            | None, Delete delete, _ -> checkMatches delete.From delete.Joins [] delete.Where delete.OrderBy
+            | _ -> Ok()
+
+        let executeAuthorized authorized =
             let callerSubqueries =
                 match originalUpdate with
                 | Some original ->
@@ -37214,6 +37209,14 @@ let rec private executeAsWithViewSources
                           VisibilityPredicate = visibilityPredicate
                           JoinCheck = joinCheck })
                     execute
+
+        match authorizedRegistry, subqueryTargetError with
+        | Error error, _ -> ids, Err error
+        | Ok _, Some conflict -> mutationTargetReadError conflict
+        | Ok authorized, None ->
+            match validateViewWrite () with
+            | Error error -> ids, error
+            | Ok() -> executeAuthorized authorized
 
     let executeWithMutationCtes ctes statement =
         let mutable resultIds = ids
