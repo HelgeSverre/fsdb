@@ -4330,6 +4330,47 @@ module ContractCatalog =
           Cleanup = [| "DROP TABLE IF EXISTS contract_lock" |]
           Coverage = [| "statement:update", [| "concurrency" |]; "statement:select", [| "concurrency" |] |] }
 
+    let private outerViewUpdates =
+        let update = "UPDATE pairs d JOIN steps s ON s.k=d.id SET d.x=d.x+COALESCE(d.y,10)"
+        let metadata = "SELECT table_name,is_updatable FROM information_schema.views WHERE table_schema=DATABASE() ORDER BY table_name"
+        { Name = "outer-view-update-keys"
+          Setup =
+            [| "CREATE TABLE a(id INT PRIMARY KEY,x INT)"
+               "CREATE TABLE b(id INT PRIMARY KEY,y INT)"
+               "CREATE TABLE steps(k INT PRIMARY KEY,delta INT)"
+               "INSERT INTO a VALUES(1,10),(2,20),(3,30)"
+               "INSERT INTO b VALUES(2,200),(4,400),(1,100)"
+               "INSERT INTO steps VALUES(1,1),(2,2),(3,3),(4,4)"
+               "CREATE VIEW pairs AS SELECT * FROM b NATURAL RIGHT JOIN a WHERE id<>2"
+               "CREATE VIEW layered AS SELECT v.id,v.x,v.y,p.k,p.delta FROM steps p LEFT JOIN pairs v ON v.id=p.k"
+               "CREATE VIEW limited AS SELECT id,x,y FROM a LEFT JOIN (SELECT id,y FROM b LIMIT 1) s USING(id)"
+               "CREATE VIEW derived_key AS SELECT id,x,y,x+y AS total FROM (SELECT id,x FROM a) s JOIN b USING(id)" |]
+          Steps =
+            [| Contract.query "metadata" metadata
+               Contract.preparedQuery "prepared-metadata" metadata [||]
+               Contract.execute "standalone" "UPDATE pairs SET x=0" |> Contract.fails 1288 "HY000"
+               Contract.execute "read-only-key" "UPDATE derived_key SET id=id+10" |> Contract.fails 1288 "HY000"
+               Contract.execute "computed" "UPDATE steps JOIN derived_key d ON d.id=k SET total=0" |> Contract.fails 1348 "HY000"
+               Contract.execute "two-components" "UPDATE pairs d JOIN steps ON d.id=k SET d.x=0,d.y=0" |> Contract.fails 1393 "HY000"
+               Contract.execute "filtered-or-missing" "UPDATE layered d JOIN steps g ON g.k=d.k SET d.delta=0 WHERE d.id IS NULL"
+               Contract.query "preserved" "SELECT k,delta FROM steps ORDER BY k"
+               Contract.execute "limit" "UPDATE limited d JOIN steps g ON g.k=d.id SET d.x=COALESCE(d.y,0)"
+               Contract.query "first-key" "SELECT id,x FROM a ORDER BY id"
+               Contract.execute "owner-begin" "START TRANSACTION" |> Contract.on "owner"
+               Contract.execute "hold-partner" "UPDATE b SET y=y+7 WHERE id=1" |> Contract.on "owner"
+               Contract.execute "isolation" "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"
+               Contract.execute "unrelated" (update + " WHERE d.id=3")
+               Contract.execute "joined-update" (update + " WHERE d.id=1") |> Contract.send "partner"
+               Contract.awaitPending "wait-for-partner" "partner"
+               Contract.execute "owner-commit" "COMMIT" |> Contract.on "owner"
+               Contract.reap "refreshed" "main" "partner" OracleSuccess
+               Contract.query "updated" "SELECT id,x FROM a ORDER BY id"
+               Contract.query "partner" "SELECT id,y FROM b ORDER BY id" |]
+          Cleanup =
+            [| "DROP VIEW IF EXISTS layered,limited,derived_key,pairs"
+               "DROP TABLE IF EXISTS steps,b,a" |]
+          Coverage = [| "statement:update", [| "text-differential"; "concurrency" |] |] }
+
     let private contendedDeleteAndInsert =
         { Name = "contended-delete-and-insert"
           Setup =
@@ -11698,6 +11739,7 @@ module ContractCatalog =
            implicitCommit
            concurrentSessions
            contendedSchedule
+           outerViewUpdates
            contendedDeleteAndInsert |]
         |> Array.map uniqueStepNames
 
