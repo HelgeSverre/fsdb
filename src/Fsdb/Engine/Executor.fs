@@ -1519,6 +1519,7 @@ type private ViewTargetKey = string * string * string
 
 type private ViewMutation =
     | ColumnWrite
+    | JoinedUpdate
     | RowDelete of (SelectStmt -> bool)
 
 type private JoinViewCheck = { Predicate: Expr option }
@@ -2038,9 +2039,23 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
             |> InformationSchema.flattenInnerJoinedOperands store.Catalog view.Schema
         let key = view.Schema.ToLowerInvariant(), view.Name.ToLowerInvariant()
 
+        // MySQL keeps IS_UPDATABLE=NO and rejects standalone writes, but
+        // a joined UPDATE can merge a direct outer join into its own sources.
+        let supportsJoinList source =
+            let physical (table: TableRef) =
+                InformationSchema.findTable store.Catalog (table.Database |> Option.defaultValue view.Schema) table.Table
+                |> Result.isOk
+            match mutation, source, select.Joins with
+            | JoinedUpdate, FromTable left, [ { Kind = LeftJoin | RightJoin; Table = FromTable right; Using = [] } ] ->
+                Set.isEmpty seen && physical left && physical right
+            | _ ->
+                select.Joins
+                |> List.forall (fun join ->
+                    join.Kind = InnerJoin || join.Kind = StraightJoin || join.Kind = CrossJoin || join.Kind = NaturalJoin)
+
         let supportsMutation =
             match mutation with
-            | ColumnWrite -> true
+            | ColumnWrite | JoinedUpdate -> true
             | RowDelete canMerge -> canMerge select
         if not supportsMutation || equalsIgnoreCase view.Algorithm "TEMPTABLE"
            || Set.contains key seen || seen.Count >= Limits.maxViewMetadataNesting
@@ -2208,7 +2223,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                     let canDeleteRows =
                         match mutation with
                         | RowDelete _ -> not projectedColumns.IsEmpty
-                        | ColumnWrite -> false
+                        | ColumnWrite | JoinedUpdate -> false
                     if
                         unresolvedStar
                         || (underlyingStored.IsSome && underlying.IsNone)
@@ -2335,12 +2350,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                               SecurityType = view.SecurityType }
             | Some source
                 when not select.Joins.IsEmpty
-                     && (select.Joins
-                         |> List.forall (fun join ->
-                             join.Kind = InnerJoin
-                             || join.Kind = StraightJoin
-                             || join.Kind = CrossJoin
-                             || join.Kind = NaturalJoin))
+                     && supportsJoinList source
                      && (source :: (select.Joins |> List.map _.Table)
                          |> List.forall (function FromTable _ | FromSubquery _ | FromLateral _ | FromJsonTable _ -> true | _ -> false))
                      && hasWritableShape select ->
@@ -29760,6 +29770,9 @@ let private tryViewMutationWith mutation allowHeuristicMerge (store: Store) (dbN
 let private tryUpdatableView store dbName viewName =
     tryViewMutationWith ColumnWrite (not disableHeuristicViewMerge.Value) store dbName viewName
 
+let private tryJoinedUpdateView store dbName viewName =
+    tryViewMutationWith JoinedUpdate (not disableHeuristicViewMerge.Value) store dbName viewName
+
 let private tryDeletableView store registry dbName viewName =
     let canMerge select =
         selectHasMergeableShape registry select && not (InformationSchema.viewDefinitionHasWindow select)
@@ -30406,7 +30419,7 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
             when join.Kind = LeftJoin || join.Kind = RightJoin
                  || join.Kind = NaturalLeftJoin || join.Kind = NaturalRightJoin ->
             let viewDatabase = source.Database |> Option.defaultValue defaultDatabase
-            match if isCte source then None else tryUpdatableView store viewDatabase source.Table with
+            match if isCte source then None else tryJoinedUpdateView store viewDatabase source.Table with
             | Some view ->
                 let qualifier = source.Alias |> Option.defaultValue source.Table
                 if writesView source view then
@@ -30501,7 +30514,7 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
             when join.Kind = InnerJoin || join.Kind = CrossJoin || join.Kind = StraightJoin
                  || (join.Kind = NaturalJoin && naturalPrefix prior) ->
             let viewDatabase = source.Database |> Option.defaultValue defaultDatabase
-            match if isCte source then None else tryUpdatableView store viewDatabase source.Table with
+            match if isCte source then None else tryJoinedUpdateView store viewDatabase source.Table with
             | Some view ->
                 let qualifier = source.Alias |> Option.defaultValue source.Table
                 if not (writesView source view) then
@@ -30654,7 +30667,7 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
             when join.Kind = LeftJoin || join.Kind = RightJoin
                  || join.Kind = NaturalLeftJoin || join.Kind = NaturalRightJoin ->
             let viewDatabase = source.Database |> Option.defaultValue defaultDatabase
-            match if isCte source then None else tryUpdatableView store viewDatabase source.Table with
+            match if isCte source then None else tryJoinedUpdateView store viewDatabase source.Table with
             | Some view ->
                 if writesView source view then
                     // A LEFT join to the whole group is a RIGHT join from the
@@ -30682,7 +30695,7 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
         let database = update.From.Database |> Option.defaultValue defaultDatabase
         let qualifier = update.From.Alias |> Option.defaultValue update.From.Table
         let firstViewIsUnassigned =
-            match tryUpdatableView store database update.From.Table with
+            match tryJoinedUpdateView store database update.From.Table with
             | Some view ->
                 update.Assignments
                 |> List.forall (fun assignment ->
@@ -30703,7 +30716,7 @@ let private targetsFirstJoinedView (store: Store) (defaultDatabase: string) (upd
     let database = update.From.Database |> Option.defaultValue defaultDatabase
     let qualifier = update.From.Alias |> Option.defaultValue update.From.Table
 
-    tryUpdatableView store database update.From.Table
+    tryJoinedUpdateView store database update.From.Table
     |> Option.exists (fun view ->
         update.Assignments
         |> List.exists (fun assignment ->
@@ -30723,7 +30736,7 @@ let private freshenViewAliases (store: Store) (defaultDatabase: string) (update:
             | FromTable table ->
                 used.Add(qualifier table) |> ignore
                 let database = table.Database |> Option.defaultValue defaultDatabase
-                match tryUpdatableView store database table.Table with
+                match tryJoinedUpdateView store database table.Table with
                 | Some externalView ->
                     used.Add(qualifier externalView.UpdateFrom) |> ignore
                     for nested in externalView.UpdateJoins do
@@ -33621,6 +33634,7 @@ let private mutationSubqueryTargetError store registry schema statement =
                     else
                         let plan =
                             if isDelete then tryDeletableView store registry database name
+                            elif not joins.IsEmpty then tryJoinedUpdateView store database name
                             else tryUpdatableView store database name
                         match plan with
                         | Some view when not isDelete || view.UpdateJoins.IsEmpty ->
@@ -38838,7 +38852,7 @@ let rec private executeAsWithViewSources
         let viewDb = updateStmt.From.Database |> Option.defaultValue dbName
         let ambiguity = orderedUnionCteAmbiguity store viewDb updateStmt.From.Table
 
-        match tryUpdatableView store viewDb updateStmt.From.Table, ambiguity with
+        match tryJoinedUpdateView store viewDb updateStmt.From.Table, ambiguity with
         | None, _ -> ids, Err(nonUpdatableTarget "UPDATE" updateStmt.From.Table)
         | Some _, Some column ->
             ids, Err(1052, sprintf "Column '%s' in order clause is ambiguous" column)
@@ -41479,7 +41493,7 @@ let private transactionWriteTargetsIn
             let viewDatabase = source.Database |> Option.defaultValue dbName
             let resolvedView =
                 if source.Database.IsNone && Set.contains (source.Table.ToLowerInvariant()) cteNames then None
-                else tryUpdatableView store viewDatabase source.Table
+                else tryJoinedUpdateView store viewDatabase source.Table
             resolvedView
             |> Option.bind (fun view ->
                 let viewQualifier = source.Alias |> Option.defaultValue source.Table
@@ -42348,7 +42362,7 @@ let internal transactionWriteReadClaims
             let viewRef = update.From
             let resolvedView =
                 if update.Joins.IsEmpty || (cteFor viewRef).IsSome then None
-                else tryUpdatableView store (database viewRef) viewRef.Table
+                else tryJoinedUpdateView store (database viewRef) viewRef.Table
 
             match resolvedView with
             | Some view when not view.UpdateJoins.IsEmpty ->
@@ -42544,7 +42558,8 @@ let internal transactionWriteReadClaims
 
             let resolvedView =
                 if (cteFor viewRef).IsSome then None
-                else tryUpdatableView store database viewRef.Table
+                elif update.Joins.IsEmpty then tryUpdatableView store database viewRef.Table
+                else tryJoinedUpdateView store database viewRef.Table
 
             match resolvedView with
             | Some view when not view.UpdateJoins.IsEmpty ->

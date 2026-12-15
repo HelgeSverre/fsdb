@@ -95,6 +95,24 @@ let private outerScoreTests =
             Expect.equal (ids (execute "SELECT id FROM stories ORDER BY id")) [ "22"; "44" ] "filtered document remains"
             Expect.equal (execute $"DELETE t FROM teams t LEFT JOIN linked d ON t.id=d.pid WHERE NOT {score}") (Affected 4UL) "read join view"
 
+        testCase "a joined UPDATE can target either physical side of an outer-join view" <| fun _ ->
+            for source, team, expected in
+                [ "stories s LEFT JOIN people p", "s.pid", [ "11"; "12"; "44" ]
+                  "people p RIGHT JOIN stories s", "s.pid", [ "11"; "12"; "44" ]
+                  "people p LEFT JOIN stories s", "p.id", [ "11"; "12" ]
+                  "stories s RIGHT JOIN people p", "p.id", [ "11"; "12" ] ] do
+                let execute = run (fixture ())
+                TestSupport.Sql.expectOk (execute "INSERT INTO stories VALUES(12,1,'生日快乐','聚会')") "second document"
+                let create = $"CREATE VIEW docs AS SELECT s.id,s.body,s.title,{team} AS team,p.id AS person FROM {source} ON s.pid=p.id"
+                TestSupport.Sql.expectOk (execute create) source
+                TestSupport.Sql.expectError 1288 (execute "UPDATE docs SET title='standalone'") source
+                TestSupport.Sql.expectError 1288 (execute "DELETE FROM docs") source
+                let joined = "teams t LEFT JOIN docs d ON d.team=t.id"
+                let change = execute $"UPDATE {joined} SET d.title='new' WHERE {score}"
+                Expect.equal change (Affected(uint64 expected.Length)) source
+                Expect.equal (ids (execute "SELECT id FROM stories WHERE title='new' ORDER BY id")) expected source
+                Expect.equal (execute $"UPDATE {joined} SET d.title='missing' WHERE d.id IS NULL") (Affected 0UL) source
+
         testCase "MATCH respects hidden, computed and materialized view columns" <| fun _ ->
             let store = fixture ()
             for view, definition, code in
