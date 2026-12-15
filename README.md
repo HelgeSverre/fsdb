@@ -537,6 +537,11 @@ different access pattern:
   the observed candidate counts to avoid repeated broad probes; queries that
   may stop at `LIMIT` retain the lazy index path.
 
+  When joining text keys, use quoted values such as `k IN ('1','2')` for
+  text comparisons. With numeric values such as `k IN (1,2)`, MySQL can
+  test either key first. Even strings that compare equal can convert to
+  different numbers. See the [example and limits](torture/findings/2026-12-15-numeric-join-order.md).
+
   Correlated predicates use the same complete-key and safe left-prefix probes
   through direct tables and pass-through derived tables or CTEs. Literal and
   outer-row equalities may supply different key parts; projection aliases are

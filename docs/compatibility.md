@@ -148,6 +148,14 @@ No single lane is treated as proof of complete MySQL compatibility.
 
 ## Planning and correlated queries
 
+- In simple two-table equality joins on text keys, a multi-value numeric
+  `IN` can move to the driving table. For example, `'①'` and `'1'` compare
+  equal under `utf8mb4_0900_ai_ci`, yet only the second converts to the
+  number one. Changing `ORDER BY`, opening the indexed table from another
+  connection or running `ANALYZE TABLE` can change which rows qualify.
+  Fsdb uses the current index contents when sampling. MySQL's background
+  statistics can differ with load order. The [join example and measurements](../torture/findings/2026-12-15-numeric-join-order.md)
+  include the warning sequence and the remaining differences.
 - Indexed correlated lookups include audited scalar aggregates and ordered
   `LIMIT` queries over numeric, text, and temporal keys. Composite seeks can
   use an equality prefix followed by a range. Direct projections and selected

@@ -318,3 +318,10 @@ unconditional transfer of the numeric filter would match one MySQL session
 history and break another. The result is observable, but neither displayed
 plan nor table cardinality explains which history applies. Further work
 should identify the MySQL state transition before changing fsdb's join rule.
+
+### Follow-up on ordinary execution
+
+The [optimizer trace and two-connection regression](2026-12-15-numeric-join-order.md)
+show the lookup estimate rising from one row to 1.5. The resulting sort
+cost changes the driving table. Fsdb now matches the three-by-three case
+before and after the second read. Load order still matters on larger inputs.

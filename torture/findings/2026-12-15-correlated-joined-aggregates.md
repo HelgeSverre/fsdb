@@ -146,3 +146,5 @@ join and filters. Order by owner ID.
   across 19,170 steps before and after. The failing SQL, classifications
   and details matched after normalizing generated database names. These
   include identifier casing and a mixed-type join with `IN (1,NULL)`.
+  The [subsequent join-order change](2026-12-15-numeric-join-order.md)
+  resolved that join case on the compatibility suite.
