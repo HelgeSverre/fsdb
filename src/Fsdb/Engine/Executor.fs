@@ -370,6 +370,10 @@ type private FullTextPhysicalSource =
       Item: FromItem
       Table: Table }
 
+type private FullTextJoinConstraint =
+    | JoinKeyEquality of (string * string) * (string * string)
+    | JoinKeyBound of key: (string * string) * column: Expr * predicate: Expr
+
 type private FullTextScores =
     | OrderedScores of Map<RowId, float>
     | HashedScores of Dictionary<RowId, float>
@@ -636,21 +640,27 @@ let rec private predicateRejectsNullRows (qualifier: string) =
     | IsNotNull(QualifiedCol(owner, _)) -> equalsIgnoreCase owner qualifier
     | _ -> false
 
-let private nullableJoinSources from joins =
-    let rec sourceScope = function
-        | FromItem.Qualified qualifier -> Set.singleton (qualifier.ToLowerInvariant()), Set.empty
-        | FromItem.Grouped(source, joins) -> joinScope source joins
-    and joinScope source joins =
+// A grouped operand has its own ON scope. At each join, expose both the
+// names visible to its condition and the side that can be null-extended.
+let private foldJoinScopes folder initial from joins =
+    let rec sourceScope state = function
+        | FromItem.Qualified qualifier -> Set.singleton (qualifier.ToLowerInvariant()), state
+        | FromItem.Grouped(source, joins) -> joinScope state source joins
+    and joinScope state source joins =
         joins
-        |> List.fold (fun (left, nullable) join ->
-            let right, rightNullable = sourceScope join.Table
+        |> List.fold (fun (left, state) join ->
+            let right, state = sourceScope state join.Table
             let optional =
                 match join.Kind with
                 | LeftJoin | NaturalLeftJoin -> right
                 | RightJoin | NaturalRightJoin -> left
                 | _ -> Set.empty
-            Set.union left right, Set.unionMany [ nullable; rightNullable; optional ]) (sourceScope source)
-    joinScope from joins |> snd
+            let visible = Set.union left right
+            visible, folder state visible optional join) (sourceScope state source)
+    joinScope initial from joins
+
+let private nullableJoinSources from joins =
+    foldJoinScopes (fun nullable _ optional _ -> Set.union nullable optional) Set.empty from joins |> snd
 
 let private nullableJoinQualifiers (select: SelectStmt) =
     select.From |> Option.map (fun source -> nullableJoinSources source select.Joins) |> Option.defaultValue Set.empty
@@ -6371,6 +6381,53 @@ let private canPushIntoSource (qualifier: string) =
         | _ -> false
 
     eligible
+
+// A real document implies that every join on its optional side matched.
+// Ordinary equality and literal comparisons also require both operands to
+// be present. Only follow those implications, never an optional sibling.
+let private requiredFullTextConstraints qualifier groups =
+    let require sources = function
+        | JoinKeyEquality((left, _), (right, _)) -> sources |> Set.add left |> Set.add right
+        | JoinKeyBound((owner, _), _, _) -> Set.add owner sources
+
+    let rec collect required pending constraints =
+        let active, remaining =
+            pending |> List.partition (fun (owners, _) -> Set.exists (fun name -> Set.contains name required) owners)
+        match active with
+        | [] -> constraints
+        | _ ->
+            let added = List.collect snd active
+            collect (List.fold require required added) remaining (added @ constraints)
+
+    collect (Set.singleton qualifier) groups []
+
+let private inferredFullTextBounds qualifier groups =
+    let constraints = requiredFullTextConstraints qualifier groups
+    let edges =
+        constraints
+        |> List.collect (function
+            | JoinKeyEquality(left, right) -> [ left, right; right, left ]
+            | JoinKeyBound _ -> [])
+        |> List.groupBy fst
+        |> List.map (fun (key, edges) -> key, List.map snd edges)
+        |> Map.ofList
+
+    let rec reachable seen = function
+        | [] -> seen
+        | next :: pending when Set.contains next seen -> reachable seen pending
+        | next :: pending ->
+            let adjacent = Map.tryFind next edges |> Option.defaultValue []
+            reachable (Set.add next seen) (adjacent @ pending)
+
+    constraints
+    |> List.collect (function
+        | JoinKeyEquality _ -> []
+        | JoinKeyBound(key, column, predicate) ->
+            reachable Set.empty [ key ]
+            |> Set.toList
+            |> List.choose (fun (owner, name) ->
+                if owner = qualifier then Some(substituteExprs [ column, QualifiedCol(owner, name) ] predicate)
+                else None))
 
 let private splitJoinWhere (qualifiers: string list) (whereExpression: Expr option) =
     let add (qualifier: string) predicate predicates =
@@ -27586,9 +27643,9 @@ and private fullTextPhysicalSources (storeForSource: FromItem -> Store) (dbName:
         | _ -> Ok None)
     |> Result.map (List.choose id)
 
-/// Equality bounds only narrow scoring candidates; the original joins and predicates
-/// still decide the result, and relevance retains the complete indexed corpus.
-and private fullTextJoinBounds (sources: FullTextPhysicalSource list) (select: SelectStmt) =
+/// Infer only bounds required for a document to take part in the result.
+/// The original predicates still decide membership and ranking uses the full corpus.
+and private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins whereExpression =
     let key (name: string) = name.ToLowerInvariant()
     let qualifiers = sources |> List.map (fun source -> key source.Qualifier)
     let columns =
@@ -27600,7 +27657,7 @@ and private fullTextJoinBounds (sources: FullTextPhysicalSource list) (select: S
         | QualifiedCol(qualifier, name) when Set.contains (key qualifier) visible ->
             let identity = key qualifier, key name
             Map.tryFind identity columns |> Option.map (fun column -> identity, column)
-        | Col name ->
+        | Col name when (tryRoutineVariable name).IsNone ->
             columns
             |> Map.toSeq
             |> Seq.filter (fun ((qualifier, column), _) -> column = key name && Set.contains qualifier visible)
@@ -27614,15 +27671,16 @@ and private fullTextJoinBounds (sources: FullTextPhysicalSource list) (select: S
                 | _ -> false)
                 expression
         )
-    let sourceScope source = FromItem.leaves source |> List.choose FromItem.tryQualifier |> List.map key |> Set.ofList
-    let initialScope = select.From |> Option.map sourceScope |> Option.defaultValue Set.empty
-    let scopedJoins =
-        select.Joins
-        |> List.mapFold (fun visible join ->
-            let visible = Set.union (sourceScope join.Table) visible
-            (visible, join), visible) initialScope
-        |> fst
-    let completeScope = Set.ofList qualifiers
+    let completeScope, scopedJoins =
+        foldJoinScopes (fun scopes visible optional join -> (visible, optional, join) :: scopes) [] from joins
+    let eligible =
+        not scopedJoins.IsEmpty
+        && completeScope.Count = qualifiers.Length
+        && completeScope = Set.ofList qualifiers
+        && (whereExpression |> Option.forall (validReferences completeScope))
+        && scopedJoins
+           |> List.forall (fun (visible, _, join) -> not (joinCoalescesColumns join) && validReferences visible join.On)
+
     let compatibleLiteral (column: ColumnDef) value =
         match column.Type, value with
         | _, VNull -> true
@@ -27630,68 +27688,60 @@ and private fullTextJoinBounds (sources: FullTextPhysicalSource list) (select: S
         | (TTinyInt _ | TBool | TSmallInt _ | TMediumInt _ | TInt _ | TBigInt _ | TBit _ | TDecimal _ | TDouble _ | TFloat _),
           (VInt _ | VUInt _ | VDecimal _ | VDouble _) -> true
         | _ -> false
-    let eligible =
-        not select.Joins.IsEmpty
-        && sources.Length = select.Joins.Length + 1
-        && completeScope.Count = qualifiers.Length
-        && (select.Where |> Option.forall (validReferences completeScope))
-        && scopedJoins
-           |> List.forall (fun (visible, join) ->
-               (join.Kind = InnerJoin || join.Kind = StraightJoin || join.Kind = CrossJoin)
-               && join.Using.IsEmpty
-               && validReferences visible join.On)
-    if not eligible then Map.empty
-    else
-        let predicates =
-            (optionalConjuncts select.Where |> List.map (fun predicate -> completeScope, predicate))
-            @ (scopedJoins |> List.collect (fun (visible, join) -> conjuncts join.On |> List.map (fun predicate -> visible, predicate)))
-        let edges =
-            predicates
-            |> List.collect (function
-                | visible, BinOp(Eq, left, right) ->
-                    match ownedColumn visible left, ownedColumn visible right with
-                    | Some(a, leftColumn), Some(b, rightColumn) when compatibleEqualityColumns leftColumn rightColumn ->
-                        [ a, b; b, a ]
-                    | _ -> []
-                | _ -> [])
-            |> List.groupBy fst
-            |> List.map (fun (column, edges) -> column, edges |> List.map snd)
-            |> Map.ofList
-        let reachable origin =
-            let rec visit seen = function
-                | [] -> seen
-                | next :: pending when Set.contains next seen -> visit seen pending
-                | next :: pending ->
-                    visit (Set.add next seen) ((Map.tryFind next edges |> Option.defaultValue []) @ pending)
-            visit Set.empty [ origin ]
-        let literalBound = function
-            | BinOp((Eq | Lt | Lte | Gt | Gte), column, LiteralValue value)
-            | BinOp((Eq | Lt | Lte | Gt | Gte), LiteralValue value, column) -> Some(column, [ value ])
-            | Between(column, LiteralValue lo, LiteralValue hi) -> Some(column, [ lo; hi ])
-            | In(column, candidates) ->
-                candidates
-                |> List.map (function LiteralValue value -> Some value | _ -> None)
-                |> tryAllSome
-                |> Option.map (fun values -> column, values)
+    let literalBound = function
+        | BinOp((Eq | Lt | Lte | Gt | Gte), column, LiteralValue value)
+        | BinOp((Eq | Lt | Lte | Gt | Gte), LiteralValue value, column) -> Some(column, [ value ])
+        | Between(column, LiteralValue lo, LiteralValue hi) -> Some(column, [ lo; hi ])
+        | In(column, candidates) ->
+            candidates
+            |> List.map (function LiteralValue value -> Some value | _ -> None)
+            |> tryAllSome
+            |> Option.map (fun values -> column, values)
+        | _ -> None
+
+    let constraintFor visible predicate =
+        match literalBound predicate with
+        | Some(column, values) ->
+            match ownedColumn visible column with
+            | Some(identity, definition) when values |> List.forall (compatibleLiteral definition) ->
+                Some(JoinKeyBound(identity, column, predicate))
             | _ -> None
-        let infer visible predicate =
-            match literalBound predicate with
-            | Some(column, values) ->
-                match ownedColumn visible column with
-                | Some(identity, definition) when values |> List.forall (compatibleLiteral definition) ->
-                    reachable identity
-                    |> Set.remove identity
-                    |> Set.toList
-                    |> List.map (fun (qualifier, name) ->
-                        qualifier, substituteExprs [ column, QualifiedCol(qualifier, name) ] predicate)
-                | _ -> []
-            | _ -> []
-        predicates
-        |> List.collect (fun (visible, predicate) -> infer visible predicate)
-        |> List.distinct
-        |> List.groupBy fst
-        |> List.choose (fun (qualifier, bounds) -> combineConjuncts (List.map snd bounds) |> Option.map (fun predicate -> qualifier, predicate))
-        |> Map.ofList
+        | None ->
+            match predicate with
+            | BinOp(Eq, left, right) ->
+                match ownedColumn visible left, ownedColumn visible right with
+                | Some(a, leftColumn), Some(b, rightColumn) when compatibleEqualityColumns leftColumn rightColumn ->
+                    Some(JoinKeyEquality(a, b))
+                | _ -> None
+            | _ -> None
+
+    let groups =
+        if not eligible then []
+        else
+            let required = optionalConjuncts whereExpression |> List.choose (constraintFor completeScope)
+            let conditions =
+                scopedJoins
+                |> List.map (fun (visible, optional, join) ->
+                    let owners = if Set.isEmpty optional then visible else optional
+                    owners, conjuncts join.On |> List.choose (constraintFor visible))
+            (completeScope, required) :: conditions
+
+    let boundsFor qualifier =
+        // A local ON filter of an enclosing join must not manufacture an
+        // unmatched row that can itself pass that filter.
+        let local =
+            scopedJoins
+            |> List.collect (fun (_, optional, join) ->
+                if not (Set.contains qualifier optional) then []
+                else
+                    conjuncts join.On
+                    |> List.filter (fun predicate ->
+                        canPushIntoSource qualifier predicate
+                        && (optional.Count = 1 || predicateRejectsNullRows qualifier predicate)))
+        local @ inferredFullTextBounds qualifier groups
+
+    let nullable = scopedJoins |> Seq.map (fun (_, optional, _) -> optional) |> Set.unionMany
+    nullable, boundsFor
 
 and private fullTextIndexMatches (table: Table) (columns: MatchColumn list) =
     let names = columns |> List.map (fun column -> column.Name.ToLowerInvariant()) |> Set.ofList
@@ -27930,94 +27980,13 @@ and private runFullTextSelect
                 tryFullTextDrivenJoinOrder store registry sources ownedNodes select matchingRows
                 |> Option.defaultValue (select, originalQualifier)
 
-            let inferredBounds = fullTextJoinBounds sources select
             let fromItem = select.From |> Option.defaultValue originalFromItem
+            let nullableSources, joinBounds = fullTextJoinBounds sources fromItem select.Joins select.Where
             let joinConsumption = joinConsumptionFor select.Limit
             let sourcePredicates, remainingWhere =
                 sourcePredicatesForInnerJoins fromItem select.Joins joinConsumption select.Where
 
             let select = { select with Where = remainingWhere }
-            // Outer-join ON terms can narrow scoring only on the nullable side.
-            let sourceQualifiers item =
-                FromItem.leaves item |> List.choose FromItem.tryQualifier
-
-            let _, nullableOnBounds =
-                select.Joins
-                |> List.fold (fun (preceding, bounds) join ->
-                    let joined = sourceQualifiers join.Table
-                    let nullable =
-                        match join.Kind with
-                        | LeftJoin | NaturalLeftJoin -> joined
-                        | RightJoin | NaturalRightJoin -> preceding
-                        | _ -> []
-                    let local =
-                        nullable
-                        |> List.choose (fun qualifier ->
-                            join.On
-                            |> conjuncts
-                            |> List.filter (canPushIntoSource qualifier)
-                            |> combineConjuncts
-                            |> Option.map (fun predicate -> qualifier.ToLowerInvariant(), predicate))
-                    preceding @ joined, bounds @ local)
-                    (sourceQualifiers fromItem, [])
-
-            let nullableOnPredicates =
-                nullableOnBounds
-                |> List.groupBy fst
-                |> List.choose (fun (qualifier, bounds) ->
-                    bounds
-                    |> List.map snd
-                    |> combineConjuncts
-                    |> Option.map (fun predicate -> qualifier, predicate))
-                |> Map.ofList
-
-            // A bound on the preserved side of one outer join can reach its
-            // nullable side through an exact ON equality. Reuse the ordinary
-            // join-bound inference, but feed it only preserved-side WHERE
-            // terms and retain only nullable-side results. This narrows score
-            // and input-row preparation, never the original join predicates.
-            let transitiveNullableBounds =
-                let outerJoins =
-                    select.Joins
-                    |> List.indexed
-                    |> List.filter (fun (_, join) ->
-                        match join.Kind with
-                        | LeftJoin | RightJoin -> true
-                        | _ -> false)
-
-                match outerJoins with
-                | [ index, outerJoin ] ->
-                    let preceding =
-                        (select.From |> Option.toList |> List.collect sourceQualifiers)
-                        @ (select.Joins |> List.take index |> List.collect (fun join -> sourceQualifiers join.Table))
-                    let joined = sourceQualifiers outerJoin.Table
-                    let preserved, nullable =
-                        match outerJoin.Kind with
-                        | LeftJoin -> preceding, joined
-                        | RightJoin -> joined, preceding
-                        | _ -> [], []
-
-                    let preservedWhere =
-                        select.Where
-                        |> optionalConjuncts
-                        |> List.filter (fun predicate ->
-                            preserved |> List.exists (fun qualifier -> canPushIntoSource qualifier predicate))
-                        |> combineConjuncts
-
-                    let inferred =
-                        { select with
-                            Joins =
-                                select.Joins
-                                |> List.mapi (fun position join ->
-                                    if position = index then { join with Kind = InnerJoin } else join)
-                            Where = preservedWhere }
-                        |> fullTextJoinBounds sources
-
-                    inferred
-                    |> Map.filter (fun qualifier _ ->
-                        nullable |> List.exists (fun name -> equalsIgnoreCase name qualifier))
-                | _ -> Map.empty
-
             let prepared =
                 sources
                 |> traverse (fun (source: FullTextPhysicalSource) ->
@@ -28031,17 +28000,16 @@ and private runFullTextSelect
                               Columns = source.Table.Columns
                               Rows = source.Table.RowsArray :> Value[] seq }
                     else
+                        let qualifier = source.Qualifier.ToLowerInvariant()
                         let physicalCandidates =
+                            let sourceFilter =
+                                if select.Joins.IsEmpty then select.Where
+                                else Map.tryFind qualifier sourcePredicates
+
                             let candidatePredicate =
-                                Map.tryFind (source.Qualifier.ToLowerInvariant()) sourcePredicates
-                                |> Option.orElseWith (fun () -> if select.Joins.IsEmpty then select.Where else None)
-                                |> fun predicate ->
-                                    optionalConjuncts predicate
-                                    @ optionalConjuncts (Map.tryFind (source.Qualifier.ToLowerInvariant()) inferredBounds)
-                                    @ optionalConjuncts (Map.tryFind (source.Qualifier.ToLowerInvariant()) nullableOnPredicates)
-                                    @ optionalConjuncts (Map.tryFind (source.Qualifier.ToLowerInvariant()) transitiveNullableBounds)
-                                    |> List.distinct
-                                    |> combineConjuncts
+                                optionalConjuncts sourceFilter @ joinBounds qualifier
+                                |> List.distinct
+                                |> combineConjuncts
 
                             match source.Item, candidatePredicate with
                             | FromTable tableRef, Some predicate when select.Locking.IsEmpty ->
@@ -28077,9 +28045,7 @@ and private runFullTextSelect
                                     match source.Item with
                                     | FromTable tableRef
                                         when select.Locking.IsEmpty
-                                             && (select.Joins.IsEmpty
-                                                 || Map.containsKey (source.Qualifier.ToLowerInvariant()) nullableOnPredicates
-                                                 || Map.containsKey (source.Qualifier.ToLowerInvariant()) transitiveNullableBounds) ->
+                                             && (select.Joins.IsEmpty || Set.contains qualifier nullableSources) ->
                                         physicalCandidates
                                         |> Option.map (snd >> Seq.ofList)
                                         |> Option.defaultWith (fun () -> source.Table.RowsArray.Indexed)
@@ -28108,7 +28074,7 @@ and private runFullTextSelect
             match prepared with
             | Error error -> error, [], []
             | Ok preparedSources ->
-                let scoreReferences = fullTextScoreReferences (nullableJoinQualifiers select)
+                let scoreReferences = fullTextScoreReferences nullableSources
                 let replacements =
                     preparedSources
                     |> List.collect (fun plan -> scoreReferences plan.Source.Qualifier plan.Synthetic)

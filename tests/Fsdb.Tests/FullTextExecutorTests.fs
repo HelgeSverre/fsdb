@@ -58,6 +58,21 @@ let private outerScoreTests =
           "teams t JOIN (stories d RIGHT JOIN people p ON p.id=d.pid) ON t.id=p.id" ]
 
     testList "outer MATCH scores" [
+        testCase "a procedure parameter shadowing a join key cannot restrict documents" <| fun _ ->
+            let store = fixture ()
+            let parameter =
+                match scan store defaultDatabase "stories" with
+                | Ok(columns, _) -> { Column = columns |> List.find (fun column -> column.Name = "pid"); Value = VInt 1L }
+                | Error error -> failtestf "missing stories fixture: %A" error
+            let sql = $"SELECT t.id,d.id,{score}>0 FROM teams t LEFT JOIN people p ON t.id=p.id LEFT JOIN stories d ON d.pid=p.id WHERE pid=1 ORDER BY t.id"
+            let rows = withRoutineVariables (Map.ofList [ "pid", parameter ]) (fun () -> TestSupport.Sql.rows store sql)
+            Expect.equal rows
+                [ [ Some "1"; Some "11"; Some "1" ]
+                  [ Some "2"; Some "22"; Some "0" ]
+                  [ Some "3"; None; Some "0" ]
+                  [ Some "4"; None; Some "0" ] ]
+                sql
+
         testCase "a missing document inside a grouped operand contributes zero" <| fun _ ->
             let rows = TestSupport.Sql.rows (fixture ())
             for source in grouped do
@@ -88,21 +103,73 @@ let private outerScoreTests =
                 Expect.equal (ids (run store "SELECT id FROM teams ORDER BY id")) [ "1"; "4" ] source
     ]
 
+let private observeVirtualRows observe =
+    let registry =
+        builtins
+        |> registerScalar "TOUCH" (fun values ->
+            observe ()
+            values.Head)
+    TestSupport.Sql.execute (create ()) registry
+
+let private seedCjkDocuments execute =
+    let seed sql = TestSupport.Sql.expectOk (execute sql) sql
+    seed "CREATE TABLE cjk_docs(id INT PRIMARY KEY,owner_id INT,body TEXT,title TEXT,observed INT AS (TOUCH(id)) VIRTUAL,KEY(owner_id),FULLTEXT KEY ft(body,title) WITH PARSER ngram)"
+    [ 1..1000 ]
+    |> List.map (fun id -> sprintf "(%d,%d,'%s','祝福')" id (id % 100) (if id % 5 = 0 then "日本語" else "生日快乐"))
+    |> String.concat ","
+    |> fun values -> seed ("INSERT INTO cjk_docs(id,owner_id,body,title) VALUES " + values)
+
+let private outerJoinBounds =
+    testCase "ngram bounds follow only the required matches of a join graph" <| fun _ ->
+        let mutable calls = 0
+        let execute = observeVirtualRows (fun () -> calls <- calls + 1)
+        seedCjkDocuments execute
+        for sql in
+            [ "CREATE TABLE roots(id INT PRIMARY KEY)"
+              "INSERT INTO roots VALUES (42),(43),(999),(1000)"
+              "CREATE TABLE owners(id INT PRIMARY KEY)"
+              "INSERT INTO owners VALUES (42),(43),(999)" ] do
+            TestSupport.Sql.expectOk (execute sql) sql
+
+        let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
+        let matches = [ for id in 42..100..942 -> [ Some "42"; Some(string id); Some "0.009392" ] ]
+        let unmatched id = [ Some id; None; Some "0" ]
+        let projected = matches @ [ unmatched "999"; unmatched "1000" ]
+        let check source filter expected =
+            calls <- 0
+            let sql = $"SELECT r.id,d.id,ROUND({score},6) FROM {source} WHERE {filter} ORDER BY r.id,d.id"
+            match execute sql with
+            | ResultSet(_, rows) -> Expect.equal rows expected sql
+            | other -> failtestf "%s returned %A" sql other
+            Expect.isLessThan calls 30 sql
+
+        let selected = "r.id IN(42,999,1000)"
+        let chain = "roots r LEFT JOIN owners o ON o.id=r.id LEFT JOIN cjk_docs d ON d.owner_id=o.id"
+        for source in
+            [ chain
+              "cjk_docs d RIGHT JOIN owners o ON d.owner_id=o.id RIGHT JOIN roots r ON r.id=o.id"
+              "owners o LEFT JOIN cjk_docs d ON d.owner_id=o.id RIGHT JOIN roots r ON r.id=o.id"
+              "roots r LEFT JOIN (owners o JOIN cjk_docs d ON o.id=d.owner_id) ON r.id=o.id"
+              "roots r LEFT JOIN (cjk_docs d RIGHT JOIN owners o ON o.id=d.owner_id) ON r.id=o.id"
+              chain + " LEFT JOIN owners s ON s.id=d.owner_id AND d.owner_id=43" ] do
+            check source selected projected
+            check source (selected + " AND " + score) matches
+
+        check "roots r JOIN (owners o LEFT JOIN cjk_docs d ON o.id=d.owner_id) ON r.id=o.id"
+              selected (matches @ [ unmatched "999" ])
+        check "roots r LEFT JOIN owners o ON o.id=r.id AND r.id=42 LEFT JOIN cjk_docs d ON d.owner_id=o.id"
+              "r.id BETWEEN 42 AND 43" (matches @ [ unmatched "43" ])
+
 let tests =
     testList
         "fulltext executor"
         [ outerScoreTests
+          outerJoinBounds
 
           testCase "equality join bounds restrict fulltext row preparation"
           <| fun _ ->
               let mutable calls = 0
-              let registry =
-                  builtins
-                  |> registerScalar "TOUCH" (fun values ->
-                      calls <- calls + 1
-                      values.Head)
-              let store = create ()
-              let execute = TestSupport.Sql.execute store registry
+              let execute = observeVirtualRows (fun () -> calls <- calls + 1)
               execute "CREATE TABLE owners(id INT PRIMARY KEY)" |> ignore
               execute "INSERT INTO owners VALUES(42)" |> ignore
               Expect.equal
@@ -140,11 +207,7 @@ let tests =
                   Expect.equal actual control "the bound preserves scores from the complete corpus"
                   Expect.isLessThan calls 30 "only the ten matching candidates need virtual values"
 
-              execute "CREATE TABLE cjk_docs(id INT PRIMARY KEY,owner_id INT,body TEXT,title TEXT,observed INT AS (TOUCH(id)) VIRTUAL,KEY(owner_id),FULLTEXT KEY ft(body,title) WITH PARSER ngram)" |> ignore
-              [ 1..1000 ]
-              |> List.map (fun id -> sprintf "(%d,%d,'%s','祝福')" id (id % 100) (if id % 5 = 0 then "日本語" else "生日快乐"))
-              |> String.concat ","
-              |> fun values -> execute ("INSERT INTO cjk_docs(id,owner_id,body,title) VALUES " + values) |> ignore
+              seedCjkDocuments execute
               let cjkScore = "ROUND(MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE),6)"
               let cjkDirect =
                   "SELECT d.id," + cjkScore + " FROM cjk_docs d WHERE d.owner_id=42"
