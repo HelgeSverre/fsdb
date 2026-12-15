@@ -1721,6 +1721,30 @@ let tests =
                   Expect.equal result (ResultSet([ "id"; "c" ], expected)) "pinned MySQL 8.4.11 rows"
                   Expect.equal (current.Diagnostics |> List.map _.Code) [ 1292 ] "one conversion warning"
 
+          testCase "joined aggregate arguments bind before conversion even without outer rows"
+          <| fun _ ->
+              let session = create 1 (Fsdb.Storage.create ())
+              let session, _ = handle session "CREATE TABLE outer_rows(id INT)"
+              let session, _ = handle session "CREATE TABLE inner_rows(owner_id INT,k DOUBLE,payload INT)"
+              let session, _ = handle session "INSERT INTO outer_rows VALUES(1),(1),(2)"
+              let session, _ = handle session "INSERT INTO inner_rows VALUES(1,12.5,7),(2,12.5,NULL)"
+              let query aggregate suffix =
+                  $"SELECT (SELECT {aggregate} FROM inner_rows i JOIN inner_rows j ON i.owner_id=j.owner_id WHERE i.owner_id=o.id AND i.k='12.5x') a FROM outer_rows o{suffix}"
+              for suffix in [ ""; " WHERE o.id=9" ] do
+                  for aggregate, code in
+                      [ "SUM(i.missing)", 1054
+                        "COUNT(DISTINCT i.missing)", 1054
+                        "AVG(i.payload+j.missing)", 1054
+                        "MAX(payload)", 1052 ] do
+                      let sql = query aggregate suffix
+                      let current, result = handle session sql
+                      Expect.equal (errorInfo result |> Option.map _.Code) (Some code) sql
+                      Expect.equal (current.Diagnostics |> List.map _.Code) [ code ] sql
+                  let valid, result = handle session (query "AVG(j.payload)" suffix)
+                  let rows = if suffix = "" then [ [ Some "7.0000" ]; [ Some "7.0000" ]; [ None ] ] else []
+                  Expect.equal result (ResultSet([ "a" ], rows)) "valid AVG retains its scale"
+                  Expect.equal (valid.Diagnostics |> List.map _.Code) [ 1292 ] "one conversion warning"
+
           testCase "decorrelated nullable counts retain conversion warning cardinality"
           <| fun _ ->
               let session = create 1 (Fsdb.Storage.create ())

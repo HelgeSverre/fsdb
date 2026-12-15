@@ -8743,7 +8743,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
         let ctx = expressionSubqueryContext ctx select
         let shortcut =
             if select.Locking.IsEmpty && not readingInsertSource.Value && not (hasReadViewRestrictions ctx.Store) then
-                tryMissingCorrelatedAggregateArgument ctx select
+                tryCorrelatedAggregateBindingError ctx select
                 |> Option.orElseWith (fun () -> tryCorrelatedCount ctx select)
                 |> Option.orElseWith (fun () -> tryFoldCorrelatedRangeAggregate ctx select)
                 |> Option.orElseWith (fun () -> tryDecorrelatedCount ctx select)
@@ -10802,10 +10802,10 @@ and private isPlainCountRowsSelect (store: Store) (dbName: string) (registry: Re
 and private isPlainQualifiedColumnCountSelect (registry: Registry) (select: SelectStmt) =
     isPlainCountSelect registry select (function QualifiedCol _ -> true | _ -> false)
 
-/// A missing aggregate argument must fail during binding. Otherwise a
+/// A missing or ambiguous aggregate argument must fail during binding. Otherwise a
 /// correlated WHERE can emit conversion warnings before the ordinary executor
 /// reaches the aggregate projection, unlike MySQL's prepare-time error.
-and private tryMissingCorrelatedAggregateArgument (outer: EvalContext) (select: SelectStmt) : Result<Value, EvalError> option =
+and private tryCorrelatedAggregateBindingError (outer: EvalContext) (select: SelectStmt) : Result<Value, EvalError> option =
     let qualifiedArgument = function
         | QualifiedCol(qualifier, columnName)
         | Distinct(QualifiedCol(qualifier, columnName)) -> Some(qualifier, columnName)
@@ -10817,7 +10817,7 @@ and private tryMissingCorrelatedAggregateArgument (outer: EvalContext) (select: 
             onSuccess ()
             None
         | _ -> None
-    let derivedBindingError () =
+    let scopedBindingError () =
         if outer.Outer.IsSome || not outer.ProjectionAliases.IsEmpty
            || not (hasPlainAggregateShape select) then
             bindingError ignore
@@ -10846,10 +10846,12 @@ and private tryMissingCorrelatedAggregateArgument (outer: EvalContext) (select: 
                           Qualifiers = outer.Qualifiers
                           CteScope = ctes
                           DescribedCteScope = describedCtes })
-    match select.Projections, select.From, select.Joins with
-    | [ { Expression = FuncCall(name, [ argument ]) } ], Some source, []
+    match select.Projections, select.From with
+    | [ { Expression = FuncCall(name, [ argument ]) } ], Some source
         when isAggregateFunctionName outer.Registry name ->
         match qualifiedArgument argument, source with
+        | _, FromJoinGroup _ -> scopedBindingError ()
+        | _ when not select.Joins.IsEmpty && not (countArgumentAlwaysPresent argument) -> scopedBindingError ()
         | Some(qualifier, columnName), FromTable tableRef
             when equalsIgnoreCase (tableRef.Alias |> Option.defaultValue tableRef.Table) qualifier ->
             match physicalFastPathTable outer.Store outer.DbName tableRef with
@@ -10858,7 +10860,7 @@ and private tryMissingCorrelatedAggregateArgument (outer: EvalContext) (select: 
                      |> List.exists (fun (column: ColumnDef) -> equalsIgnoreCase column.Name columnName)
                      |> not -> bindingError ignore
             | _ -> None
-        | Some _, FromSubquery _ -> derivedBindingError ()
+        | Some _, FromSubquery _ -> scopedBindingError ()
         | _ -> None
     | _ -> None
 
