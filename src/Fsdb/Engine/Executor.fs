@@ -27849,10 +27849,10 @@ and private fullTextCandidates (computed: (Expr * MatchMode * FullTextScores) li
 
     candidates expression
 
-and private fullTextCandidateIds (candidates: FullTextCandidates) : RowId seq =
+and private fullTextCandidateRows table candidates =
     match candidates with
-    | ScoredCandidates scores -> fullTextScoreIds scores
-    | CombinedCandidates candidates -> Set.toSeq candidates
+    | ScoredCandidates scores -> Storage.rowsForRowIds table (fullTextScoreIds scores)
+    | CombinedCandidates ids -> Storage.rowsForRowIds table ids
 
 and private fullTextPredicatePlan
     (dbName: string)
@@ -27872,16 +27872,13 @@ and private fullTextPredicatePlan
                 |> List.map (fun (node, _, scores) -> node, Lit(VDouble(scoreFor scores)))
                 |> fun replacements -> substituteExprs replacements predicate
 
-            let rowIds =
+            let rows =
                 fullTextCandidates computed predicate
-                |> Option.map fullTextCandidateIds
-                |> Option.defaultWith (fun () -> table.RowsArray.Indexed |> Seq.map fst)
+                |> Option.map (fullTextCandidateRows table)
+                |> Option.defaultWith (fun () -> List.ofSeq table.RowsArray.Indexed)
 
             Some
-                { Rows =
-                    rowIds
-                    |> Seq.choose (fun rowId -> table.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row))
-                    |> List.ofSeq
+                { Rows = rows
                   PredicateFor = fun rowId -> rewrite (fun scores -> tryFullTextScore rowId scores |> Option.defaultValue 0.0)
                   ProbePredicate = rewrite (fun _ -> 0.0) })
 
@@ -28208,12 +28205,34 @@ and private runFullTextSelect
                 |> Option.defaultValue (select, originalQualifier)
 
             let fromItem = select.From |> Option.defaultValue originalFromItem
-            let nullableSources, joinBounds = fullTextJoinBounds sources fromItem select.Joins select.Where
+            let nullableSources, joinBounds =
+                if select.Joins.IsEmpty then Set.empty, (fun _ -> [])
+                else fullTextJoinBounds sources fromItem select.Joins select.Where
             let joinConsumption = joinConsumptionFor select.Limit
             let sourcePredicates, remainingWhere =
                 sourcePredicatesForInnerJoins fromItem select.Joins joinConsumption select.Where
 
             let select = { select with Where = remainingWhere }
+            let candidateRows (source: FullTextPhysicalSource) qualifier =
+                let predicate =
+                    if select.Joins.IsEmpty then select.Where
+                    else
+                        let local = Map.tryFind qualifier sourcePredicates |> optionalConjuncts
+                        local @ joinBounds qualifier |> List.distinct |> combineConjuncts
+
+                match source.Item, predicate with
+                | FromTable tableRef, Some filter when select.Locking.IsEmpty ->
+                    let lookup bound =
+                        tryPhysicalReadCandidatesInTable store registry source.Table tableRef (Some bound)
+                        |> Option.map snd
+                    match outer with
+                    | Some context when select.Joins.IsEmpty ->
+                        match bindFullTextProbe source context filter with
+                        | Some bound -> lookup bound
+                        | None -> Some []
+                    | _ -> lookup filter
+                | _ -> None
+
             let prepared =
                 sources
                 |> traverse (fun (source: FullTextPhysicalSource) ->
@@ -28229,30 +28248,8 @@ and private runFullTextSelect
                               Rows = source.Table.RowsArray :> Value[] seq }
                     else
                         let qualifier = source.Qualifier.ToLowerInvariant()
-                        let physicalCandidates =
-                            let sourceFilter =
-                                if select.Joins.IsEmpty then select.Where
-                                else Map.tryFind qualifier sourcePredicates
-
-                            let candidatePredicate =
-                                optionalConjuncts sourceFilter @ joinBounds qualifier
-                                |> List.distinct
-                                |> combineConjuncts
-
-                            match source.Item, candidatePredicate with
-                            | FromTable tableRef, Some predicate when select.Locking.IsEmpty ->
-                                let lookup = tryPhysicalReadCandidatesInTable store registry source.Table tableRef
-                                match outer with
-                                | Some context when select.Joins.IsEmpty ->
-                                    match bindFullTextProbe source context predicate with
-                                    | None -> Some(source.Table.Columns, [])
-                                    | Some bound -> lookup (Some bound)
-                                | _ -> lookup (Some predicate)
-                            | _ -> None
-
-                        let candidateIds =
-                            physicalCandidates
-                            |> Option.map (snd >> List.map fst >> Set.ofList)
+                        let physicalCandidates = candidateRows source qualifier
+                        let candidateIds = physicalCandidates |> Option.map (List.map fst >> Set.ofList)
 
                         (match reusableScores with
                          | Some reusable
@@ -28266,19 +28263,11 @@ and private runFullTextSelect
 
                             let rowsForExecution =
                                 match select.Where |> Option.bind (fullTextCandidates computed) with
-                                | Some candidates ->
-                                    let rows =
-                                        fullTextCandidateIds candidates
-                                        |> Seq.choose (fun rowId ->
-                                            source.Table.RowsArray.TryFind rowId
-                                            |> Option.map (fun row -> rowId, row))
-                                        |> List.ofSeq
-
-                                    rows :> (RowId * Value[]) seq
+                                | Some candidates -> fullTextCandidateRows source.Table candidates |> Seq.ofList
                                 | None ->
                                     // A preserved row can survive an outer join even if no document matches.
                                     match physicalCandidates with
-                                    | Some(_, rows) when nullableSources.IsEmpty || Set.contains qualifier nullableSources ->
+                                    | Some rows when nullableSources.IsEmpty || Set.contains qualifier nullableSources ->
                                         Seq.ofList rows
                                     | _ -> source.Table.RowsArray.Indexed
 
@@ -40118,7 +40107,7 @@ let rec private executeAsWithViewSources
                                         |> List.ofSeq
                                     let candidates =
                                         selectedRows
-                                        |> List.choose (fun (rowId, _) -> current.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row))
+                                        |> List.choose (fst >> Storage.tryRowWithId current)
                                     // MySQL counts selected targets already removed by an earlier cascade.
                                     let removedEarlier = selectedRows.Length - candidates.Length
                                     let deleteSelected =

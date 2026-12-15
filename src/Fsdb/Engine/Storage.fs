@@ -6784,10 +6784,11 @@ let private equalityLookupRowIds
             |> Option.bind (Map.tryFind key)
             |> Option.defaultValue Set.empty)
 
-let internal rowsForRowIds (table: Table) (rowIds: Set<RowId>) =
-    rowIds
-    |> Seq.choose (fun rowId -> table.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row))
-    |> List.ofSeq
+let internal tryRowWithId (table: Table) rowId =
+    table.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row)
+
+let internal rowsForRowIds table (rowIds: #seq<RowId>) =
+    rowIds |> Seq.choose (tryRowWithId table) |> List.ofSeq
 
 let private equalityLookupRows store table index probeValues values =
     equalityLookupRowIds store table index probeValues values
@@ -6922,17 +6923,10 @@ let internal trySpatialLookupInTableWhere
                 |> Option.filter (fun _ -> GeometryCoordinates.tryGeometryParameterDomainError geometry |> Option.isNone)
                 |> Option.bind (spatialCandidateIds disjointLimit probe group.Geography geometry)
                 |> Option.map (fun candidates ->
-                    let rows =
-                        candidates
-                        |> Seq.choose (fun rowId ->
-                            table.RowsArray.TryFind rowId
-                            |> Option.map (fun row -> rowId, row))
-                        |> List.ofSeq
-
                     { SpatialIndexName = group.Name
                       SpatialColumnIndex = columnIndex
                       SpatialColumns = table.Columns
-                      SpatialRows = rows }))
+                      SpatialRows = rowsForRowIds table candidates }))
         | _ -> None)
 
 let trySpatialLookup
@@ -8234,7 +8228,7 @@ let internal tryEqualityLookupForMatch
         |> Option.map (fun rowIds ->
             { CandidateCount = rowIds.Count
               CandidateRowIds = lazy rowIds
-              CandidateRows = rowIds |> Seq.choose (fun rowId -> table.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row)) })
+              CandidateRows = rowIds |> Seq.choose (tryRowWithId table) })
     elif values.Length <> matched.KeyColumnCount then
         None
     elif values |> List.contains VNull then
@@ -15097,7 +15091,7 @@ let private deleteRowsCore
                         candidates
                         |> List.map fst
                         |> List.distinct
-                        |> List.choose (fun rowId -> table.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row)))
+                        |> List.choose (tryRowWithId table))
                     |> Option.defaultWith (fun () -> table.RowsArray.Indexed |> List.ofSeq)
 
                 rows
@@ -15536,7 +15530,7 @@ let private updateRowsCore
                 |> Option.map (fun table ->
                     rowIds
                     |> List.distinct
-                    |> List.choose (fun rowId -> table.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row)))
+                    |> List.choose (tryRowWithId table))
                 |> Option.defaultValue []
             let applyRefreshed catalog db = apply (Some(refreshCandidates db)) catalog db
 
