@@ -72,11 +72,14 @@ def overlay_pairs():
 
 
 def rounded_components():
-    def orientations(name, first, second):
+    def orientations(name, first, second, precision=10):
         for reverse, swap in product([False, True], repeat=2):
             rings = (second, first) if swap else (first, second)
             polygons = [[ring[::-1] if reverse else ring] for ring in rings]
-            yield f"{name}_{int(reverse)}{int(swap)}", multi(polygons, precision=10)
+            yield (
+                f"{name}_{int(reverse)}{int(swap)}",
+                multi(polygons, precision=precision),
+            )
 
     # At ten decimal places these tips remain distinct in WKT even when
     # the inverse geodesic calculation returns zero distance.
@@ -91,6 +94,13 @@ def rounded_components():
     for i, tip in enumerate([(-1e-10, 0), (0, 1e-10), (0, 1e-6)]):
         west = [(0, 0), (2, -1), (0, -3), (-2, -1), tip]
         yield from orientations(f"shared_corner_{i}", west, east)
+
+    # Both edges approach the tips from below. At one angular epsilon
+    # the initial bearings can straddle even when the tips compare equal.
+    left = [(2, -1), (0, 0), (-1, 2)]
+    for i, longitude in enumerate([-1e-14, 0, 1e-14, 2e-14]):
+        right = [(-2, -1), (0, longitude), (1, -2)]
+        yield from orientations(f"upper_tips_{i}", left, right, precision=14)
 
 
 def cases(seed=9176):

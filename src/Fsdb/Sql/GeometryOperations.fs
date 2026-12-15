@@ -36,13 +36,14 @@ let private defaultPointsPerCircle = 32.0
 let private strategyCodeLength = sizeof<int32>
 let private encodedStrategyLength = strategyCodeLength + sizeof<double>
 
+let private machineEpsilon = Math.BitIncrement(1.0) - 1.0
 let private radians degrees = degrees * Math.PI / 180.0
 let private mysqlRadians degrees = degrees * geographicRadiansPerDegree
 
 let private geographicPointRadians (latitude, longitude) =
     mysqlRadians latitude, mysqlRadians longitude
 
-let private usesPinnedLinuxGeographicOverlayRounding =
+let private usesPinnedLinuxGeographicRounding =
     OperatingSystem.IsLinux()
     && (match Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
         | Runtime.InteropServices.Architecture.Arm64 | Runtime.InteropServices.Architecture.X64 -> true
@@ -563,7 +564,6 @@ let internal geographicPointLinePosition referenceSystem point lines =
             elif difference <= -Math.PI then difference + 2.0 * Math.PI
             else difference
         // Boost's geographic side strategy compares azimuths at machine precision.
-        let machineEpsilon = Math.BitIncrement(1.0) - 1.0
         abs difference <= machineEpsilon
     let onSegment start endpoint =
         point <> start && point <> endpoint
@@ -594,7 +594,7 @@ let private sampleGeographicSegment referenceSystem start endpoint =
         else geographicPointAlong referenceSystem start endpoint (length * float index / float steps))
 
 let private boostGeoEqual first second =
-    abs (first - second) <= (Math.BitIncrement(1.0) - 1.0) * max 1.0 (max (abs first) (abs second))
+    abs (first - second) <= machineEpsilon * max 1.0 (max (abs first) (abs second))
 
 let private equalGeographicCoordinates (latitude, longitude) (otherLatitude, otherLongitude) =
     boostGeoEqual latitude otherLatitude && boostGeoEqual longitude otherLongitude
@@ -855,7 +855,7 @@ let internal centroid referenceSystem shape =
                 let contribution, factor = moment first second
                 weight + contribution, sumX + (u + p) * factor, sumY + (v + q) * factor) (0.0, 0.0, 0.0)
         let divisor = weightScale * weight
-        if abs weight <= Math.BitIncrement(1.0) - 1.0 || not (Double.IsFinite divisor) then firstVertex paths
+        if abs weight <= machineEpsilon || not (Double.IsFinite divisor) then firstVertex paths
         else x + sumX / divisor, y + sumY / divisor
 
     let lineMoment (x, y) (u, v) =
@@ -1263,7 +1263,7 @@ let private geographicEdgeBounds flattening (first, second) =
 let private geographicSectionExpansion = 1000.0
 
 let private expandGeographicBounds latitudeScale bounds =
-    let margin scale value = scale * (Math.BitIncrement 1.0 - 1.0) * max 1.0 (abs value)
+    let margin scale value = scale * machineEpsilon * max 1.0 (abs value)
     { West = bounds.West - margin geographicSectionExpansion bounds.West
       East = bounds.East + margin geographicSectionExpansion bounds.East
       South = bounds.South - margin latitudeScale bounds.South
@@ -1534,9 +1534,57 @@ let private geographicCornerHasDirections corner =
     let collapsed = geographicInverseRoundsToZero corner.Vertex
     not (collapsed corner.Previous || collapsed corner.Following)
 
-let private geographicUpperContactCrosses side corner boundary =
-    // At two upper endpoints, Boost compares the bearings from the lower
-    // ends before snapping the intersection coordinate to a vertex.
+// A one-bit error in sin or cos of nearly equal latitudes can reverse
+// their bearing order. On platforms with different libm rounding, sum
+// the series in fixed point and round once. Latitudes are in [-pi/2, pi/2].
+let private geographicTipSinCos (latitude: float) =
+    if usesPinnedLinuxGeographicRounding || latitude * latitude < machineEpsilon / 2.0 then
+        struct (sin latitude, cos latitude)
+    else
+        let bits = 128
+        let one = 1I <<< bits
+        let x = bigint (Math.ScaleB(abs latitude, bits))
+        let power = -((x * x) >>> bits)
+        let rounded (value: bigint) =
+            // BigInteger to double truncates. Keep the tail for rounding.
+            let head = value >>> (bits - 52)
+            let tail = value - (head <<< (bits - 52))
+            Math.ScaleB(float head, -52) + Math.ScaleB(float tail, -bits)
+        let rec sum total (term: bigint) (degree: int) =
+            if term.IsZero then rounded total
+            else
+                let next = ((term * power) >>> bits) / bigint ((degree + 1) * (degree + 2))
+                sum (total + next) next (degree + 2)
+        struct (Math.CopySign(sum x x 1, latitude), sum one one 0)
+
+// When two upper endpoints compare equal, the geographic intersection
+// strategy can snap to either tip. The sides measured from below still
+// distinguish a crossing from an arrival at the end of an edge.
+let private geographicUpperArcsCross flattening side first second =
+    let a, b = first.Vertex, second.Vertex
+    let bearingTo (tipLat, tipLon) =
+        let latitudeTrig = geographicTipSinCos tipLat
+        fun (lat, lon) ->
+            let delta = tipLon - lon
+            geographicAzimuthsUsing separateMultiplyAdd separateSubtractProduct flattening
+                (struct (sin lat, cos lat)) latitudeTrig (struct (sin delta, cos delta)) |> fst
+    let toA, toB = bearingTo a, bearingTo b
+    let straddles baseline approach farSide =
+        // A rounded atan2 can place a borderline result just across the side tolerance.
+        let halfStep angle = (Math.BitIncrement(abs angle) - abs angle) / 2.0
+        let uncertainty =
+            if usesPinnedLinuxGeographicRounding then 0.0
+            else halfStep baseline + halfStep approach
+        abs (normalizedLongitudeRadians (approach - baseline)) > machineEpsilon + uncertainty
+        && geographicAzimuthSide approach baseline * farSide < 0
+    let crosses p q =
+        fst p <= fst a && fst q <= fst b
+        && straddles (toA p) (toB p) (side p a q)
+        && straddles (toB q) (toA q) (side q b p)
+    crosses first.Previous second.Previous || crosses first.Previous second.Following
+    || crosses first.Following second.Previous || crosses first.Following second.Following
+
+let private geographicUpperArrivalCrosses side corner boundary =
     let incoming, tip = corner.Previous, corner.Vertex
     let origin, destination = boundary.Vertex, boundary.Following
     fst incoming <= fst tip && fst destination < fst origin
@@ -1612,7 +1660,7 @@ let private geographicRingRelation referenceSystem =
     let azimuth first last = geographicSegmentAzimuthsUsing azimuths flattening first last |> fst
     let side first last point = geographicAzimuthSide (azimuth first point) (azimuth first last)
     let arrival = geographicRoundedArrival flattening azimuth side
-    let upperCrosses = geographicUpperContactCrosses side
+    let upperArrival = geographicUpperArrivalCrosses side
     let combine first second =
         match first, second with
         | GeographicRingRelation.Overlap, _
@@ -1631,7 +1679,7 @@ let private geographicRingRelation referenceSystem =
                || not (geographicCornerHasDirections a && geographicCornerHasDirections b) then
                 GeographicRingRelation.CheckContainment
             elif not coincident then combine (arrival a b) (arrival b a)
-            elif upperCrosses a b || upperCrosses b a then GeographicRingRelation.Overlap
+            elif geographicUpperArcsCross flattening side a b || upperArrival a b || upperArrival b a then GeographicRingRelation.Overlap
             else GeographicRingRelation.CheckContainment
 
     fun first second ->
@@ -2662,7 +2710,7 @@ let internal overlay kind (first: Geometry) (second: Geometry) =
 // Points compare in radians. A cell is wider than the relative comparison
 // tolerance anywhere in the geographic coordinate domain.
 let private geographicPointIndex () =
-    let cellWidth = 8.0 * (Math.BitIncrement(1.0) - 1.0)
+    let cellWidth = 8.0 * machineEpsilon
     let cells = System.Collections.Generic.Dictionary<int64 * int64, ResizeArray<float * float>>()
     let cell coordinate = int64 (floor (coordinate / cellWidth))
 
@@ -2916,10 +2964,9 @@ let private tryNearGeographicAxisIntersection referenceSystem ((a, b) as first) 
     if not (equatorial || sharedMeridian) then None
     else
         let offset = geographicAxisOffset equatorial
-        let epsilon = Math.BitIncrement 1.0 - 1.0
         // An inverse based on acos can round a close endpoint to zero distance.
         // Keep the ordinary segment path outside this rounding region.
-        let near = 2.0 * sqrt epsilon
+        let near = 2.0 * sqrt machineEpsilon
         let length segment = abs (offset (fst segment) (snd segment))
         let touches firstPoint firstAway secondPoint secondAway =
             let gap = offset firstPoint secondPoint
@@ -2930,7 +2977,7 @@ let private tryNearGeographicAxisIntersection referenceSystem ((a, b) as first) 
                 let separated = gap * offset secondPoint secondAway > 0.0
                 // Boost tests the expanded longitude envelope before finding
                 // a common endpoint. Meridians keep their latitude ordering.
-                let margin = geographicSectionExpansion * epsilon * max 1.0 (abs (mysqlRadians (snd firstPoint)))
+                let margin = geographicSectionExpansion * machineEpsilon * max 1.0 (abs (mysqlRadians (snd firstPoint)))
                 if separated && (not equatorial || abs gap > margin) then Some []
                 else
                     let inverse left right =
@@ -3298,7 +3345,7 @@ let private geographicRoundedOverlayContacts referenceSystem ((start, endpoint) 
     let sourceStart, sourceEnd = geographicLatitudeOrderedSegment source
     let sourceBounds = lazy (geographicSectionBounds flattening [ source ])
     let coincides first second =
-        if usesPinnedLinuxGeographicOverlayRounding then
+        if usesPinnedLinuxGeographicRounding then
             // The pinned Linux builds retain contacts when this form
             // rounds to unity at the inverse's zero-distance boundary.
             let latitude, longitude = first
@@ -3358,7 +3405,7 @@ let private geographicAreaLinePieces referenceSystem includePoints polygons boun
         let distance = geographicPointDistance referenceSystem start
         // MySQL retains the solver's longitude in area overlay results,
         // even when a cut just beyond the antimeridian uses an extra turn.
-        let rounding = if usesPinnedLinuxGeographicOverlayRounding then LinuxOverlayCrossing else ContractedCrossing
+        let rounding = if usesPinnedLinuxGeographicRounding then LinuxOverlayCrossing else ContractedCrossing
         let crossing boundary =
             tryGeographicSegmentCrossingWith rounding referenceSystem segment boundary
             |> Option.filter (fun _ -> not (geographicTurnRejectsRoundedEndpoint referenceSystem segment boundary))
@@ -3503,7 +3550,7 @@ let private geographicOverlayLineCoverage lines =
     // Keep the solver's radians through this test to avoid rounding a turn twice.
     let segments = lines |> List.collect (List.map (fun point -> point.Radians) >> List.pairwise)
     let azimuths =
-        if usesPinnedLinuxGeographicOverlayRounding then
+        if usesPinnedLinuxGeographicRounding then
             // A clipped segment can round to zero in the point/line difference.
             geographicSegmentAzimuthsUsing (geographicAzimuthsFromRadiansWith separateMultiplyAdd separateSubtractProduct)
         else geographicSegmentAzimuthsRadians
@@ -4536,7 +4583,7 @@ let private tryGeographicPolygonBoundaryOverlay referenceSystem rounding kind sr
 let private tryGeographicPolygonOverlay referenceSystem kind srid left right =
     let overlay rounding operation = tryGeographicPolygonBoundaryOverlay referenceSystem rounding operation srid
     match kind with
-    | OverlayKind.Difference when usesPinnedLinuxGeographicOverlayRounding ->
+    | OverlayKind.Difference when usesPinnedLinuxGeographicRounding ->
         overlay LinuxOverlayCrossing kind left right
     | OverlayKind.SymmetricDifference ->
         // Until the final union tracks turns, its fragment-based ring selection
