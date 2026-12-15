@@ -3115,6 +3115,61 @@ let tests =
               | other -> failtestf "expected ignored-index decimal count, got %A" other
               Expect.isGreaterThan touches 900 "ignoring the decimal key restores the scan"
 
+          testCase "DECIMAL filters distinguish DOUBLE literals from row and expression bounds"
+          <| fun _ ->
+              let store = newStore ()
+              for sql in
+                  [ "CREATE TABLE prices(k DECIMAL(23,5) PRIMARY KEY,n INT)"
+                    "INSERT INTO prices VALUES(9007199254740993.00004,1),(9007199254740994,2),(9007199254740994.00001,3)"
+                    "CREATE TABLE bounds(k DOUBLE)"
+                    "INSERT INTO bounds VALUES(9007199254740993.00004e0)" ] do
+                  TestSupport.Sql.expectOk (runDefault store sql) sql
+
+              let bound = "9007199254740993.00004e0"
+              let check sql expected =
+                  Expect.equal (TestSupport.Sql.rows store sql) (expected |> List.map (fun value -> [ Some value ])) sql
+              let all = [ "1"; "2"; "3" ]
+              check $"SELECT k={bound} FROM prices ORDER BY n" [ "1"; "1"; "1" ]
+              check $"SELECT n FROM prices WHERE k={bound}" [ "2" ]
+              check $"SELECT n FROM prices WHERE {bound}<=>k" [ "2" ]
+              check $"SELECT n FROM prices IGNORE INDEX(PRIMARY) WHERE {bound}>k" [ "1" ]
+              check $"SELECT n FROM prices WHERE k IN ({bound})" [ "2" ]
+              check $"SELECT n FROM prices WHERE k BETWEEN {bound} AND {bound}" [ "2" ]
+              for predicate, indexed in
+                  [ $"k IN ({bound},-1)", [ "2" ]
+                    $"k={bound}+0", [ "2" ]
+                    $"k=CAST({bound} AS DOUBLE)", [ "2" ]
+                    $"k BETWEEN {bound} AND 1e17", [ "2"; "3" ]
+                    $"k BETWEEN 2e0 AND {bound}", [ "1"; "2" ] ] do
+                  check $"SELECT n FROM prices WHERE {predicate} ORDER BY n" indexed
+                  check $"SELECT n FROM prices IGNORE INDEX(PRIMARY) WHERE {predicate} ORDER BY n" all
+              check $"SELECT n FROM prices IGNORE INDEX(PRIMARY) WHERE k=(SELECT {bound})" [ "2" ]
+              check $"SELECT n FROM prices IGNORE INDEX(PRIMARY) WHERE k=(SELECT {bound} FROM bounds LIMIT 1) ORDER BY n" all
+              check $"SELECT n FROM prices WHERE k+0={bound} ORDER BY n" all
+              check $"SELECT (SELECT COUNT(*) FROM prices p WHERE p.k={bound} AND p.k=o.k) FROM bounds o" [ "1" ]
+              check "SELECT (SELECT COUNT(*) FROM prices p WHERE p.k=o.k) FROM bounds o" [ "1" ]
+              check "SELECT (SELECT COUNT(*) FROM prices p WHERE p.k=(SELECT o.k)) FROM bounds o" [ "1" ]
+              check "SELECT (SELECT COUNT(*) FROM prices p IGNORE INDEX(PRIMARY) WHERE p.k=o.k) FROM bounds o" [ "3" ]
+              check "SELECT (SELECT COUNT(*) FROM prices p IGNORE INDEX(PRIMARY) WHERE p.k=(SELECT o.k)) FROM bounds o" [ "3" ]
+              TestSupport.Sql.expectOk (runDefault store "UPDATE prices SET k=-k") "negate keys"
+              check $"SELECT n FROM prices WHERE -{bound}=k" [ "2" ]
+
+          testCase "DECIMAL range folding loses the sign of a bound truncated to zero"
+          <| fun _ ->
+              for kind in [ "DECIMAL(8,2)"; "DECIMAL(8,2) UNSIGNED" ] do
+                  let store = newStore ()
+                  for sql in [ $"CREATE TABLE t(d {kind} PRIMARY KEY)"; "INSERT INTO t VALUES (0),(1)" ] do
+                      TestSupport.Sql.expectOk (runDefault store sql) sql
+                  for hint in [ "FORCE INDEX(PRIMARY)"; "IGNORE INDEX(PRIMARY)" ] do
+                      let check predicate expected =
+                          let sql = $"SELECT d FROM t {hint} WHERE {predicate} ORDER BY d"
+                          Expect.equal (TestSupport.Sql.rows store sql) expected sql
+                      check "d < -0.0001" [ [ Some "0.00" ] ]
+                      check "-1e-4 <= d" [ [ Some "1.00" ] ]
+                      check "d <= -1e-29" [ [ Some "0.00" ] ]
+                      check "d = -1e-29" []
+                      check "d < -0.01" []
+
           testCase "correlated double bounds narrow indexed decimal ranges"
           <| fun _ ->
               let mutable touches = 0

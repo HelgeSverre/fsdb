@@ -4771,6 +4771,78 @@ let rec private tryColumnDefForExpr (ctx: EvalContext) (expr: Expr) : ColumnDef 
             | None -> ctx.Outer |> Option.bind (fun outer -> tryColumnDefForExpr outer expr))
     | _ -> None
 
+let private (|DoubleLiteral|_|) = function
+    | ApproximateLiteral(number, _)
+    | Lit(VDouble number)
+    | RuntimeExpression(Lit(VDouble number)) -> Some number
+    | _ -> None
+
+let private (|SignedDoubleLiteral|_|) = function
+    | DoubleLiteral number -> Some number
+    | Neg(DoubleLiteral number) -> Some -number
+    | _ -> None
+
+let private isDecimalType = function TDecimal _ -> true | _ -> false
+
+let private tryDecimalBound number =
+    match Value.tryDecimalFromDouble number with
+    // A very small DOUBLE may parse as zero at System.Decimal's scale limit.
+    | Some value when Value.toDouble (VDecimal value) = number -> Some(VDecimal value)
+    | _ -> None
+
+let private isFilterClause = function
+    | WhereClause | OnClause | HavingClause -> true
+    | _ -> false
+
+let private reverseComparison = function
+    | Lt -> Gt | Lte -> Gte | Gt -> Lt | Gte -> Lte
+    | other -> other
+
+let private (|DecimalFilterBound|_|) = function
+    | SignedDoubleLiteral number -> Some(VDouble number)
+    | Neg(Lit(VDecimal number)) -> Some(VDecimal -number)
+    | Lit(VDecimal number as value) when number < 0m -> Some value
+    | _ -> None
+
+let private truncatesToZero scale = function
+    | VDouble n -> n < 0.0 && n > -System.Math.Pow(10.0, float -scale)
+    | VDecimal n -> n < 0m && scale <= 28 && n > -(1m / pown 10m scale)
+    | _ -> false
+
+// MySQL folds direct DECIMAL predicates before choosing an access path.
+// Projections, computed operands and DOUBLE columns still compare as DOUBLE.
+let private foldDecimalPredicate columnType expression =
+    let fold op column bound =
+        match columnType column with
+        | Some(TDecimal(_, scale, _)) ->
+            // Truncating a negative endpoint to zero loses its sign before
+            // MySQL chooses which side of the range includes that endpoint.
+            match op, bound with
+            | (Lt | Lte), _ when truncatesToZero scale bound -> BinOp(Lte, column, Lit(VDecimal 0m))
+            | (Gt | Gte), _ when truncatesToZero scale bound -> BinOp(Gt, column, Lit(VDecimal 0m))
+            | _, VDouble number ->
+                match tryDecimalBound number with
+                | Some value -> BinOp(op, column, Lit value)
+                | None -> expression
+            | _ -> expression
+        | _ -> expression
+
+    match expression with
+    | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq as op), column, DecimalFilterBound bound) ->
+        fold op column bound
+    | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq as op), DecimalFilterBound bound, column) ->
+        fold (reverseComparison op) column bound
+    | In(column, [ SignedDoubleLiteral number ]) ->
+        fold Eq column (VDouble number)
+    | Between(column, SignedDoubleLiteral lower, SignedDoubleLiteral upper) when lower = upper ->
+        fold Eq column (VDouble lower)
+    | _ -> expression
+
+let private foldFilterComparison (ctx: EvalContext) expression =
+    if isFilterClause ctx.Clause then
+        foldDecimalPredicate (fun column -> tryColumnDefForExpr ctx column |> Option.map _.Type) expression
+    else expression
+
 /// The declared fractional-seconds precision (fsp) a temporal `ColumnType`
 /// renders at — `Some 0..6` for the three fractional-second types, `None`
 /// for anything else. `Some 0` (a bare `DATETIME`) still forces no fraction
@@ -7017,11 +7089,22 @@ let private comparisonResultWithNulls
     (op: Op)
     (right: Value)
     : Result<Value, EvalError> =
+    // A source-free scalar SELECT can reduce to a literal. Let it execute
+    // first so that its conditions, errors and NULL result stay observable.
+    let scalarBound (column: ColumnDef option) expression value =
+        match value, expression, column with
+        | VDouble number, Subquery { From = None; Projections = [ { Expression = SignedDoubleLiteral _ } ] },
+          Some { Type = TDecimal _ } when isFilterClause ctx.Clause ->
+            tryDecimalBound number |> Option.defaultValue value
+        | _ -> value
+
     match op, left, right with
     | NullSafeEq, VNull, VNull -> Ok(VInt 1L)
     | NullSafeEq, VNull, _
     | NullSafeEq, _, VNull -> Ok(VInt 0L)
-    | _ -> comparisonResult ctx leftExpr leftColumn left rightExpr rightColumn op right
+    | _ ->
+        comparisonResult ctx leftExpr leftColumn (scalarBound rightColumn leftExpr left)
+            rightExpr rightColumn op (scalarBound leftColumn rightExpr right)
 
 let private quantifiedComparisonResult
     (ctx: EvalContext)
@@ -7475,7 +7558,7 @@ let rec private evalExpr (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
 and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalError> =
     let eval = evalExpr ctx
 
-    match expr with
+    match foldFilterComparison ctx expr with
     | Lit(VZeroDate date) when
         let year, month, day = Temporal.zeroDateParts date
         (Temporal.isInvalidDate date && not ctx.Store.ExecutionSettings.SqlMode.AllowInvalidDates)
@@ -8658,9 +8741,7 @@ and private evalHexArgument ctx expression =
         evalIfResult ctx expression condition whenTrue whenFalse (evalHexArgument ctx)
     | Case(subject, branches, otherwise) ->
         evalCaseResult ctx expression subject branches otherwise (evalHexArgument ctx)
-    | Subquery select when
-        select.Where.IsNone && select.GroupBy.IsEmpty && select.OrderBy.IsEmpty
-        && select.Ctes.IsEmpty && select.Limit.IsNone && select.Offset.IsNone ->
+    | Subquery select when isUnconditionalScalar select ->
         match tryReducedScalarProjection ctx select with
         | Some projection ->
             validateExpressionInContext ctx expression
@@ -8792,6 +8873,10 @@ and private tryReducedScalarProjection ctx (select: SelectStmt) =
             |> Option.defaultValue true
         if conditionReduces then Some expression else None
     | _ -> None
+
+and private isUnconditionalScalar (select: SelectStmt) =
+    select.Where.IsNone && select.GroupBy.IsEmpty && select.OrderBy.IsEmpty
+    && select.Ctes.IsEmpty && select.Limit.IsNone && select.Offset.IsNone
 
 and private metadataOfExpr (ctx: EvalContext) (expr: Expr) : ColumnMetadata option =
     let cache = metadataInferenceCache.Value
@@ -12360,7 +12445,7 @@ and private tryInformationSchemaNarrow
             Storage.ensureTableStatistics store (informationSchemaStatisticsExpiry ())
 
         match
-            literalPointLookupEqualities registry tableRef where
+            literalPointLookupEqualities registry tableRef (optionalConjuncts where)
             |> List.choose (function
                 | { Column = name; Transform = None; Value = VString value } -> Some(name, value)
                 | _ -> None)
@@ -13218,7 +13303,7 @@ and private prepareWhereMatches
                 && diagnosticFreeLiteralTruth right <> Some decisive
             prepare eager integerBounds left, prepare eager integerBounds right
 
-        match expression with
+        match foldFilterComparison context expression with
         | BinOp(And, left, right) ->
             let evaluateLeft, evaluateRight = prepareBranches false false left right
             fun row -> evalLogicalAnd (evaluateLeft row) (fun () -> evaluateRight row)
@@ -14639,8 +14724,6 @@ and private applyPreparedJoin
                 let columnAt index =
                     if index < leftLength then combinedColumnsSoFar.[index]
                     else joinColumns.[index - leftLength]
-                let reversed = function
-                    | Gt -> Lt | Gte -> Lte | Lt -> Gt | Lte -> Gte | other -> other
                 let decimalColumnAndBound =
                     match conjuncts effectiveOn with
                     | [ BinOp((Gt | Gte | Lt | Lte as op), QualifiedCol(leftQualifier, leftName), QualifiedCol(rightQualifier, rightName)) ] ->
@@ -14650,7 +14733,7 @@ and private applyPreparedJoin
                             | { Type = TDecimal _ }, { Type = TDouble _ } ->
                                 Some(leftIndex, rightIndex, op)
                             | { Type = TDouble _ }, { Type = TDecimal _ } ->
-                                Some(rightIndex, leftIndex, reversed op)
+                                Some(rightIndex, leftIndex, reverseComparison op)
                             | _ -> None
                         | _ -> None
                     | _ -> None
@@ -18004,20 +18087,17 @@ and private runUnlockedSelectStmt
                     | Ok(columns, rows) -> runArbitrary columns rows None select
 
 /// Literal equalities eligible for a single-table index candidate path.
-and private literalPointLookupEqualities (registry: Registry) (tref: TableRef) (whereExpr: Expr option) : PointEquality list =
-    match whereExpr with
-    | None -> []
-    | Some whereExpr ->
-        conjuncts whereExpr
-        |> List.choose (function
-            | BinOp(Eq, indexed, LiteralValue value)
-            | BinOp(Eq, LiteralValue value, indexed) ->
-                storedIndexedColumnFor registry tref indexed
-                |> Option.map (fun (column, transform) ->
-                    { Column = column
-                      Transform = transform
-                      Value = value })
-            | _ -> None)
+and private literalPointLookupEqualities (registry: Registry) (tref: TableRef) terms : PointEquality list =
+    terms
+    |> List.choose (function
+        | BinOp(Eq, indexed, LiteralValue value)
+        | BinOp(Eq, LiteralValue value, indexed) ->
+            storedIndexedColumnFor registry tref indexed
+            |> Option.map (fun (column, transform) ->
+                { Column = column
+                  Transform = transform
+                  Value = value })
+        | _ -> None)
 
 /// MySQL compares a functional equality through the maintained key. A
 /// permissively clipped COALESCE key can therefore differ from reevaluating
@@ -18203,12 +18283,13 @@ and private pointLookupEqualities
             |> Option.orElseWith (fun () -> tryPair right left)
         | _ -> None
 
+    let terms =
+        whereExpr |> optionalConjuncts |> List.map (foldTablePredicate BareOrQualifiedColumn table tref)
     let literals =
-        literalPointLookupEqualities registry tref whereExpr
+        literalPointLookupEqualities registry tref terms
         |> List.filter (fun equality -> keyColumnStoredAsRead store table equality.Column)
 
-    whereExpr
-    |> optionalConjuncts
+    terms
     |> List.choose tryEquality
     |> List.append literals
     |> List.distinct
@@ -18358,6 +18439,13 @@ and private rangeColumnNameFor (scope: ColumnReferenceScope) (tref: TableRef) =
             Some name
         | _ -> None
 
+and private foldTablePredicate scope (table: Table) tref =
+    let columnName = rangeColumnNameFor scope tref
+    foldDecimalPredicate (fun expression ->
+        columnName expression
+        |> Option.bind (fun name -> table.Columns |> List.tryFind (fun column -> equalsIgnoreCase column.Name name))
+        |> Option.map _.Type)
+
 and private literalRangePredicatesFor (scope: ColumnReferenceScope) (tref: TableRef) =
     let columnName = rangeColumnNameFor scope tref
 
@@ -18381,7 +18469,9 @@ and private plannerRangePredicatesFor
         columnName expression
         |> Option.filter (fun name -> isDirectNumericIndexColumn table (name, None))
 
+    let fold = foldTablePredicate scope table tref
     fun expression ->
+        let expression = fold expression
         match literalRangePredicatesFor scope tref expression with
         | [] -> rangePredicatesFor numericColumnName tryNumericConstant expression
         | predicates -> predicates
@@ -18616,6 +18706,17 @@ and private spatialLookupPredicates scope registry (tref: TableRef) whereExpr : 
             | _ -> None
         | _ -> None)
 
+// Index probes convert bounds to the stored key domain even when a scan
+// would compare an expression or an outer column in DOUBLE arithmetic.
+and private storedEqualityBounds (table: Table) indices values =
+    let convert index value =
+        match value with
+        | VDouble number when isDecimalType table.Columns.[index].Type ->
+            tryDecimalBound number |> Option.defaultValue value
+        | _ -> value
+    if values |> List.exists (function VDouble _ -> true | _ -> false) then List.map2 convert indices values
+    else values
+
 and private tryStoredEqualityMatchLookupWhere
     (allowed: string -> bool)
     (store: Store)
@@ -18652,6 +18753,7 @@ and private tryStoredEqualityMatchLookupWhere
                 && pinsOneOrderedKey matched)))
     |> Option.bind (fun matched ->
         orderedValuesForColumns table matched.ColumnIndices columnNames values
+        |> Option.map (storedEqualityBounds table matched.ColumnIndices)
         |> Option.bind (Storage.tryEqualityLookupForMatch store table matched)
         |> Option.map (fun lookup -> matched, lookup))
 
@@ -18769,7 +18871,8 @@ and private tryInAccessInTableWith
                                 if probe.Columns |> List.exists (snd >> Option.isSome) then
                                     Storage.tryProjectedEqualityRowIdsForIndex store table index ordered
                                 else
-                                    Storage.tryEqualityRowIdsForIndex store table index ordered)
+                                    storedEqualityBounds table index.ColumnIndices ordered
+                                    |> Storage.tryEqualityRowIdsForIndex store table index)
 
                         let rec collect candidateEstimate rowIdSets =
                             function
@@ -18858,6 +18961,13 @@ and private tryCorrelatedOuterScope source expression =
     |> Option.filter (fun scope -> not scope.Qualifiers.IsEmpty || not scope.Columns.IsEmpty)
 
 and private tryCorrelatedOuterValue source context expression =
+    let expression =
+        match expression with
+        | Subquery select when isUnconditionalScalar select ->
+            match tryReducedScalarProjection context select with
+            | Some((Col _ | QualifiedCol _) as column) -> column
+            | _ -> expression
+        | _ -> expression
     tryCorrelatedOuterScope source expression
     |> Option.filter (fun scope -> isStatementStableExpr context.Store context.Registry context.DbName scope expression)
     |> Option.bind (fun _ -> evalExpr context expression |> Result.toOption)
@@ -21933,7 +22043,8 @@ and private tryCorrelatedEqualityCount (outer: EvalContext) (source: FromItem) (
             else
                 equalities
                 |> List.map (fun (column, _, value) -> column.Name, value)
-                |> tryStoredEqualityMatchLookup outer.Store projection.PhysicalTable
+                |> tryStoredEqualityMatchLookupWhere (indexHintsFor IndexJoin projection.PhysicalTableRef |> indexAllowedBy)
+                    outer.Store projection.PhysicalTable
                 |> Option.bind (fun (matched, lookup) ->
                     // A candidate bucket is a final COUNT only when every equality
                     // is represented by a distinct, complete stored key part.
@@ -22194,10 +22305,21 @@ and private tryRangeAccessInTableWith
         let allowed = indexHintsFor IndexJoin tref |> indexAllowedBy
         let context = lazy (contextFactory store registry Storage.defaultDatabase Map.empty Map.empty None [||])
 
-        let storedRanges =
-            rangeLookupBounds scope store registry table tref whereExpr
-            |> List.choose (fun bounds ->
-                Storage.trySecondaryRangeLookupInTableWith allowed store table bounds.Column bounds.Lower bounds.Upper)
+        let storedRange (bounds: RangeLookupBounds<string, Value>) =
+            let decimalCut = function
+                | Some(VDouble number, inclusive) when
+                    table.Columns |> List.exists (fun column -> equalsIgnoreCase column.Name bounds.Column && isDecimalType column.Type) ->
+                    tryDecimalBound number |> Option.map (fun value -> value, inclusive)
+                | _ -> None
+            let lower, upper = decimalCut bounds.Lower, decimalCut bounds.Upper
+            // A broad primary range still compares the endpoints in stored
+            // precision. A scan would admit neighboring keys tied as DOUBLE.
+            Storage.trySecondaryRangeLookupInTableWith allowed store table bounds.Column
+                (Option.orElse bounds.Lower lower) (Option.orElse bounds.Upper upper)
+            |> Option.filter (fun lookup ->
+                eligible lookup || ((lower.IsSome || upper.IsSome) && equalsIgnoreCase lookup.RangeIndexName "PRIMARY"))
+
+        let storedRanges = rangeLookupBounds scope store registry table tref whereExpr |> List.choose storedRange
 
         let likeRanges =
             whereExpr
@@ -22247,8 +22369,7 @@ and private tryRangeAccessInTableWith
                         values.Lower
                         values.Upper))
 
-        storedRanges @ likeRanges @ functionalRanges
-        |> List.filter eligible
+        storedRanges @ (likeRanges @ functionalRanges |> List.filter eligible)
         |> function
             | [] -> None
             | ranges -> Some(List.minBy _.RangeRowCount ranges)
@@ -30770,6 +30891,11 @@ let private qualifiedColumnEqualities conditions =
 
 let private mutationColumnKey (owner: string, column: string) = owner.ToLowerInvariant(), column.ToLowerInvariant()
 
+let private foldJoinPredicate columnType =
+    foldDecimalPredicate (function
+        | QualifiedCol(owner, column) -> columnType (mutationColumnKey (owner, column))
+        | _ -> None)
+
 let private isSignedJoinKey = function
     | TTinyInt false | TSmallInt false | TMediumInt false | TInt false | TBigInt false -> true
     | _ -> false
@@ -30777,6 +30903,8 @@ let private isSignedJoinKey = function
 let private isSignedJoinLiteral = function VInt _ -> true | _ -> false
 
 let private isIntegerJoinLiteral = function VInt _ | VUInt _ -> true | _ -> false
+
+let private isExactJoinNumber = function VDecimal _ -> true | value -> isIntegerJoinLiteral value
 
 let private joinEdge isKey columnTypes (left, right) =
     let left, right = mutationColumnKey left, mutationColumnKey right
@@ -30862,6 +30990,14 @@ let private boundUpdateJoinKeysWith storeForSource store dbName (from: TableRef)
                     table.Columns |> List.map (fun column -> mutationColumnKey (owner, column.Name), column.Type))
                 |> Map.ofList
 
+            let whereConditions = whereConditions |> List.map (foldJoinPredicate (fun key -> Map.tryFind key columnTypes))
+            let supportedKey kind = isSignedJoinKey kind || isDecimalType kind
+            let supportedCondition = isJoinPredicateWith (fun key literal ->
+                match Map.tryFind key columnTypes, literal with
+                | Some(TDecimal _), LiteralValue value -> isExactJoinNumber value
+                | Some kind, LiteralValue(VInt _) -> isSignedJoinKey kind
+                | _ -> false)
+
             let positions = operands |> List.mapi (fun index (owner, _) -> owner, index) |> Map.ofList
             let joinKeys =
                 joins
@@ -30872,16 +31008,16 @@ let private boundUpdateJoinKeysWith storeForSource store dbName (from: TableRef)
                         positions[left] <= index + 1 && positions[right] <= index + 1
 
                     if keys.Length = conditions.Length
-                       && keys |> List.forall (fun key -> joinEdge isSignedJoinKey columnTypes key |> Option.exists inScope) then Some keys
+                       && keys |> List.forall (fun key -> joinEdge supportedKey columnTypes key |> Option.exists inScope) then Some keys
                     else None)
                 |> tryAllSome
                 |> Option.map List.concat
 
             // Keep expressions that can fail or warn in the ordinary path.
-            if positions.Count <> operands.Length || not (List.forall (isJoinPredicate isSignedJoinKey isSignedJoinLiteral columnTypes) whereConditions) then None
+            if positions.Count <> operands.Length || not (List.forall supportedCondition whereConditions) then None
             else
                 joinKeys |> Option.bind (fun equalities ->
-                    let bounds = signedJoinBounds columnTypes equalities whereConditions
+                    let bounds = joinBounds supportedKey isExactJoinNumber columnTypes equalities whereConditions
                     let probe (owner, (source, table)) =
                         let keys = Storage.primaryKeyColumns table
                         let claims =
@@ -40109,9 +40245,8 @@ let private simplifyLockingScanPredicate (context: Lazy<EvalContext>) (column: E
             | Gt -> value >= maximum
             | Gte -> value > maximum
             | _ -> false
-        let reverse = function Lt -> Gt | Lte -> Gte | Gt -> Lt | Gte -> Lte | op -> op
         (comparison left right |> Option.exists (impossible operator))
-        || (comparison right left |> Option.exists (impossible (reverse operator)))
+        || (comparison right left |> Option.exists (impossible (reverseComparison operator)))
     let rec simplify expression =
         match expression with
         | BinOp(And, _, _) ->
@@ -40191,7 +40326,8 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (sel
                 && (select.CalculateFoundRows || Option.forall (fun limit -> rowCount limit > 0) select.Limit)
 
             let keys = Storage.primaryKeyColumns table
-            let conditions = optionalConjuncts select.Where
+            let conditions =
+                optionalConjuncts select.Where |> List.map (foldTablePredicate BareOrQualifiedColumn table source)
             let primaryIndex = table.Indexes |> List.tryFind (fun index -> equalsIgnoreCase "PRIMARY" index.Name)
             let keyDirection key =
                 primaryIndex
@@ -42046,7 +42182,6 @@ let internal transactionWriteReadClaims
             FromTable update.From :: (update.Joins |> List.map _.Table)
             |> List.collect FromItem.leaves
         let viewSources = outerSources |> List.choose (function FromTable source -> Some source | _ -> None)
-        let outerLiterals = literalEqualities update.Where
         let outerJoins = joinedEqualities update.From update.Joins
 
         let cteFor (source: TableRef) =
@@ -42099,6 +42234,10 @@ let internal transactionWriteReadClaims
                 |> Map.ofList)
 
         let outerColumnTypes = lazy (outerColumns.Value |> Map.map (fun _ column -> column.Type))
+        let outerConditions =
+            optionalConjuncts update.Where
+            |> List.map (foldJoinPredicate (fun key -> Map.tryFind key outerColumnTypes.Value))
+        let outerLiterals = qualifiedLiteralEqualities outerConditions
 
         let innerJoin = function InnerJoin | StraightJoin -> true | _ -> false
         let outerSignedBounds =
@@ -42130,10 +42269,6 @@ let internal transactionWriteReadClaims
                             Option.map2 (fun alias projection -> alias, projection) (FromItem.tryQualifier input) projection
                         | _ -> None)
                     |> tryAllSome
-
-                let isExactJoinNumber = function
-                    | VDecimal _ -> true
-                    | value -> isIntegerJoinLiteral value
 
                 let readBounds () =
                     let isText = function TChar _ | TVarchar _ -> true | _ -> false
@@ -42171,14 +42306,12 @@ let internal transactionWriteReadClaims
                     let conditions = update.Joins |> List.collect (_.On >> conjuncts)
                     let edges = qualifiedColumnEqualities conditions
                     let exactEdges, mixedEdges = List.partition comparable edges
-                    let where = optionalConjuncts update.Where
-
                     if edges.Length <> conditions.Length
                        || not (mixedEdges |> List.forall comparesAsBinary)
-                       || not (where |> List.forall (isJoinPredicateWith accepts)) then Map.empty
+                       || not (outerConditions |> List.forall (isJoinPredicateWith accepts)) then Map.empty
                     // The binary comparison can use each side's own bounds.
                     // A folded bound cannot identify the other side's spelling.
-                    else joinBounds isKey (fun _ -> true) columnTypes exactEdges where
+                    else joinBounds isKey (fun _ -> true) columnTypes exactEdges outerConditions
 
                 let drivingPoint bounds (written: ViewColumnTarget list) alias projection keyColumn =
                     let viewOwner = qualifier viewRef

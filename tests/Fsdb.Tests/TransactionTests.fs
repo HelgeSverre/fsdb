@@ -7084,6 +7084,10 @@ let tests =
                     "READ COMMITTED", "a.id=9007199254740993.00004", 0UL, "INSERT INTO gate VALUES (9007199254740993.00005,0)", false
                     "REPEATABLE READ", "a.id=9007199254740993", 0UL, "INSERT INTO gate VALUES (9007199254740993,0)", true
                     "READ COMMITTED", "a.id=9007199254740994 AND a.id=9007199254740994.0", 1UL, "UPDATE gate SET delta=32 WHERE id=9007199254740994", true
+                    "READ COMMITTED", "a.id=9007199254740993.00004e0", 1UL, "UPDATE gate SET delta=32 WHERE id=9007199254740994", true
+                    "READ COMMITTED", "a.id=9007199254740993.00004e0", 1UL, "UPDATE partner SET seq=32 WHERE id=9007199254740994", true
+                    "REPEATABLE READ", "a.id=9007199254740993.00004e0", 1UL, "UPDATE parent SET n=32 WHERE id=9007199254740993.00004", false
+                    "REPEATABLE READ", "a.id=9007199254740994", 1UL, "UPDATE partner SET seq=32 WHERE id=9007199254740993.00004", false
                     "REPEATABLE READ", "a.id=9007199254740993.000041", 0UL, "INSERT INTO gate VALUES (9007199254740993.00005,0)", false ] do
                   let writer = run (create 2 store) ("SET SESSION TRANSACTION ISOLATION LEVEL " + isolation) 0UL
                   let writer = run writer "START TRANSACTION" 0UL
@@ -7094,6 +7098,22 @@ let tests =
                       else Expect.equal result (Affected 1UL) predicate
                   finally
                       run writer "ROLLBACK" 0UL |> ignore
+
+              run setup "DELETE FROM gate WHERE id=9007199254740994" 1UL |> ignore
+              for finish, expected in [ "ROLLBACK", 0UL; "COMMIT", 1UL ] do
+                  let owner = run contender "BEGIN" 0UL
+                  let owner = run owner "INSERT INTO gate VALUES(9007199254740994,19)" 1UL
+                  let writer = run (create 2 store) "BEGIN" 0UL
+                  let pending = Threading.Tasks.Task.Run(fun () -> handle writer (update "a.id=9007199254740993.00004e0"))
+                  let waiting () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
+                  let observed = Threading.SpinWait.SpinUntil((fun () -> waiting () || pending.IsCompleted), TimeSpan.FromSeconds 3.)
+                  let waited = observed && waiting ()
+                  run owner finish 0UL |> ignore
+                  Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 4.)) "the owner released the key"
+                  let writer, result = pending.Result
+                  run writer "ROLLBACK" 0UL |> ignore
+                  Expect.isTrue waited "the update waited for the pending gate row"
+                  Expect.equal result (Affected expected) finish
 
           testCase "joined-view updates lock binary text and date partner keys"
           <| fun _ ->

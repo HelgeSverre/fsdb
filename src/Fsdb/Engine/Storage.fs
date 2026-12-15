@@ -6496,6 +6496,10 @@ let private exactProbeValue (store: Store) (table: Table) (index: int) (value: V
     match doubleStringProbe, coerced with
     | Some probe, _ -> Some probe
     | None, Ok coerced when coerced = Value.materialize value -> Some coerced
+    | None, Ok(VDecimal _ as normalized) ->
+        match value with
+        | VInt _ | VUInt _ when Value.compare value normalized = 0 -> Some normalized
+        | _ -> None
     | None, Ok coerced when exactIntegralDouble ->
         match coerced, value with
         | VInt integer, VDouble bound when Value.compareIntegerToDouble (bigint integer) bound = 0 -> Some coerced
@@ -6642,13 +6646,6 @@ let private exactRangeProbeValue (store: Store) (table: Table) (index: int) (val
         // Keep the exact boundary for the ordered key; SQL rechecks every
         // candidate with its own DECIMAL/DOUBLE comparison semantics.
         Some value
-    | TDecimal _, (VInt _ | VUInt _) ->
-        // A decimal range may use an integral bound when coercion preserves
-        // its numeric value; rounded or out-of-range bounds retain the scan.
-        Diagnostics.suppress (fun () -> coerceValueWithMode (temporalCoercionMode store) table.Columns.[index] value)
-        |> Result.toOption
-        |> Option.filter (function VDecimal _ -> true | _ -> false)
-        |> Option.filter (fun normalized -> Value.compare value normalized = 0)
     | _ -> exactProbeValue store table index value
 
 let private acceptsExactSingleColumnProbe (store: Store) (table: Table) (literal: Value) (index: EqualityIndex) =

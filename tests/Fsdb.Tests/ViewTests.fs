@@ -2141,6 +2141,26 @@ let tests =
                   [ [ Some "1"; Some "10" ]; [ Some "2"; Some "20" ]; [ Some "3"; Some "30" ]; [ Some "4"; Some "40" ] ]
                   "the insert reaches the left component"
 
+          testCase "DECIMAL predicates in a joined view fold DOUBLE literals before matching targets"
+          <| fun _ ->
+              let store = Fsdb.Storage.create ()
+              for sql in
+                  [ "CREATE TABLE parent(id DECIMAL(23,5) PRIMARY KEY,n INT)"
+                    "CREATE TABLE partner(id DECIMAL(23,5),seq INT,PRIMARY KEY(id,seq))"
+                    "CREATE TABLE gate(id DECIMAL(23,5) PRIMARY KEY,delta INT)"
+                    "INSERT INTO parent VALUES(9007199254740993.00004,1),(9007199254740994,2),(9007199254740994.00001,3)"
+                    "INSERT INTO partner SELECT id,20 FROM parent"
+                    "INSERT INTO gate SELECT id,100 FROM parent"
+                    "CREATE VIEW active AS SELECT p.id,p.n,s.seq FROM parent p JOIN partner s ON p.id=s.id" ] do
+                  expectOk (run store sql) sql
+
+              let update =
+                  "UPDATE active a JOIN (SELECT id AS gate_id,delta FROM gate) g ON g.gate_id=a.id "
+                  + "SET a.n=a.n+g.delta WHERE a.seq BETWEEN 20 AND 22 AND a.id=9007199254740993.00004e0"
+              Expect.equal (run store update) (Affected 1UL) "only the stored decimal key matches"
+              Expect.equal (rows store "SELECT n FROM parent ORDER BY id")
+                  [ [ Some "1" ]; [ Some "102" ]; [ Some "3" ] ] "both neighbors are intact"
+
           testCase "direct checked join view enforces post-write visibility"
           <| fun _ ->
               let store = Fsdb.Storage.create ()
