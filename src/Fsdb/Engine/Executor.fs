@@ -19419,18 +19419,19 @@ and private correlatedProbeEqualities source (whereExpr: Expr option) (outer: Ev
         |> optionalConjuncts
         |> List.choose (tryCorrelatedProbeEqualityPredicate source context))
 
+and private smallSignedIntegerBounds (column: ColumnDef) =
+    // Wider arithmetic can overflow before the comparison. BOOL
+    // shares TINYINT's storage width but is outside this rewrite.
+    match integerTypeShape column.Type with
+    | Some(bits, false) when bits < 64 && column.Type <> TBool ->
+        let limit = 1L <<< (bits - 1)
+        Some(column.Name, (decimal (-limit), decimal (limit - 1L)))
+    | _ -> None
+
 and private tryCorrelatedSignedIntegerColumn source (columns: ColumnDef list) expression =
     tryCorrelatedInnerColumn source expression
     |> Option.bind (resolveColumn columns >> Result.toOption)
-    |> Option.bind (fun index ->
-        let column = columns.[index]
-        // Wider arithmetic can overflow before the comparison. BOOL
-        // shares TINYINT's storage width but is outside this rewrite.
-        match integerTypeShape column.Type with
-        | Some(bits, false) when bits < 64 && column.Type <> TBool ->
-            let limit = 1L <<< (bits - 1)
-            Some(column.Name, (decimal (-limit), decimal (limit - 1L)))
-        | _ -> None)
+    |> Option.bind (fun index -> smallSignedIntegerBounds columns.[index])
 
 and private correlatedSignedIntegerLiteral = function
     | LiteralValue(VInt value) when value >= -2147483647L && value <= 2147483647L ->
@@ -22157,71 +22158,69 @@ and private prepareCorrelatedRangeSelect select candidate =
         { select with Where = Some(orderCorrelatedRangePredicates candidate predicate) }
     | _ -> select
 
-and private tryPlanCorrelatedAggregateRange registry source (select: SelectStmt) outer : CorrelatedAggregateRange option =
-    let aggregate =
-        match select.Projections with
-        | [ { Expression = FuncCall(name, [ argument ]) } ] ->
-            match name.ToUpperInvariant() with
-            | ("COUNT" | "SUM" | "AVG" | "MIN" | "MAX") as builtin
-                when Functions.isUnmodifiedBuiltinAggregate name registry -> Some(builtin, argument)
-            | _ -> None
+and private tryCorrelatedAggregateFunction registry (select: SelectStmt) =
+    match select.Projections with
+    | [ { Expression = FuncCall(name, [ argument ]) } ] when Functions.isUnmodifiedBuiltinAggregate name registry ->
+        match name.ToUpperInvariant() with
+        | ("COUNT" | "SUM" | "AVG" | "MIN" | "MAX") as builtin -> Some(builtin, argument)
         | _ -> None
+    | _ -> None
 
-    match FromItem.tryQualifier source, outer, aggregate with
+/// Changing the order of aggregation must not introduce side effects,
+/// conversion warnings or intermediate overflow.
+and private safeCorrelatedAggregateArgument registry (column: Expr -> ColumnDef option) name argument =
+    let smallInteger = function
+        | LiteralValue VNull -> true
+        | expression when (correlatedSignedIntegerLiteral expression).IsSome -> true
+        | expression -> column expression |> Option.bind smallSignedIntegerBounds |> Option.isSome
+
+    let rec silentInteger expression =
+        match expression with
+        | LiteralValue(VInt _) -> true
+        | BinOp((Add | Sub | Mul), left, right) -> smallInteger left && smallInteger right
+        | BinOp((Eq | NullSafeEq | Neq | Lt | Lte | Gt | Gte | And | Or | Xor), left, right) ->
+            silentInteger left && silentInteger right
+        | IsNull value | IsNotNull value | Not value -> silentInteger value
+        | Case _ -> Expression.children expression |> List.forall silentInteger
+        | FuncCall(name, args) when Functions.isUnmodifiedBuiltinScalar name registry ->
+            match name.ToUpperInvariant(), args with
+            | ("NULLIF" | "IFNULL"), [ left; right ] -> silentInteger left && silentInteger right
+            | "COALESCE", _ :: _ | "IF", [ _; _; _ ] -> List.forall silentInteger args
+            | _ -> false
+        | _ -> smallInteger expression
+
+    let exactColumn expression =
+        column expression
+        |> Option.exists (fun column ->
+            match column.Type with
+            | TBool -> true
+            // An int-sized row set of 19-digit coefficients fits the
+            // decimal accumulator at the column's fixed scale.
+            | TDecimal(precision, _, _) -> name = "MIN" || name = "MAX" || precision <= 19
+            | ty -> isExactIntegerIndexType ty)
+
+    match name, argument with
+    | "COUNT", Distinct inner -> (column inner).IsSome || silentInteger inner
+    | "COUNT", inner -> silentInteger inner
+    | _, Distinct inner
+    | _, inner -> exactColumn inner || silentInteger inner
+
+and private tryPlanCorrelatedAggregateRange registry source (select: SelectStmt) outer : CorrelatedAggregateRange option =
+    match FromItem.tryQualifier source, outer, tryCorrelatedAggregateFunction registry select with
     | Some qualifier, Some context, Some(name, argument)
         when select.Joins.IsEmpty && hasPlainAggregateShape select ->
         tryCorrelatedIntegerRangeAccess context source select.Where
         |> Option.bind (fun lookup ->
             let columns = lookup.Columns
             let scope = correlatedProbeSource qualifier columns
-            let innerColumn expression =
-                match expression with
+            let column = function
                 | Col name when (tryRoutineVariable name).IsSome -> None
-                | _ -> tryCorrelatedInnerColumn scope expression
-
-            let smallInteger = function
-                | LiteralValue VNull -> true
-                | expression when (correlatedSignedIntegerLiteral expression).IsSome -> true
                 | expression ->
-                    (innerColumn expression).IsSome
-                    && (tryCorrelatedSignedIntegerColumn scope columns expression).IsSome
+                    tryCorrelatedInnerColumn scope expression
+                    |> Option.bind (resolveColumn columns >> Result.toOption)
+                    |> Option.map (fun index -> columns.[index])
 
-            // Bounded integer expressions can run in index order without
-            // warnings, evaluation errors, or side effects.
-            let rec silentInteger expression =
-                match expression with
-                | LiteralValue(VInt _) -> true
-                | BinOp((Add | Sub | Mul), left, right) -> smallInteger left && smallInteger right
-                | BinOp((Eq | NullSafeEq | Neq | Lt | Lte | Gt | Gte | And | Or | Xor), left, right) ->
-                    silentInteger left && silentInteger right
-                | IsNull value | IsNotNull value | Not value -> silentInteger value
-                | Case _ -> Expression.children expression |> List.forall silentInteger
-                | FuncCall(name, args) when Functions.isUnmodifiedBuiltinScalar name registry ->
-                    match name.ToUpperInvariant(), args with
-                    | ("NULLIF" | "IFNULL"), [ left; right ] -> silentInteger left && silentInteger right
-                    | "COALESCE", _ :: _ | "IF", [ _; _; _ ] -> List.forall silentInteger args
-                    | _ -> false
-                | _ -> smallInteger expression
-
-            let exactColumn inner =
-                innerColumn inner
-                |> Option.bind (resolveColumn columns >> Result.toOption)
-                |> Option.exists (fun i ->
-                    match columns.[i].Type with
-                    | TBool | TTinyInt _ | TSmallInt _ | TMediumInt _ | TInt _ | TBigInt _ -> true
-                    // An int-sized row set of 19-digit coefficients fits the
-                    // decimal accumulator at the column's fixed scale.
-                    | TDecimal(precision, _, _) -> name = "MIN" || name = "MAX" || precision <= 19
-                    | _ -> false)
-
-            let safeArgument =
-                match name, argument with
-                | "COUNT", Distinct inner -> (innerColumn inner).IsSome || silentInteger inner
-                | "COUNT", inner -> silentInteger inner
-                | _, Distinct inner
-                | _, inner -> exactColumn inner || silentInteger inner
-
-            if safeArgument then
+            if safeCorrelatedAggregateArgument registry column name argument then
                 Some { Lookup = lookup
                        Qualifier = qualifier
                        Name = name
