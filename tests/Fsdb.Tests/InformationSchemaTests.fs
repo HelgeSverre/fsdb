@@ -62,7 +62,20 @@ let private setup () : Store =
 let tests =
     testList
         "information_schema"
-        [ testCase "TABLES lists every real table with its row count, case-insensitive db/table names"
+        [ testCase "system view labels preserve declared names and explicit aliases"
+          <| fun _ ->
+              let store = setup ()
+              for sql, expected in
+                  [ "SELECT table_name,is_updatable FROM information_schema.views", [ "TABLE_NAME"; "IS_UPDATABLE" ]
+                    "SELECT v.TaBlE_NaMe,v.is_updatable AS custom FROM information_schema.views v", [ "TABLE_NAME"; "custom" ]
+                    "SELECT table_name AS table_name FROM information_schema.views", [ "table_name" ]
+                    "SELECT * FROM (SELECT table_name FROM information_schema.views) v", [ "TABLE_NAME" ]
+                    "SELECT v.table_name,u.NaMe FROM information_schema.views v JOIN users u ON TRUE", [ "TABLE_NAME"; "NaMe" ]
+                    "SELECT engine FROM information_schema.engines", [ "engine" ]
+                    "SELECT TRX_ID FROM information_schema.innodb_trx", [ "TRX_ID" ] ] do
+                  Expect.equal (run store (sql + " LIMIT 0")) (ResultSet(expected, [])) sql
+
+          testCase "TABLES lists every real table with its row count, case-insensitive db/table names"
           <| fun _ ->
               let store = setup ()
 

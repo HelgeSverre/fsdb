@@ -4188,12 +4188,12 @@ and private overLabel (over: OverClause) : string =
 
 let private projectionLabel = Projection.name exprLabel
 
-type private OrderColumnIdentity =
-    | QualifiedOrderColumn of qualifier: string * name: string
-    | UnqualifiedOrderColumn of name: string
+type private ProjectionColumnIdentity =
+    | QualifiedProjectionColumn of qualifier: string * name: string
+    | UnqualifiedProjectionColumn of name: string
 
-let private orderColumnIdentity (columnIndex: Map<string, int list>) (qualifiers: Map<string, ColumnDef list * int>) (projection: Projection) =
-    let qualified (qualifier: string) (name: string) = QualifiedOrderColumn(qualifier.ToLowerInvariant(), name.ToLowerInvariant())
+let private projectionColumnIdentity (columnIndex: Map<string, int list>) (qualifiers: Map<string, ColumnDef list * int>) (projection: Projection) =
+    let qualified (qualifier: string) (name: string) = QualifiedProjectionColumn(qualifier.ToLowerInvariant(), name.ToLowerInvariant())
     match projection.BindingOrigin, projection.Expression with
     | Some(ColumnProjection(qualifier, name)), _ -> Some(qualified qualifier name)
     | Some(ComputedProjection _), _ -> None
@@ -4207,8 +4207,36 @@ let private orderColumnIdentity (columnIndex: Map<string, int list>) (qualifiers
                         if position >= offset && position < offset + columns.Length then Some(qualified qualifier name)
                         else None)
                 | _ -> None)
-        Some(owner |> Option.defaultValue (UnqualifiedOrderColumn(name.ToLowerInvariant())))
+        Some(owner |> Option.defaultValue (UnqualifiedProjectionColumn(name.ToLowerInvariant())))
     | _ -> None
+
+let private withSystemViewLabels dbName columnIndex qualifiers (select: SelectStmt) =
+    let rec collect owners = function
+        | FromTable source
+            when equalsIgnoreCase (source.Database |> Option.defaultValue dbName) "information_schema"
+                 && InformationSchema.usesDeclaredLabels source.Table
+                 && (source.Database.IsSome || not (Map.containsKey (source.Table.ToLowerInvariant()) (currentCteScope ()))) ->
+            let alias = source.Alias |> Option.defaultValue source.Table
+            Set.add (alias.ToLowerInvariant()) owners
+        | FromJoinGroup(first, joins) -> List.fold collectJoin (collect owners first) joins
+        | _ -> owners
+    and collectJoin owners (join: Join) = collect owners join.Table
+
+    let owners = List.fold collectJoin (Option.fold collect Set.empty select.From) select.Joins
+    if owners.IsEmpty then select
+    else
+        let label (projection: Projection) =
+            if projection.Alias.IsSome then projection
+            else
+                match projectionColumnIdentity columnIndex qualifiers projection with
+                | Some(QualifiedProjectionColumn(owner, name)) when Set.contains owner owners ->
+                    let declaredName =
+                        Map.tryFind owner qualifiers
+                        |> Option.bind (fun (columns, _) -> columns |> List.tryFind (fun column -> equalsIgnoreCase column.Name name))
+                        |> Option.map _.Name
+                    { projection with SourceName = declaredName |> Option.orElse projection.SourceName }
+                | _ -> projection
+        { select with Projections = List.map label select.Projections }
 
 /// A computed match ends the search; different source columns encountered earlier are ambiguous.
 let private resolveOrderProjection columnIndex qualifiers (projections: Projection list) name =
@@ -4216,10 +4244,10 @@ let private resolveOrderProjection columnIndex qualifiers (projections: Projecti
         | [] -> Ok candidate
         | projection :: rest when not (equalsIgnoreCase (projectionLabel projection) name) -> choose (position + 1) candidate rest
         | projection :: rest ->
-            match orderColumnIdentity columnIndex qualifiers projection, candidate with
+            match projectionColumnIdentity columnIndex qualifiers projection, candidate with
             | None, _ -> Ok(Some(position, projection))
             | Some _, None -> choose (position + 1) (Some(position, projection)) rest
-            | Some identity, Some(_, previous) when orderColumnIdentity columnIndex qualifiers previous = Some identity ->
+            | Some identity, Some(_, previous) when projectionColumnIdentity columnIndex qualifiers previous = Some identity ->
                 choose (position + 1) candidate rest
             | _ -> Error(1052, sprintf "Column '%s' in order clause is ambiguous" name)
     choose 0 None projections
@@ -26097,7 +26125,7 @@ and private runGroupedSelect
                         |> Option.map _.Expression |> Option.defaultValue column
                     | resolved -> resolved
                 let sameKey left right =
-                    let identity expression = orderColumnIdentity columnIndex qualifiers (Projection.create expression None)
+                    let identity expression = projectionColumnIdentity columnIndex qualifiers (Projection.create expression None)
                     left = right || (identity left |> Option.exists (fun source -> identity right = Some source))
                 let rec prefixDirections keys ordering =
                     match keys, ordering with
@@ -28553,6 +28581,7 @@ and private runSelect
     : QueryResult * ColumnMetadata list * Value[] list =
     let originalOrderBy = select.OrderBy
     let columnIndex = columnIndexOf columns
+    let select = withSystemViewLabels dbName columnIndex qualifiers select
     let orderProjections = expandOrderProjections columns qualifiers select.Projections
     let orderBinding = validateOrderAliases columnIndex qualifiers orderProjections select.OrderBy
     let select =

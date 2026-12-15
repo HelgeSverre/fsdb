@@ -2013,8 +2013,8 @@ let tests =
                       "SELECT table_name, specific_name FROM information_schema.view_routine_usage WHERE table_schema = 'dependency_db'"
                   |> snd
 
-              Expect.equal (tableUsage ()) (ResultSet([ "view_name"; "table_name" ], [])) "SHOW VIEW guards table usage"
-              Expect.equal (routineUsage ()) (ResultSet([ "table_name"; "specific_name" ], [])) "SHOW VIEW guards routine usage"
+              Expect.equal (tableUsage ()) (ResultSet([ "VIEW_NAME"; "TABLE_NAME" ], [])) "SHOW VIEW guards table usage"
+              Expect.equal (routineUsage ()) (ResultSet([ "TABLE_NAME"; "SPECIFIC_NAME" ], [])) "SHOW VIEW guards routine usage"
 
               let root, _ = handle root "GRANT SHOW VIEW ON dependency_db.table_view TO dependency_reader"
               let root, _ = handle root "GRANT SHOW VIEW ON dependency_db.routine_view TO dependency_reader"
@@ -2028,7 +2028,7 @@ let tests =
                   ()
               | other -> failtestf "expected visible table dependencies, got %A" other
 
-              Expect.equal (routineUsage ()) (ResultSet([ "table_name"; "specific_name" ], [])) "EXECUTE guards routine usage"
+              Expect.equal (routineUsage ()) (ResultSet([ "TABLE_NAME"; "SPECIFIC_NAME" ], [])) "EXECUTE guards routine usage"
               let _, _ = handle root "GRANT EXECUTE ON dependency_db.* TO dependency_reader"
 
               match routineUsage () with

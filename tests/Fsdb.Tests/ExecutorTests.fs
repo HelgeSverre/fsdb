@@ -11060,7 +11060,7 @@ let tests =
                         (runDefault
                             store
                             "SELECT index_name FROM information_schema.statistics WHERE table_schema = 'fsdb' AND table_name = 'existing_magnitude'")
-                        (ResultSet([ "index_name" ], []))
+                        (ResultSet([ "INDEX_NAME" ], []))
                         "failed index creation publishes no metadata"
 
                     let overridden = builtins |> registerScalar "ABS" (fun _ -> VInt 99L)

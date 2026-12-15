@@ -3891,6 +3891,21 @@ let private virtualTableDefs : (string * ColumnDef list) list =
       "VIEWS", viewsColumns ]
     @ InnoDbMetadata.tableDefs
 
+/// These MySQL 8.4 system views expose their declared labels even when the
+/// query spells a column differently. Other tables keep the caller's spelling.
+let internal usesDeclaredLabels (name: string) =
+    match name.ToUpperInvariant() with
+    | "ADMINISTRABLE_ROLE_AUTHORIZATIONS" | "CHARACTER_SETS" | "CHECK_CONSTRAINTS"
+    | "COLLATION_CHARACTER_SET_APPLICABILITY" | "COLUMNS" | "COLUMNS_EXTENSIONS"
+    | "COLUMN_STATISTICS" | "EVENTS" | "FILES" | "INNODB_DATAFILES" | "INNODB_FIELDS"
+    | "INNODB_FOREIGN_COLS" | "INNODB_TABLESPACES_BRIEF" | "KEYWORDS" | "KEY_COLUMN_USAGE"
+    | "PARAMETERS" | "PARTITIONS" | "REFERENTIAL_CONSTRAINTS" | "RESOURCE_GROUPS"
+    | "ROUTINES" | "SCHEMATA" | "SCHEMATA_EXTENSIONS" | "STATISTICS" | "ST_GEOMETRY_COLUMNS"
+    | "ST_SPATIAL_REFERENCE_SYSTEMS" | "ST_UNITS_OF_MEASURE" | "TABLES" | "TABLESPACES_EXTENSIONS"
+    | "TABLES_EXTENSIONS" | "TABLE_CONSTRAINTS" | "TABLE_CONSTRAINTS_EXTENSIONS" | "TRIGGERS"
+    | "USER_ATTRIBUTES" | "VIEWS" | "VIEW_ROUTINE_USAGE" | "VIEW_TABLE_USAGE" -> true
+    | _ -> false
+
 /// information_schema's own tables as `TABLES` rows — `SYSTEM VIEW`, NULL
 /// engine/format/collation like real MySQL's.
 let private selfTablesRows () : Value[] list =
