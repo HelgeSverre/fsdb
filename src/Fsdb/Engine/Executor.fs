@@ -13292,6 +13292,23 @@ and private resolveFromItemWithOuter store registry dbName outer item =
         resolveFromSubquery store registry dbName item outer
     | _ -> resolveFromItem store registry dbName item
 
+// A simple derived LIMIT with no competing index consumes the clustered
+// primary key in its declared order. Lock planning needs the same prefix.
+and private orderLimitedScan (table: Table) (source: TableRef) (select: SelectStmt) =
+    let direct (projection: Projection) =
+        match projection.Expression with Col _ | QualifiedCol _ | Star _ -> true | _ -> false
+    if select.Limit.IsNone || select.Where.IsSome || not (simpleProjectionShape { select with Offset = None })
+       || not source.IndexHints.IsEmpty || not source.Partitions.IsEmpty
+       || not (List.forall direct select.Projections)
+       || table.Indexes |> List.exists (fun index -> index.Kind = BTree && not (Storage.isPrimaryIndex index)) then select
+    else
+        match orderedIndexCandidates table with
+        | [ index ] when equalsIgnoreCase index.Name "PRIMARY" && indexOrderPreservesSqlTies table.Columns index.Terms ->
+            let qualifier = source.Alias |> Option.defaultValue source.Table
+            let order = index.Terms |> List.map (fun term -> QualifiedCol(qualifier, term.Column), term.Direction)
+            { select with OrderBy = order }
+        | _ -> select
+
 and private resolveFromSubquery
     (store: Store)
     (registry: Registry)
@@ -13307,6 +13324,13 @@ and private resolveFromSubquery
     | FromJsonTable _ -> resolveFromItem store registry dbName item
     | FromSubquery(body, _) ->
         let materialization = if derivedIsMaterialized item then ForceMaterialization else AllowMerge
+        let body =
+            match body with
+            | PlainSelect ({ From = Some(FromTable source); OrderBy = []; Limit = Some _ } as select) ->
+                match physicalFastPathTable store dbName source with
+                | Some table -> PlainSelect(orderLimitedScan table source select)
+                | None -> body
+            | _ -> body
         resolveRelationBodyWithOutput MergedRelationValues store registry dbName [] materialization body outer
     | FromLateral(body, _) ->
         let enclosing =
@@ -41967,6 +41991,7 @@ let private noWriteReadDependencies =
     { RetainedRows = []; WaitKeys = []; WaitRows = []; PrimaryProbes = []; DrivingPoints = []; Materialized = None }
 
 let private materializedWriteScan store registry scope (reference: TableRef) (select: SelectStmt) (table: Table) =
+    let select = orderLimitedScan table reference select
     let literalLimit = function None | Some(Lit(VInt _ | VUInt _)) -> true | _ -> false
     let qualifier = reference.Alias |> Option.defaultValue reference.Table
     let localColumn name = (resolveColumn table.Columns name |> Result.isOk) && (tryRoutineVariable name).IsNone

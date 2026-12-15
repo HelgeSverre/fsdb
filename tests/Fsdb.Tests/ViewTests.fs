@@ -2401,6 +2401,27 @@ let tests =
               Expect.equal (rows store "SELECT x FROM a ORDER BY id")
                   [ [ Some "0" ]; [ Some "20" ]; [ Some "0" ] ] "the view filter still applies"
 
+          testCase "limited view partners follow the physical primary key order"
+          <| fun _ ->
+              for key, limit, expected in
+                  [ "PRIMARY KEY(id)", "LIMIT 1", [ "100"; "0"; "0" ]
+                    "PRIMARY KEY(id DESC)", "LIMIT 1", [ "0"; "0"; "300" ]
+                    "PRIMARY KEY(id,y)", "LIMIT 1 OFFSET 1", [ "0"; "200"; "0" ]
+                    "PRIMARY KEY(id)", "ORDER BY id DESC LIMIT 1", [ "0"; "0"; "300" ] ] do
+                  let admin =
+                      TestSupport.Sql.sessionWith
+                          [ "CREATE TABLE a(id INT PRIMARY KEY,x INT)"
+                            $"CREATE TABLE b(id INT,y INT,{key})"
+                            "CREATE TABLE steps(k INT PRIMARY KEY)"
+                            "INSERT INTO a VALUES(1,10),(2,20),(3,30)"
+                            "INSERT INTO b VALUES(2,200),(3,300),(1,100)"
+                            "INSERT INTO steps VALUES(1),(2),(3)"
+                            $"CREATE VIEW pairs AS SELECT id,x,y FROM a LEFT JOIN (SELECT id,y FROM b {limit}) s USING(id)" ]
+                  let sql = "UPDATE pairs d JOIN steps g ON g.k=d.id SET d.x=COALESCE(d.y,0)"
+                  Expect.equal (run admin.Store sql) (Affected 3UL) key
+                  Expect.equal (rows admin.Store "SELECT x FROM a ORDER BY id")
+                      (expected |> List.map (fun x -> [ Some x ])) $"{key}, {limit}"
+
           testCase "subquery views follow MySQL updateability boundaries"
           <| fun _ ->
               let store = Fsdb.Storage.create ()
