@@ -17,18 +17,7 @@ let private setup () =
     expectOk (run store "INSERT INTO receipts VALUES (1, 1, 42.50, 0.97), (2, 2, 8.40, 0.94)") "seed receipts"
     store
 
-let private joinedKeyFixture definition =
-    let store = Fsdb.Storage.create ()
-    for sql in
-        [ "CREATE TABLE a(id INT PRIMARY KEY, x INT)"
-          "CREATE TABLE b(id INT PRIMARY KEY, y INT)"
-          "CREATE TABLE steps(k INT PRIMARY KEY, delta INT)"
-          "INSERT INTO a VALUES (1,10),(2,20),(3,30)"
-          "INSERT INTO b VALUES (1,100),(2,200),(4,400)"
-          "INSERT INTO steps VALUES (1,1),(2,2),(3,3),(4,4),(5,5)"
-          $"CREATE VIEW pairs AS {definition}" ] do
-        expectOk (run store sql) sql
-    store
+let private joinedKeyFixture = TestSupport.Sql.joinedKeyFixture
 
 let tests =
     testList

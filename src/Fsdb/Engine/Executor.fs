@@ -40770,6 +40770,64 @@ let internal selectLockedPrimaryKeys consumedInIndexOrder qualifier keys values 
     let where = select.Where |> Option.map (fun predicate -> BinOp(And, predicate, eligible)) |> Option.defaultValue eligible
     { select with Where = Some where; Offset = if consumedInIndexOrder then None else select.Offset }
 
+// A lock retry must resolve table identities against the refreshed snapshot.
+let rec private lockProjection store registry dbName input =
+    tryPhysicalProjectionUncached store registry dbName (lockProjection store registry dbName) input
+
+let private singleOuterViewJoin (view: UpdatableView) =
+    let first = FromTable view.UpdateFrom
+    match view.UpdateJoins with
+    | [ { Kind = LeftJoin | NaturalLeftJoin } as join ] -> Some(first, join.Table, join)
+    | [ { Kind = RightJoin | NaturalRightJoin } as join ] -> Some(join.Table, first, join)
+    | _ -> None
+
+type private OuterViewPoint =
+    { Driver: PhysicalProjection
+      Partner: PhysicalProjection
+      Value: Value }
+
+// Only propagate a point from the preserved input to its optional partner.
+// The reverse implication does not hold for a null-extended row.
+let private tryOuterViewPoint store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
+    let primary input =
+        lockProjection store registry dbName input
+        |> Option.bind (fun projection ->
+            let source = projection.PhysicalTableRef
+            match FromItem.tryQualifier input, Storage.primaryKeyColumns projection.PhysicalTable with
+            | Some alias, [ key ] when source.IndexHints.IsEmpty && source.Partitions.IsEmpty ->
+                projection.OutputColumns
+                |> List.filter (fun column ->
+                    tryPhysicalProjectionColumn projection column.Name
+                    |> Option.exists (fun stored -> equalsIgnoreCase stored.Name key && isSignedJoinKey stored.Type))
+                |> List.tryExactlyOne
+                |> Option.map (fun column -> mutationColumnKey (alias, column.Name), column.Type, projection)
+            | _ -> None)
+    let joinsKeys (join: Join) ((_, leftName) as left) ((_, rightName) as right) =
+        match join.Kind, join.Using, join.On with
+        | (NaturalLeftJoin | NaturalRightJoin), _, _ -> leftName = rightName
+        | _, keys, _ when not keys.IsEmpty -> leftName = rightName && List.exists (equalsIgnoreCase leftName) keys
+        | _, _, BinOp(Eq, QualifiedCol(a, x), QualifiedCol(b, y)) ->
+            let pair = mutationColumnKey (a, x), mutationColumnKey (b, y)
+            pair = (left, right) || pair = (right, left)
+        | _ -> false
+    match singleOuterViewJoin view with
+    | Some(driver, partner, join) when not bounds.Value.IsEmpty ->
+        match primary driver, primary partner with
+        | Some(left, leftType, source), Some(right, rightType, target)
+            when leftType = rightType && joinsKeys join left right
+                 && physicalTableKey dbName source.PhysicalTableRef <> physicalTableKey dbName target.PhysicalTableRef ->
+            view.Expressions
+            |> Map.toList
+            |> List.choose (function
+                | name, QualifiedCol(owner, column) when mutationColumnKey (owner, column) = left ->
+                    Map.tryFind (mutationColumnKey (qualifier, name)) bounds.Value
+                | _ -> None)
+            |> List.distinct
+            |> List.tryExactlyOne
+            |> Option.map (fun value -> { Driver = source; Partner = target; Value = value })
+        | _ -> None
+    | _ -> None
+
 let private transactionWriteTargetsIn
     (temporaryCatalog: Catalog option)
     (recordPointSearch: (string * string * string) -> unit)
@@ -41370,7 +41428,8 @@ let private transactionWriteTargetsIn
                 match temporaryTable |> Option.orElseWith (fun () -> physicalFastPathTable store dbName source) with
                 | Some table -> table.Columns |> List.map (fun column -> column.Name, column.Type)
                 | None ->
-                    tryUpdatableView store database source.Table
+                    let resolve = if joins.IsEmpty then tryUpdatableView else tryJoinedUpdateView
+                    resolve store database source.Table
                     |> Option.map projectedTypes
                     |> Option.defaultValue []
 
@@ -41618,7 +41677,17 @@ let private transactionWriteTargetsIn
                             | Some _ ->
                                 primaryViewTarget primaryBounds viewQualifier reference view (sameViewTarget first)
                                 |> Option.orElseWith (fun () -> targets reference None)
-                            | None -> searchTarget () |> Option.orElseWith (fun () -> targets reference physicalPredicate)
+                            | None ->
+                                searchTarget ()
+                                |> Option.orElseWith (fun () ->
+                                    tryOuterViewPoint store registry dbName view viewQualifier primaryBounds
+                                    |> Option.filter (fun point ->
+                                        physicalTableKey dbName reference = physicalTableKey dbName point.Partner.PhysicalTableRef)
+                                    |> Option.bind (fun point ->
+                                        let table = point.Partner.PhysicalTable
+                                        Storage.tryPrimaryWriteLockTargets store table [ point.Value ]
+                                        |> Option.map (fun claim -> first.Database, first.Table, protectKeyMove table claim)))
+                                |> Option.orElseWith (fun () -> targets reference physicalPredicate)
                         target
                         |> Option.map (fun target -> view, target)
                     | _ -> None))
@@ -42374,11 +42443,7 @@ let internal transactionWriteReadClaims
                 update.Ctes |> List.tryFind (fun cte -> equalsIgnoreCase cte.CteName source.Table)
             else None
 
-        // Lock planning can run again with a refreshed snapshot. Its table
-        // identities must never come from the executor's statement memo.
-        let rec physicalProjection input =
-            tryPhysicalProjectionUncached store registry dbName physicalProjection input
-
+        let physicalProjection = lockProjection store registry dbName
         let projections = lazy (Dictionary<FromItem, PhysicalProjection option>(HashIdentity.Reference))
         let outerProjection input =
             getMemoized projections.Value input (fun () ->
@@ -42430,6 +42495,17 @@ let internal transactionWriteReadClaims
                 if update.Joins |> List.forall (fun join -> innerJoin join.Kind) then
                     signedJoinBounds outerColumnTypes.Value outerJoins (optionalConjuncts update.Where)
                 else Map.empty)
+
+        let primaryRead (source: TableRef) table values =
+            Storage.tryPrimaryWriteLockTargets store table values
+            |> Option.map (fun target ->
+                // An insert may own the key before its row is visible.
+                let waitKeys = if pendingConnection.IsSome && target.RowIds.IsEmpty then target.Keys else []
+                source.Database |> Option.defaultValue dbName, source.Table,
+                { noWriteReadDependencies with
+                    RetainedRows = target.RowIds
+                    WaitKeys = waitKeys
+                    PrimaryProbes = [ { Values = values; ProtectGap = true } ] })
 
         let exactOuterReads () =
             let qualifier (source: TableRef) = source.Alias |> Option.defaultValue source.Table
@@ -42605,16 +42681,7 @@ let internal transactionWriteReadClaims
                                     |> function [ value ] -> Some value | _ -> None
                                 let primary = Storage.primaryKeyColumns table
                                 match primary |> List.map primaryBound |> tryAllSome, primary with
-                                | Some values, _ ->
-                                    Storage.tryPrimaryWriteLockTargets store table values
-                                    |> Option.map (fun target ->
-                                        // An insert may own the key before its row is visible.
-                                        let waitKeys = if pendingConnection.IsSome && target.RowIds.IsEmpty then target.Keys else []
-                                        sourceDb, source.Table,
-                                        { noWriteReadDependencies with
-                                            RetainedRows = target.RowIds
-                                            WaitKeys = waitKeys
-                                            PrimaryProbes = [ { Values = values; ProtectGap = true } ] })
+                                | Some values, _ -> primaryRead source table values
                                 | None, [ keyColumn ] ->
                                     drivingPoint bounds targets alias projection keyColumn
                                     |> Option.map (fun driver ->
@@ -42745,21 +42812,43 @@ let internal transactionWriteReadClaims
                             |> List.collect selectReadSources
                         | FromJsonTable _ -> []
 
-                    // MySQL materializes these derived inputs before the outer
-                    // view filter, so an outer key does not narrow their claims.
-                    let partnerReads =
-                      (FromTable view.UpdateFrom :: (view.UpdateJoins |> List.map _.Table))
-                    |> List.collect (fun item ->
-                        match item with
-                        | FromTable source -> [ source, sourcePredicate source, false ]
-                        | _ -> physicalReadSources item |> List.map (fun source -> source, None, true))
-                    |> List.choose (fun (source, sourceBound, materialized) ->
-                            let sourceDatabase = source.Database |> Option.defaultValue dbName
-                            let sourceKey = sourceDatabase.ToLowerInvariant(), source.Table.ToLowerInvariant()
-                            let targetDatabase, targetTable, _ = target
-                            let targetKey = targetDatabase.ToLowerInvariant(), targetTable.ToLowerInvariant()
+                    let isPartner (source: TableRef) =
+                        let database, table, _ = target
+                        not (equalsIgnoreCase database (source.Database |> Option.defaultValue dbName)
+                             && equalsIgnoreCase table source.Table)
 
-                            if sourceKey = targetKey then None
+                    let optionalPartnerReads () =
+                        match singleOuterViewJoin view with
+                        | Some(_, FromSubquery(PlainSelect ({ From = Some(FromTable source); Limit = Some _ } as select), _), _)
+                            when isPartner source ->
+                            tryMaterializedReadTargets scope store registry dbName select source pendingConnection
+                            |> Option.map List.singleton
+                        | Some(_, partner, _) ->
+                            tryOuterViewPoint store registry dbName view viewQualifier outerSignedBounds
+                            |> Option.filter (fun point -> isPartner point.Partner.PhysicalTableRef)
+                            |> Option.bind (fun point ->
+                                let source = point.Partner.PhysicalTableRef
+                                // MySQL can eliminate the driver before opening a derived
+                                // partner. A direct table still gets its own constant probe.
+                                let skipDerived =
+                                    match partner with
+                                    | FromSubquery _ ->
+                                        Storage.tryPrimaryWriteLockTargets store point.Driver.PhysicalTable [ point.Value ]
+                                        |> Option.exists (fun claim -> claim.RowIds.IsEmpty)
+                                    | _ -> false
+                                if skipDerived then Some []
+                                else primaryRead source point.Partner.PhysicalTable [ point.Value ] |> Option.map List.singleton)
+                        | None -> None
+
+                    let partnerReads () =
+                        FromTable view.UpdateFrom :: (view.UpdateJoins |> List.map _.Table)
+                        |> List.collect (function
+                            | FromTable source -> [ source, sourcePredicate source, false ]
+                            | item -> physicalReadSources item |> List.map (fun source -> source, None, true))
+                        |> List.choose (fun (source, sourceBound, materialized) ->
+                            let sourceDatabase = source.Database |> Option.defaultValue dbName
+
+                            if not (isPartner source) then None
                             else
                                 physicalFastPathTable store dbName source
                                 |> Option.bind (fun table ->
@@ -42816,7 +42905,8 @@ let internal transactionWriteReadClaims
 
                                     claims |> Option.map (fun claims -> sourceDatabase, source.Table, claims)))
 
-                    partnerReads @ materializedOuterReads ()
+                    let reads = optionalPartnerReads () |> Option.defaultWith partnerReads
+                    reads @ materializedOuterReads ()
                 | _ -> []
             | _ -> []
 

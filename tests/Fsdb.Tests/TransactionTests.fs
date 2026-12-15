@@ -230,6 +230,82 @@ let private fullTextWriteWaits =
                 contend "body='生日快乐' WHERE id=2" "ROLLBACK" source predicate wait affected
     ]
 
+let private outerViewWaits =
+    let race definition isolation hold sql =
+        let store = TestSupport.Sql.joinedKeyFixture definition
+        let owner, started = handle (create 2 store) "BEGIN"
+        TestSupport.Sql.expectOk started "start the owner"
+        let owner, held = handle owner hold
+        Expect.equal held (Affected 1UL) hold
+        let waiter, configured = handle (create 3 store) $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
+        TestSupport.Sql.expectOk configured isolation
+        let writer = Threading.Tasks.Task.Run(fun () -> handle waiter sql |> snd)
+        let observed, waited = observeLockWait store writer 3.0
+        TestSupport.Sql.expectOk (handle owner "COMMIT" |> snd) "release the optional row"
+        Expect.isTrue observed sql
+        Expect.isTrue (writer.Wait(TimeSpan.FromSeconds 5.)) sql
+        store, waited, writer.Result
+
+    let contend definition column predicate heldKey shouldWait =
+        let hold = $"UPDATE b SET y=y+7 WHERE id={heldKey}"
+        let sql = $"UPDATE pairs d JOIN steps s ON d.rid=s.k SET d.{column}=d.{column}+s.delta WHERE {predicate}"
+        let store, waited, result = race definition "REPEATABLE READ" hold sql
+        Expect.equal result (Affected 1UL) sql
+        Expect.equal waited shouldWait $"{definition}, {sql}, held key {heldKey}"
+        let expected = (if heldKey = 1 then 107 else 100) + (if column = "y" then 1 else 0)
+        Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE id=1")
+            [ [ Some(string expected) ] ] "the update observes the committed value after a wait"
+
+    testList "outer view waits" [
+        testCase "read and write claims follow the preserved key" <| fun _ ->
+            for definition in
+                [ "SELECT id AS rid,x,y FROM a LEFT JOIN b USING(id)"
+                  "SELECT id AS rid,x,y FROM b NATURAL RIGHT JOIN a"
+                  "SELECT a.id AS rid,x,y FROM a LEFT JOIN b ON b.id=a.id" ] do
+                for column in [ "x"; "y" ] do
+                    contend definition column "d.rid=1" 1 true
+                    contend definition column "d.rid=1" 2 false
+
+        testCase "simple projections keep a point lookup through an external equality" <| fun _ ->
+            for definition in
+                [ "SELECT id AS rid,x,y FROM a LEFT JOIN (SELECT id,y FROM b WHERE y>0) s USING(id)"
+                  "SELECT id AS rid,x,y FROM (SELECT id,y FROM b) s RIGHT JOIN a USING(id)"
+                  "SELECT a.id AS rid,x,y FROM a LEFT JOIN (SELECT id AS bid,y FROM b) s ON a.id=s.bid" ] do
+                contend definition "x" "s.k=1" 1 true
+                contend definition "x" "s.k=1" 2 false
+
+        testCase "materialization protects the input rows consumed by the derived table" <| fun _ ->
+            let source select = $"SELECT id AS rid,x,y FROM a LEFT JOIN ({select}) s USING(id)"
+            contend (source "SELECT id,MAX(y) AS y FROM b GROUP BY id") "x" "d.rid=1" 2 true
+            contend (source "SELECT id,y FROM b LIMIT 1") "x" "d.rid=1" 1 true
+            contend (source "SELECT id,y FROM b LIMIT 1") "x" "d.rid=1" 2 false
+
+        testCase "READ COMMITTED refreshes an optional partner before reading its value" <| fun _ ->
+            for source, key, shouldWait, affected, expected in
+                [ "b", 1, true, 1UL, "117"
+                  "(SELECT id,y FROM b) s", 1, true, 1UL, "117"
+                  "b", 4, true, 0UL, "10"
+                  "(SELECT id,y FROM b) s", 4, false, 0UL, "10" ] do
+                let definition = $"SELECT id,x,y FROM a LEFT JOIN {source} USING(id)"
+                let hold = $"UPDATE b SET y=y+7 WHERE id={key}"
+                let sql = $"UPDATE pairs d JOIN steps g ON g.k=d.id SET d.x=d.x+COALESCE(d.y,10) WHERE d.id={key}"
+                let store, waited, result = race definition "READ COMMITTED" hold sql
+                Expect.equal waited shouldWait $"{source}, {sql}"
+                Expect.equal result (Affected affected) sql
+                Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE id=1")
+                    [ [ Some expected ] ] "only a matching driver probes the derived partner"
+
+        testCase "a pending insert or key move can fill a missing outer partner" <| fun _ ->
+            let definition = "SELECT id,x,y FROM a LEFT JOIN b USING(id)"
+            let sql = "UPDATE pairs d JOIN steps g ON g.k=d.id SET d.x=d.x+COALESCE(d.y,10) WHERE d.id=3"
+            for hold, expected in [ "INSERT INTO b VALUES(3,300)", "330"; "UPDATE b SET id=3 WHERE id=4", "430" ] do
+                let store, waited, result = race definition "REPEATABLE READ" hold sql
+                Expect.isTrue waited hold
+                Expect.equal result (Affected 1UL) sql
+                Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE id=3")
+                    [ [ Some expected ] ] "the refreshed lookup sees the incoming row"
+    ]
+
 let tests =
     testList
         "Transactions"
@@ -479,6 +555,7 @@ let tests =
                       query "ROLLBACK" |> ignore
 
           fullTextWriteWaits
+          outerViewWaits
 
           testCase "BEGIN defers the private catalog until the first database statement"
           <| fun _ ->

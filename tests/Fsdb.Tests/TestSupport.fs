@@ -74,6 +74,18 @@ module Sql =
             next
         List.fold execute (Fsdb.Session.create 1 (Fsdb.Storage.create ())) statements
 
+    let joinedKeyFixture definition =
+        let session =
+            sessionWith
+                [ "CREATE TABLE a(id INT PRIMARY KEY,x INT)"
+                  "CREATE TABLE b(id INT PRIMARY KEY,y INT)"
+                  "CREATE TABLE steps(k INT PRIMARY KEY,delta INT)"
+                  "INSERT INTO a VALUES(1,10),(2,20),(3,30)"
+                  "INSERT INTO b VALUES(1,100),(2,200),(4,400)"
+                  "INSERT INTO steps VALUES(1,1),(2,2),(3,3),(4,4),(5,5)"
+                  $"CREATE VIEW pairs AS {definition}" ]
+        session.Store
+
     let expectError code (result: QueryResult) context =
         match result with
         | Err(actual, _) -> Expect.equal actual code context
