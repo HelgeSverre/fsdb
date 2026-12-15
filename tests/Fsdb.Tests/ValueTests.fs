@@ -2608,6 +2608,30 @@ let tests =
                     for text, expected in cases do
                         Expect.equal (valid text) (VInt expected) ("pinned MySQL 8.4.11: " + text)
 
+                testCase "geographic multipolygon validity distinguishes rounded edge contacts from overlap"
+                <| fun _ ->
+                    let axis = VString "axis-order=long-lat"
+                    let check expected first second =
+                        for a, b in [ first, second; second, first ] do
+                            let wkt = $"MULTIPOLYGON(({a}),({b}))"
+                            let shape = call "ST_GeomFromText" [ VString wkt; VInt 4326L; axis ]
+                            Expect.equal (call "ST_IsValid" [ shape ]) (VInt expected) wkt
+
+                    let right = "(5.23267894 -0.64950635,4.33267894 2.10049365,3.7426418299900632 1.969601469487996,5.23267894 -0.64950635)"
+                    let lobe tip = $"({tip},1.23267894 -0.49950635,4.23267894 -0.39950635,{tip})"
+                    check 1L (lobe "3.7426418299900632 1.969601469487996") right
+                    check 0L (lobe "3.7426418299900783 1.969601469487996") right
+                    check 0L (lobe "3.7426418301 1.969601469487996") right
+                    check 1L (lobe "3.7426418299900632 1.969601469487796") right
+                    check 0L (lobe "3.7426418299900632 1.9696014694879809") right
+
+                    let north = "(0.0000000001 0,1 2,-1 2,0.0000000001 0)"
+                    let south = "(0 0,-1 -1,1 -1,0 0)"
+                    check 1L north "(0 0,-1 -2,1 -2,0 0)"
+                    check 0L north south
+                    check 0L "(-0.0000000001 -0.0000000001,1 2,-1 2,-0.0000000001 -0.0000000001)" south
+                    check 1L "(0.000000001 0,-0.00000001 -0.00000001,0 1,0.000000001 0)" south
+
                 testCase "geometry validity rejects malformed in-memory component shapes"
                 <| fun _ ->
                     let geometry shape = { Srid = 0; Shape = shape }

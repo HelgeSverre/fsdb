@@ -1229,12 +1229,10 @@ let private encloseGeographicBounds largerGap mergeIntervalEnd first rest =
 let private mergeGeographicBounds first second =
     encloseGeographicBounds (>) max first [ second ]
 
-let private geographicEdgeBounds flattening (first, second) =
+let private geographicEdgeBoundsRadians flattening (first, second) =
     let half = Math.PI
     let quarter = half / 2.0
     let period = 2.0 * half
-    let first = geographicPointRadians first
-    let second = geographicPointRadians second
     let (latitude1, west), (latitude2, east) =
         if snd first <= snd second then first, second else second, first
     let (latitude1, west), (latitude2, east) =
@@ -1259,13 +1257,23 @@ let private geographicEdgeBounds flattening (first, second) =
             else south, north
     { West = west; East = east; South = south; North = north }
 
+let private geographicEdgeBounds flattening (first, second) =
+    geographicEdgeBoundsRadians flattening (geographicPointRadians first, geographicPointRadians second)
+
+let private geographicSectionExpansion = 1000.0
+
+let private expandGeographicBounds latitudeScale bounds =
+    let margin scale value = scale * (Math.BitIncrement 1.0 - 1.0) * max 1.0 (abs value)
+    { West = bounds.West - margin geographicSectionExpansion bounds.West
+      East = bounds.East + margin geographicSectionExpansion bounds.East
+      South = bounds.South - margin latitudeScale bounds.South
+      North = bounds.North + margin latitudeScale bounds.North }
+
 let private geographicSectionBounds flattening edges =
-    let bounds = edges |> List.map (geographicEdgeBounds flattening) |> List.reduce mergeGeographicBounds
-    let margin value = 1000.0 * (Math.BitIncrement 1.0 - 1.0) * max 1.0 (abs value)
-    { West = bounds.West - margin bounds.West
-      East = bounds.East + margin bounds.East
-      South = bounds.South - margin bounds.South
-      North = bounds.North + margin bounds.North }
+    edges
+    |> List.map (geographicEdgeBounds flattening)
+    |> List.reduce mergeGeographicBounds
+    |> expandGeographicBounds geographicSectionExpansion
 
 let private normalizeSpheroidalLongitude longitude =
     let halfTurn = Math.PI
@@ -1483,20 +1491,126 @@ let private tryValidateGeographicPolygon referenceSystem rings =
             else None)
     | _ -> None
 
+type private GeographicRingCorner =
+    { Previous: float * float
+      Vertex: float * float
+      Following: float * float }
+
+let private geographicRingCorners ring =
+    // A validated ring repeats the first vertex at the end.
+    let points = ring |> List.tail |> List.map geographicPointRadians |> List.toArray
+    let count = points.Length
+    points |> Array.mapi (fun index point ->
+        { Previous = points.[(index + count - 1) % count]
+          Vertex = point
+          Following = points.[(index + 1) % count] })
+
+[<RequireQualifiedAccess>]
+type private GeographicRingRelation =
+    | CheckContainment
+    | ExteriorTouch
+    | Overlap
+
+let private geographicRoundedArrival referenceSystem =
+    let _, flattening = geographicIntersectionSpheroid referenceSystem
+    let azimuths = geographicAzimuthsFromRadiansWith separateMultiplyAdd separateSubtractProduct
+    let azimuth first last = geographicSegmentAzimuthsUsing azimuths flattening first last |> fst
+    let side first last point = geographicAzimuthSide (azimuth first point) (azimuth first last)
+    let bounds first last =
+        // Boost applies the section expansion to longitude. Latitude
+        // receives the default single epsilon on each side.
+        geographicEdgeBoundsRadians flattening (first, last) |> expandGeographicBounds 1.0
+
+    let hitsEdge incoming tip origin destination =
+        // A rounded inverse puts the tip on the latitude-ordered edge only
+        // when it faces forward and straddles the arriving arc.
+        fst incoming <= fst tip && fst origin <= fst destination
+        && abs (azimuth origin destination) <= Math.PI / 2.0
+        && side incoming tip origin * side incoming tip destination < 0
+        && geographicBoundsIntersect (bounds incoming tip) (bounds origin destination)
+
+    fun corner boundary ->
+        let tip, origin = corner.Vertex, boundary.Vertex
+        let crosses =
+            hitsEdge corner.Previous tip origin boundary.Following
+            && side origin boundary.Following corner.Previous * side origin boundary.Following corner.Following < 0
+
+        // The interior check reverses both rings. An exterior touch leaves
+        // both neighboring vertices on the left of the clockwise edge.
+        if crosses then GeographicRingRelation.Overlap
+        elif hitsEdge corner.Following tip origin boundary.Previous then
+            let outside = side origin boundary.Previous
+            if outside corner.Following > 0 && outside corner.Previous > 0
+               && side corner.Following tip corner.Previous < 0 then GeographicRingRelation.ExteriorTouch
+            else GeographicRingRelation.Overlap
+        else GeographicRingRelation.CheckContainment
+
+let private geographicRoundedContact first second =
+    // Andoyer's acos rounds distinct points to zero distance when the
+    // uncontracted dot product reaches one. A collapsed incident edge
+    // has no direction and cannot establish a turn at its endpoint.
+    let zeroDistance (lat1, lon1) (lat2, lon2) =
+        sin lat1 * sin lat2 + cos lat1 * cos lat2 * cos (lon2 - lon1) >= 1.0
+
+    let hasDirections corner =
+        not (zeroDistance corner.Previous corner.Vertex || zeroDistance corner.Vertex corner.Following)
+
+    zeroDistance first.Vertex second.Vertex
+    && not (equalGeographicCoordinates first.Vertex second.Vertex)
+    && hasDirections first && hasDirections second
+
+let private geographicRingRelation referenceSystem =
+    let arrival = geographicRoundedArrival referenceSystem
+    let combine first second =
+        match first, second with
+        | GeographicRingRelation.Overlap, _
+        | _, GeographicRingRelation.Overlap -> GeographicRingRelation.Overlap
+        | GeographicRingRelation.ExteriorTouch, _
+        | _, GeographicRingRelation.ExteriorTouch -> GeographicRingRelation.ExteriorTouch
+        | _ -> GeographicRingRelation.CheckContainment
+
+    fun first second ->
+        match geographicRingContacts referenceSystem first second with
+        | None -> GeographicRingRelation.Overlap
+        | Some _ ->
+            let left, right = geographicRingCorners first, geographicRingCorners second
+            seq {
+                for index in 0 .. left.Length - 1 do
+                    Limits.checkQueryCancellation index
+                    let a = left.[index]
+                    for b in right do
+                        if geographicRoundedContact a b then
+                            yield arrival a b
+                            yield arrival b a
+            }
+            |> Seq.fold combine GeographicRingRelation.CheckContainment
+
 let private geographicMultiPolygonIsValid referenceSystem polygons =
+    let relation = geographicRingRelation referenceSystem
     // Polar holes use their hole winding role, which can differ from the
     // same ring interpreted as a standalone polygon.
     let insideFill ring polygon =
         geographicRingInside referenceSystem GeographicRingRole.Shell ring polygon.Shell
         && not (polygon.Holes |> List.exists (geographicRingInside referenceSystem GeographicRingRole.Hole ring))
+
+    let separateHoles first second =
+        // Polygon validation stores every ring counterclockwise. Directed
+        // turns between components need the holes in the opposite winding.
+        let separate a b = relation a b <> GeographicRingRelation.Overlap
+        let secondHoles = List.map List.rev second.Holes
+        let otherRings = second.Shell :: secondHoles
+        secondHoles |> List.forall (separate first.Shell)
+        && first.Holes |> List.forall (fun hole -> List.forall (separate (List.rev hole)) otherRings)
+
     let disjoint first second =
-        let secondRings = second.Shell :: second.Holes
-        let boundariesSeparate =
-            first.Shell :: first.Holes |> List.forall (fun a ->
-                secondRings |> List.forall (fun b -> geographicRingContacts referenceSystem a b |> Option.isSome))
-        boundariesSeparate
-        && not (insideFill first.Shell second)
-        && not (insideFill second.Shell first)
+        let shellsSeparate =
+            match relation first.Shell second.Shell with
+            | GeographicRingRelation.Overlap -> false
+            | GeographicRingRelation.ExteriorTouch -> true
+            | GeographicRingRelation.CheckContainment ->
+                not (insideFill first.Shell second) && not (insideFill second.Shell first)
+        shellsSeparate && separateHoles first second
+
     let rec allDisjoint = function
         | [] -> true
         | first :: rest -> List.forall (disjoint first) rest && allDisjoint rest
@@ -2753,7 +2867,7 @@ let private tryNearGeographicAxisIntersection referenceSystem ((a, b) as first) 
                 let separated = gap * offset secondPoint secondAway > 0.0
                 // Boost tests the expanded longitude envelope before finding
                 // a common endpoint. Meridians keep their latitude ordering.
-                let margin = 1000.0 * epsilon * max 1.0 (abs (mysqlRadians (snd firstPoint)))
+                let margin = geographicSectionExpansion * epsilon * max 1.0 (abs (mysqlRadians (snd firstPoint)))
                 if separated && (not equatorial || abs gap > margin) then Some []
                 else
                     let inverse left right =

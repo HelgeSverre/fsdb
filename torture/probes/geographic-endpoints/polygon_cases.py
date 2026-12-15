@@ -4,20 +4,25 @@ import random
 from itertools import product
 
 
-def ring(points):
+def ring(points, precision=8):
     closed = points + points[:1]
-    return "(" + ",".join(f"{lat:.8f} {lon:.8f}" for lat, lon in closed) + ")"
+    return (
+        "("
+        + ",".join(f"{lat:.{precision}f} {lon:.{precision}f}" for lat, lon in closed)
+        + ")"
+    )
 
 
 def polygon(rings):
     return "POLYGON(" + ",".join(ring(points) for points in rings) + ")"
 
 
-def multi(polygons):
+def multi(polygons, precision=8):
     return (
         "MULTIPOLYGON("
         + ",".join(
-            "(" + ",".join(ring(points) for points in rings) + ")" for rings in polygons
+            "(" + ",".join(ring(points, precision) for points in rings) + ")"
+            for rings in polygons
         )
         + ")"
     )
@@ -56,6 +61,24 @@ def recorded_components():
             [(12.728225, -85.708396), (9.138578, -86.807402), (11.084715, -87.604848)],
         ],
     )
+
+
+def rounded_components():
+    # At ten decimal places these tips remain distinct in WKT even when
+    # the inverse geodesic calculation returns zero distance.
+    offsets = [-1e-10, 0.0, 1e-10]
+    for i, tip in enumerate(product(offsets, repeat=2)):
+        north = [tip, (2, 1), (2, -1)]
+        for width, depth in [(1, 2), (1, 1), (2, 1), (1.5, 2)]:
+            south = [(0, 0), (-depth, -width), (-depth, width)]
+            for reverse, swap in product([False, True], repeat=2):
+                polygons = [[north], [south]]
+                if reverse:
+                    polygons = [[north[::-1]], [south[::-1]]]
+                if swap:
+                    polygons.reverse()
+                name = f"rounded_{i}_{width}_{depth}_{int(reverse)}{int(swap)}"
+                yield name, multi(polygons, precision=10)
 
 
 def cases(seed=9176):
@@ -114,6 +137,7 @@ def cases(seed=9176):
     for name, polygons in multipart:
         yield name, multi(polygons)
         yield name + "_swapped", multi(polygons[::-1])
+    yield from rounded_components()
     enclosing, inscribed = boundary_only_rings()
     yield "hole_all_vertices_on_shell", polygon([enclosing, inscribed])
     yield "component_all_vertices_on_shell", multi([[enclosing], [inscribed]])
