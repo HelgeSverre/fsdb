@@ -5298,6 +5298,17 @@ let private isIntegerType typeId =
 
 let private isIntegerMetadata (metadata: ColumnMetadata) = isIntegerType metadata.TypeId
 
+/// Expression precision is independent of display width and ZEROFILL.
+let private storedIntegerWidth = function
+    | TTinyInt unsigned -> Some(if unsigned then 3 else 4)
+    | TSmallInt unsigned -> Some(if unsigned then 5 else 6)
+    | TMediumInt unsigned -> Some(if unsigned then 8 else 9)
+    | TInt unsigned -> Some(if unsigned then 10 else 11)
+    | TBigInt _ -> Some 20
+    | TBool | TYear -> Some 4
+    | TBit width -> Some width
+    | _ -> None
+
 let private countResultMetadata =
     { Value.columnMetadata TypeLongLong with ColumnLength = 21u; Flags = BinaryFlag ||| NotNullFlag }
 
@@ -9191,15 +9202,7 @@ and private scalarAggregateSource (ctx: EvalContext) source =
                     match expressionMetadata with
                     | Some metadata when isIntegerMetadata metadata && metadata.ColumnLength > 0u ->
                         Some(int metadata.ColumnLength)
-                    | _ ->
-                        match column.Type with
-                        | TTinyInt unsigned -> Some(if unsigned then 3 else 4)
-                        | TSmallInt unsigned -> Some(if unsigned then 5 else 6)
-                        | TMediumInt unsigned -> Some(if unsigned then 8 else 9)
-                        | TInt unsigned -> Some(if unsigned then 10 else 11)
-                        | TBigInt _ -> Some 20
-                        | TBool -> Some 4
-                        | _ -> None
+                    | _ -> storedIntegerWidth column.Type
                 match width with
                 | Some width ->
                     { column with NumericDisplay = Some { Width = Some width; Decimals = None; ZeroFill = false } }
@@ -9966,9 +9969,16 @@ and private metadataOfExprCore (ctx: EvalContext) (expr: Expr) : ColumnMetadata 
                 if precision |> List.forall (fun expression -> metadataOfExpr ctx expression |> Option.exists (hasMetadataFlag NotNullFlag)) then metadata
                 else { metadata with Flags = metadata.Flags &&& ~~~NotNullFlag })
         | "ABS", arg :: _ ->
-            metadataOfExpr ctx arg
-            |> Option.bind temporalUnaryMetadata
-            |> Option.orElseWith (fun () -> numericUnary arg)
+            let width = tryColumnDefForExpr ctx arg |> Option.bind (fun column -> storedIntegerWidth column.Type)
+            match metadataOfExpr ctx arg with
+            | Some metadata when isIntegerMetadata metadata || (metadata.TypeId = TypeBit && width.IsSome) ->
+                Some { metadata with
+                           TypeId = TypeLongLong
+                           ColumnLength = width |> Option.map uint32 |> Option.defaultValue metadata.ColumnLength
+                           Decimals = 0uy }
+            | source -> source |> Option.bind temporalUnaryMetadata |> Option.orElseWith (fun () -> numericUnary arg)
+            |> Option.map (fun metadata ->
+                { metadata with Flags = BinaryFlag ||| (metadata.Flags &&& (NotNullFlag ||| UnsignedFlag)) })
         | ("FLOOR" | "CEILING" | "CEIL"), arg :: _ ->
             numericUnary arg
             |> Option.map (fun metadata ->

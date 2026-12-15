@@ -4750,6 +4750,21 @@ let tests =
                       "SELECT (SELECT AVG(c.n) FROM child c WHERE c.pid=p.id) AS pos,(SELECT AVG(-c.n) FROM child c WHERE c.pid=p.id) AS neg FROM parent p WHERE p.id=4"
               Expect.equal midpoint (ResultSet([ "pos"; "neg" ], [ [ Some "0.0313"; Some "-0.0313" ] ])) "exact half-way values round away from zero"
 
+          testCase "integer ABS widens to BIGINT in projections and joined scalar aggregates"
+          <| fun _ ->
+              let session, _ = handle (create 1 (Fsdb.Storage.create ())) "CREATE TABLE vals(id INT,k INT(4),u SMALLINT UNSIGNED,b BIT(3),d DECIMAL(5,2))"
+              let session, _ = handle session "CREATE TABLE m(id INT)"
+              let session, _ = handle session "INSERT INTO vals VALUES(1,-2147483648,65535,5,-2.50)"
+              let session, _ = handle session "INSERT INTO m VALUES(1)"
+              for column, value, metadata in
+                  [ "k", "2147483648", (TypeLongLong, 11u, 0uy, BinaryFlag)
+                    "u", "65535", (TypeLongLong, 5u, 0uy, BinaryFlag ||| UnsignedFlag)
+                    "b", "5", (TypeLongLong, 3u, 0uy, BinaryFlag ||| UnsignedFlag)
+                    "d", "2.50", (TypeNewDecimal, 7u, 2uy, BinaryFlag) ] do
+                  let sql = $"SELECT ABS(o.{column}) AS a,(SELECT MAX(ABS(v.{column})) FROM vals v JOIN m ON m.id=v.id WHERE v.id=o.id) AS b FROM vals o"
+                  checkScalarAggregate session sql [ [ Some value; Some value ] ] [ metadata; metadata ]
+                  checkScalarAggregate session (sql + " WHERE 0") [] [ metadata; metadata ]
+
           testCase "joined scalar aggregates keep their scale and type on empty and populated results"
           <| fun _ ->
               let session =
