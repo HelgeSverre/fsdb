@@ -2595,6 +2595,8 @@ let tests =
                         "MULTIPOLYGON(" + (polygons |> List.map (fun rings -> "(" + String.concat "," rings + ")") |> String.concat ",") + ")"
                     let cases =
                         [ polygon [ shell; hole ], 1L
+                          polygon [ "(0 0,0 0.00000000000001,1 1,0 0)" ], 0L
+                          polygon [ "(0 0,0 0.00000000000001,1 1,1 -1,0 0)" ], 1L
                           polygon [ shell; "(12 12,12 14,14 14,14 12,12 12)" ], 0L
                           polygon [ shell; "(0 0,1 2,2 1,0 0)" ], 1L
                           polygon [ shell; "(0 2,0 4,2 4,2 2,0 2)" ], 0L
@@ -2668,6 +2670,12 @@ let tests =
                         "(-88 -77,-88.19848325238746 -80.97819683238131,-87 -81,-88 -77)"
                         "(-87 -84,-88.19848325238748 -80.9781968323813,-90 -81,-87 -84)"
 
+                    // The adjacent vertices compare equal by angle even though
+                    // the inverse distance rounds up.
+                    expectGeographicPair 1L
+                        "(150 13,150 12,149 14,150.55398728698339 13.83672941096512,150 13)"
+                        "(149 15,153 13,150.5539872869834 13.836729410965127,150.55398728698339 13.836729410965129,149 15)"
+
                 testCase "geographic multipolygon validity follows the long arcs beside a collapsed edge"
                 <| fun _ ->
                     let north x = $"(0.000000001 0,0.00000001 0,{x} 1,0.000000001 0)"
@@ -2675,6 +2683,27 @@ let tests =
                     expectGeographicPair 0L south (north "0")
                     expectGeographicPair 1L south (north "1")
                     expectGeographicPair 0L "(0 0,-1 -2,1 -2,0 0)" (north "-1")
+
+                testCase "geographic multipolygon validity keeps a rounded exterior touch beside a short edge"
+                <| fun _ ->
+                    let south = "(0 0,-1 -1,1 -1,0 0)"
+                    let north = "(-0.000000001 0,0.00000001 -0.00000001,-2 1,-0.000000001 0)"
+                    expectGeographicPair 1L south north
+
+                    // The far vertex lies on the continuation of the incoming arc.
+                    let aligned = "(0.000000001 0,0.00000001 0,-1 1,0.000000001 0)"
+                    expectGeographicPair 1L south aligned
+
+                    // The far vertex sees the opposite turn from the area-based winding.
+                    expectGeographicPair 1L
+                        "(94.4 73.56,93.49 75.85,94.022840995698 76.13730932680045,94.4 73.56)"
+                        "(92.1 77.16,94.02284099569313 76.1373093267974,94.02284099569772 76.13730932680036,92.1 77.16)"
+
+                    // A touch on one side of the short edge cannot excuse
+                    // a crossing on the other.
+                    expectGeographicPair 0L
+                        "(-146 -51,-149 -50,-146.8648127246885 -49.60447264512282,-146 -51)"
+                        "(-149 -49,-146 -48,-146.86481272468512 -49.604472645122435,-146.8648127246882 -49.60447264512313,-149 -49)"
 
                 testCase "geometry validity rejects malformed in-memory component shapes"
                 <| fun _ ->

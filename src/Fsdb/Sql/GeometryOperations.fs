@@ -1340,9 +1340,19 @@ let private geographicPathIsSimple referenceSystem closed points =
     |> not
 
 let private geographicSimpleRingIsValid referenceSystem ring =
+    // Count the closing edge too. Angular equality is not transitive, so
+    // compare each candidate with the last vertex that started an edge.
+    let rec hasEdges remaining start points =
+        match points with
+        | [] -> false
+        | point :: rest ->
+            let next = geographicPointRadians point
+            if equalGeographicCoordinates start next then hasEdges remaining start rest
+            else remaining = 1 || hasEdges (remaining - 1) next rest
+
     List.length ring >= 4
     && List.head ring = List.last ring
-    && (ring |> Seq.distinct |> Seq.truncate 3 |> Seq.length) = 3
+    && hasEdges 3 (geographicPointRadians (List.head ring)) (List.tail ring)
     && geographicPathIsSimple referenceSystem true ring
 
 let private tryValidateGeographicRing referenceSystem ring =
@@ -1395,12 +1405,12 @@ let private geographicRingContactIsInvalid referenceSystem first second point =
         coincident || alternating
     | _ -> true
 
-let private geographicRingContacts referenceSystem first second =
+let private geographicRingContacts referenceSystem properlyCross first second =
     Seq.allPairs (List.pairwise first) (List.pairwise second)
     |> Seq.fold (fun contacts (firstSegment, secondSegment) ->
         contacts
         |> Option.bind (fun contacts ->
-            if geographicSegmentsProperlyCross referenceSystem firstSegment secondSegment then None
+            if properlyCross firstSegment secondSegment then None
             else
                 let a, b = firstSegment
                 let c, d = secondSegment
@@ -1468,6 +1478,7 @@ let private tryValidateGeographicPolygon referenceSystem rings =
             if geographicRingAreaSign referenceSystem ring < 0.0 then List.rev ring else ring
         let polygon = { Shell = counterclockwise shell; Holes = List.map counterclockwise holes }
         let rings = List.toArray (polygon.Shell :: polygon.Holes)
+        let ringContacts = geographicRingContacts referenceSystem (geographicSegmentsProperlyCross referenceSystem)
         let contacts =
             seq {
                 for first in 0 .. rings.Length - 1 do
@@ -1477,7 +1488,7 @@ let private tryValidateGeographicPolygon referenceSystem rings =
             |> Seq.fold (fun contacts (first, second) ->
                 contacts
                 |> Option.bind (fun contacts ->
-                    geographicRingContacts referenceSystem rings.[first] rings.[second]
+                    ringContacts rings.[first] rings.[second]
                     |> Option.map (fun points -> (first, second, points) :: contacts))) (Some [])
         contacts
         |> Option.bind (fun contacts ->
@@ -1494,7 +1505,8 @@ let private tryValidateGeographicPolygon referenceSystem rings =
 type private GeographicRingCorner =
     { Previous: float * float
       Vertex: float * float
-      Following: float * float }
+      Following: float * float
+      IsTriangle: bool }
 
 let private geographicRingCorners ring =
     // A validated ring repeats the first vertex at the end.
@@ -1503,11 +1515,13 @@ let private geographicRingCorners ring =
     points |> Array.mapi (fun index point ->
         { Previous = points.[(index + count - 1) % count]
           Vertex = point
-          Following = points.[(index + 1) % count] })
+          Following = points.[(index + 1) % count]
+          IsTriangle = count = 3 })
 
 [<RequireQualifiedAccess>]
 type private GeographicRingRelation =
     | CheckContainment
+    | ShortEdgeTouch
     | ExteriorTouch
     | Overlap
 
@@ -1534,8 +1548,11 @@ let private geographicRoundedContact first second =
     geographicInverseRoundsToZero first second
     && geographicInverseRoundsToZeroWith polarSinCos first second
 
+let private geographicRayCollapses origin endpoint =
+    equalGeographicCoordinates origin endpoint || geographicInverseRoundsToZero origin endpoint
+
 let private geographicCornerHasDirections corner =
-    let collapsed = geographicInverseRoundsToZero corner.Vertex
+    let collapsed = geographicRayCollapses corner.Vertex
     not (collapsed corner.Previous || collapsed corner.Following)
 
 // A one-bit error in sin or cos of nearly equal latitudes can reverse
@@ -1639,15 +1656,19 @@ let private geographicRoundedTriple tip origin neighbor =
 let private geographicRoundedArrival flattening azimuth side corner boundary =
     let tip, origin = corner.Vertex, boundary.Vertex
     let before, after = boundary.Previous, boundary.Following
-    let collapsed = geographicInverseRoundsToZero origin
+    let collapsed = geographicRayCollapses origin
     let shortIn, shortOut = collapsed before, collapsed after
 
-    // An arrival needs both rays at the tip and at least one at the boundary.
+    // A triangle has no reflex corner. When its area nearly cancels,
+    // confirm its winding from the far end of the surviving arc.
+    let windingAgrees first second third =
+        not boundary.IsTriangle || side first second third > 0
+
     let supported =
         match shortIn, shortOut with
         | false, false -> true
-        | true, false -> geographicRoundedTriple tip origin before
-        | false, true -> geographicRoundedTriple tip origin after
+        | true, false -> windingAgrees after before origin && geographicRoundedTriple tip origin before
+        | false, true -> windingAgrees before origin after && geographicRoundedTriple tip origin after
         | true, true -> false
 
     let bounds first last =
@@ -1668,7 +1689,7 @@ let private geographicRoundedArrival flattening azimuth side corner boundary =
         let outside = side origin before
         if outside corner.Following > 0 && outside corner.Previous > 0
            && side corner.Following tip corner.Previous < 0 then
-            if shortOut then GeographicRingRelation.CheckContainment else GeographicRingRelation.ExteriorTouch
+            if shortOut then GeographicRingRelation.ShortEdgeTouch else GeographicRingRelation.ExteriorTouch
         else GeographicRingRelation.Overlap
 
     if not supported || not (geographicCornerHasDirections corner) then GeographicRingRelation.CheckContainment
@@ -1708,11 +1729,40 @@ let private geographicRingRelation referenceSystem =
         elif geographicRoundedContact a.Vertex b.Vertex then combine (arrival a b) (arrival b a)
         else GeographicRingRelation.CheckContainment
 
+    // A zero inverse can put the computed crossing at or beyond the tip.
+    // Check both long arcs adjacent to the short edge. A turn on one
+    // side cannot rule out a crossing on the other.
+    let roundedTouch point left start right (before, after) =
+        let tip = geographicPointRadians start
+        let at vertices vertex = Array.find (fun corner -> corner.Vertex = vertex) vertices
+        let near vertex = not (equalGeographicCoordinates tip vertex) && geographicRoundedContact tip vertex
+        let exterior corner boundary =
+            let next = at right boundary.Following
+            let otherSide = side next.Vertex next.Following
+            arrival corner boundary = GeographicRingRelation.ShortEdgeTouch
+            && otherSide corner.Previous * otherSide corner.Following > 0
+
+        let fromPoint, toPoint = geographicPointRadians before, geographicPointRadians after
+        if fst point < fst tip && not (geographicRoundedContact tip point) then false
+        elif near toPoint then exterior (at left tip) (at right toPoint)
+        elif near fromPoint then
+            // On a thin triangle, both arcs can report the same crossing
+            // when the far vertex continues the incoming arc.
+            let corner, endpoint = at left tip, at right fromPoint
+            endpoint.IsTriangle && side corner.Previous tip toPoint = 0
+            && exterior corner (at right endpoint.Previous)
+        else false
+
     fun first second ->
-        match geographicRingContacts referenceSystem first second with
+        let left, right = geographicRingCorners first, geographicRingCorners second
+        let properlyCross ((a, _) as ab) ((c, _) as cd) =
+            match tryGeographicSegmentCrossing referenceSystem ab cd with
+            | None -> false
+            | Some point ->
+                not (roundedTouch point left a right cd || roundedTouch point right c left ab)
+        match geographicRingContacts referenceSystem properlyCross first second with
         | None -> GeographicRingRelation.Overlap
         | Some _ ->
-            let left, right = geographicRingCorners first, geographicRingCorners second
             let rec scan i j relation =
                 if i = left.Length || relation = GeographicRingRelation.Overlap then relation
                 elif j = right.Length then scan (i + 1) 0 relation
@@ -1744,6 +1794,7 @@ let private geographicMultiPolygonIsValid referenceSystem polygons =
             match relation first.Shell second.Shell with
             | GeographicRingRelation.Overlap -> false
             | GeographicRingRelation.ExteriorTouch -> true
+            | GeographicRingRelation.ShortEdgeTouch
             | GeographicRingRelation.CheckContainment ->
                 not (insideFill first.Shell second) && not (insideFill second.Shell first)
         shellsSeparate && separateHoles first second

@@ -104,10 +104,36 @@ def rounded_components():
 
     # The two southern vertices of the northern triangle give a zero
     # inverse distance. The bearings of its long edges still matter.
-    for depth, longitude in [(1, 0), (1, 1), (2, -1)]:
+    for depth, longitude in [(1, -1), (1, 0), (1, 1), (2, -1)]:
         south = [(0, 0), (-depth, -1), (-depth, 1)]
         north = [(0, 1e-9), (0, 1e-8), (1, longitude)]
         yield from orientations(f"short_edge_{depth}_{longitude}", south, north)
+
+    south = [(0, 0), (-1, -1), (-1, 1)]
+    north = [(0, -1e-9), (-1e-8, 1e-8), (1, -2)]
+    yield from orientations("short_edge_touch", south, north)
+
+    # The adjacent vertices of the second component compare equal by
+    # angle even though the inverse distance rounds up.
+    first = [(13, 150), (12, 150), (14, 149), (13.83672941096512, 150.55398728698339)]
+    second = [
+        (15, 149),
+        (13, 153),
+        (13.836729410965127, 150.5539872869834),
+        (13.836729410965129, 150.55398728698339),
+    ]
+    yield from orientations("equal_neighbors", first, second, precision=17)
+
+    for name, vertices in [
+        ("collapsed_triangle", [(0, 0), (0, 1e-14), (1, 1)]),
+        ("collapsed_quad", [(0, 0), (0, 1e-14), (1, 1), (1, -1)]),
+    ]:
+        for reverse in [False, True]:
+            points = vertices[::-1] if reverse else vertices
+            yield (
+                f"{name}_{int(reverse)}",
+                "POLYGON(" + ring(points, precision=14) + ")",
+            )
 
 
 def cases(seed=9176):
