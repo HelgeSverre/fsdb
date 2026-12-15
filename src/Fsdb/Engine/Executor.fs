@@ -4768,6 +4768,14 @@ let private expressionSubqueryContext (ctx: EvalContext) select =
     | Some scope -> scope select ctx
     | None -> ctx
 
+// Raw index rows have no MATCH scores. Let the full-text SELECT path bind
+// the index and prepare the scores before evaluating a correlated filter.
+let private canProbeCorrelatedRows (ctx: EvalContext) (select: SelectStmt) =
+    select.Locking.IsEmpty
+    && not readingInsertSource.Value
+    && not (hasReadViewRestrictions ctx.Store)
+    && not (select.Where |> Option.exists (Expression.exists (function MatchAgainst _ -> true | _ -> false)))
+
 /// Resolves a bare column against `ctx`, falling back to
 /// `ctx.Outer`/its own outer/... on a miss — see `EvalContext.Outer`. Two or
 /// more matches (a `JOIN` of tables that share a column name) is error 1052,
@@ -8959,7 +8967,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
     | Exists select ->
         let ctx = expressionSubqueryContext ctx select
         let indexed =
-            if select.Locking.IsEmpty && not readingInsertSource.Value && not (hasReadViewRestrictions ctx.Store) then
+            if canProbeCorrelatedRows ctx select then
                 tryCorrelatedExists ctx select |> Option.orElseWith (fun () -> tryDecorrelatedExists ctx select)
             else None
         match indexed with
@@ -8976,7 +8984,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
     | Subquery select ->
         let ctx = expressionSubqueryContext ctx select
         let shortcut =
-            if select.Locking.IsEmpty && not readingInsertSource.Value && not (hasReadViewRestrictions ctx.Store) then
+            if canProbeCorrelatedRows ctx select then
                 tryCorrelatedAggregateBindingError ctx select
                 |> Option.orElseWith (fun () -> tryCorrelatedCount ctx select)
                 |> Option.orElseWith (fun () -> tryFoldCorrelatedRangeAggregate ctx select)

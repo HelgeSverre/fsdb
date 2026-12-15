@@ -197,19 +197,52 @@ let private observeVirtualRows observe =
             values.Head)
     TestSupport.Sql.execute (create ()) registry
 
-let private seedCjkDocuments execute =
+let private seedCjkDocuments execute extraColumns =
     let seed sql = TestSupport.Sql.expectOk (execute sql) sql
-    seed "CREATE TABLE cjk_docs(id INT PRIMARY KEY,owner_id INT,body TEXT,title TEXT,observed INT AS (TOUCH(id)) VIRTUAL,KEY(owner_id),FULLTEXT KEY ft(body,title) WITH PARSER ngram)"
+    let definitions =
+        [ "id INT PRIMARY KEY"; "owner_id INT"; "body TEXT"; "title TEXT" ]
+        @ extraColumns
+        @ [ "KEY(owner_id)"; "FULLTEXT KEY ft(body,title) WITH PARSER ngram" ]
+    seed ("CREATE TABLE cjk_docs(" + String.concat "," definitions + ")")
     [ 1..1000 ]
     |> List.map (fun id -> sprintf "(%d,%d,'%s','祝福')" id (id % 100) (if id % 5 = 0 then "日本語" else "生日快乐"))
     |> String.concat ","
     |> fun values -> seed ("INSERT INTO cjk_docs(id,owner_id,body,title) VALUES " + values)
 
+let private seedObservedCjkDocuments execute =
+    seedCjkDocuments execute [ "observed INT AS (TOUCH(id)) VIRTUAL" ]
+
+let private correlatedCounts =
+    testCase "correlated counts resolve ngram predicates before testing candidates" <| fun _ ->
+        let execute = run (create ())
+        seedCjkDocuments execute []
+        for sql in
+            [ "CREATE TABLE roots(id INT PRIMARY KEY)"
+              "INSERT INTO roots VALUES(42),(43),(45),(98),(999),(1000)" ] do
+            TestSupport.Sql.expectOk (execute sql) sql
+
+        let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
+        let query argument predicate =
+            $"SELECT (SELECT COUNT({argument}) FROM cjk_docs d WHERE {predicate}) FROM roots r ORDER BY r.id"
+        let check argument predicate expected =
+            let sql = query argument predicate
+            Expect.equal (ids (execute sql)) (List.map string expected) sql
+
+        for argument in [ "*"; "d.id"; "d.title" ] do
+            check argument $"d.owner_id=r.id AND {score}" [ 10; 10; 0; 10; 0; 0 ]
+        check "*" $"(d.owner_id=r.id OR d.id=43) AND {score}" [ 11; 10; 1; 11; 1; 1 ]
+        check "*" $"d.owner_id=r.id AND ({score} OR d.id=45)" [ 10; 10; 1; 10; 0; 0 ]
+        check "*" $"d.id>=r.id AND d.id<r.id+5 AND {score}" [ 4; 4; 4; 4; 1; 0 ]
+        check "*" $"d.id=r.id AND {score}" [ 1; 1; 0; 1; 1; 0 ]
+        for column, code in [ "d.body", 1191; "d.missing", 1054 ] do
+            let sql = query "*" $"d.owner_id=r.id AND MATCH({column}) AGAINST('生日')"
+            TestSupport.Sql.expectError code (execute sql) sql
+
 let private outerJoinBounds =
     testCase "ngram bounds follow only the required matches of a join graph" <| fun _ ->
         let mutable calls = 0
         let execute = observeVirtualRows (fun () -> calls <- calls + 1)
-        seedCjkDocuments execute
+        seedObservedCjkDocuments execute
         for sql in
             [ "CREATE TABLE roots(id INT PRIMARY KEY)"
               "INSERT INTO roots VALUES (42),(43),(999),(1000)"
@@ -275,6 +308,7 @@ let tests =
         "fulltext executor"
         [ outerScoreTests
           outerJoinBounds
+          correlatedCounts
 
           testCase "equality join bounds restrict fulltext row preparation"
           <| fun _ ->
@@ -317,7 +351,7 @@ let tests =
                   Expect.equal actual control "the bound preserves scores from the complete corpus"
                   Expect.isLessThan calls 30 "only the ten matching candidates need virtual values"
 
-              seedCjkDocuments execute
+              seedObservedCjkDocuments execute
               let cjkScore = "ROUND(MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE),6)"
               let cjkDirect =
                   "SELECT d.id," + cjkScore + " FROM cjk_docs d WHERE d.owner_id=42"
