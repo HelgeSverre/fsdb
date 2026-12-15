@@ -3111,8 +3111,7 @@ let rec requiredPrivileges (defaultDb: string) (stmt: Statement) : (string * Pri
             |> List.distinct
 
         let sources =
-            (d.From :: (d.Joins |> List.map _.Table))
-            |> List.collect FromItem.leaves
+            FromItem.joinedLeaves d.From d.Joins
             |> List.choose (function
                 | FromTable table when table.Database.IsNone && Set.contains (table.Table.ToLowerInvariant()) boundCtes -> None
                 | FromTable table -> Some table

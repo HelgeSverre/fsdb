@@ -2159,7 +2159,7 @@ let internal viewExpressionReadTablesWithSemijoins catalog schema canMerge inclu
         | FromJsonTable(value, _, _, _) -> expressions seen schema scope (fun _ -> false) [ value ]
         | _ -> Set.empty
 
-    let sources = Option.toList select.From @ (select.Joins |> List.map _.Table) |> List.collect FromItem.leaves
+    let sources = SelectStmt.sourceLeaves select
     let tableFunctions = sources |> List.choose (function FromJsonTable(value, _, _, _) -> Some value | _ -> None)
     let values = viewPredicateExpressions select @ tableFunctions
     let values = if includeProjection then values @ (select.Projections |> List.map _.Expression) else values

@@ -634,8 +634,7 @@ let private validateRelationNames schema (cteNames: Set<string>) (ctes: CommonTa
     | Some cte -> duplicate cte.CteName
     | None ->
         let seen = HashSet<string * string>()
-        (Option.toList from @ (joins |> List.map _.Table))
-        |> List.collect FromItem.leaves
+        FromItem.fromClauseLeaves from joins
         |> List.choose (fun source ->
             FromItem.tryQualifier source |> Option.map (fun qualifier ->
                 let database =
@@ -2296,7 +2295,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
 
                     let unresolvedStar =
                         projectedColumns.IsEmpty
-                        && (select.Projections |> List.exists (fun { Expression = expression } -> match expression with Star _ -> true | _ -> false))
+                        && Projection.hasStar select.Projections
 
                     let dependentProjection =
                         expandedProjections
@@ -2489,9 +2488,6 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                         | PlainSelect select -> select
                         | UnionSelect(first, _, _, _, _) -> first
 
-                    let items =
-                        (definition.From |> Option.toList) @ (definition.Joins |> List.map _.Table)
-
                     let qualifierOf = function
                         | FromTable table -> Some(table.Alias |> Option.defaultValue table.Table)
                         | FromSubquery(_, qualifier)
@@ -2499,8 +2495,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                         | _ -> None
 
                     let columnsByQualifier =
-                        items
-                        |> List.collect FromItem.leaves
+                        SelectStmt.sourceLeaves definition
                         |> List.map (fun item ->
                             qualifierOf item
                             |> Option.bind (fun qualifier ->
@@ -2771,8 +2766,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                         |> tryAllSome
                                         |> Option.map List.concat
                                     and sourceColumns visible (query: SelectStmt) =
-                                        Option.toList query.From @ (query.Joins |> List.map (fun join -> join.Table))
-                                        |> List.collect FromItem.leaves
+                                        SelectStmt.sourceLeaves query
                                         |> List.map (fun source ->
                                             let columns =
                                                 match source with
@@ -2984,8 +2978,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                         | FromJoinGroup _ -> false
 
                     let localSources =
-                        ((body.From |> Option.toList) @ (body.Joins |> List.map _.Table))
-                        |> List.collect FromItem.leaves
+                        SelectStmt.sourceLeaves body
 
                     (localSources |> List.exists shadowsSource)
                     || (body.Ctes |> List.exists (fun cte ->
@@ -4211,18 +4204,16 @@ let private projectionColumnIdentity (columnIndex: Map<string, int list>) (quali
     | _ -> None
 
 let private withSystemViewLabels dbName columnIndex qualifiers (select: SelectStmt) =
-    let rec collect owners = function
+    let collect owners = function
         | FromTable source
             when equalsIgnoreCase (source.Database |> Option.defaultValue dbName) "information_schema"
                  && InformationSchema.usesDeclaredLabels source.Table
                  && (source.Database.IsSome || not (Map.containsKey (source.Table.ToLowerInvariant()) (currentCteScope ()))) ->
             let alias = source.Alias |> Option.defaultValue source.Table
             Set.add (alias.ToLowerInvariant()) owners
-        | FromJoinGroup(first, joins) -> List.fold collectJoin (collect owners first) joins
         | _ -> owners
-    and collectJoin owners (join: Join) = collect owners join.Table
 
-    let owners = List.fold collectJoin (Option.fold collect Set.empty select.From) select.Joins
+    let owners = SelectStmt.sourceLeaves select |> List.fold collect Set.empty
     if owners.IsEmpty then select
     else
         let label (projection: Projection) =
@@ -5391,10 +5382,7 @@ let private countResultMetadata =
     { Value.columnMetadata TypeLongLong with ColumnLength = 21u; Flags = BinaryFlag ||| NotNullFlag }
 
 let private isBareNullProjection index (select: SelectStmt) =
-    let hasStar =
-        select.Projections |> List.exists (fun projection ->
-            match projection.Expression with Star _ -> true | _ -> false)
-    not hasStar
+    not (Projection.hasStar select.Projections)
     && (select.Projections
         |> List.tryItem index
         |> Option.exists (fun projection -> match projection.Expression with Lit VNull -> true | _ -> false))
@@ -5609,9 +5597,7 @@ let rec private selectSourceColumns (store: Store) (dbName: string) = function
 
 and private selectProjectionColumns (store: Store) (dbName: string) (select: SelectStmt) : ColumnDef option list =
     let sources =
-        (select.From |> Option.toList)
-        @ (select.Joins |> List.map _.Table)
-        |> List.collect FromItem.leaves
+        SelectStmt.sourceLeaves select
         |> List.map (fun source -> source, selectSourceColumns store dbName source)
 
     let columnFor (name: string) (candidates: (FromItem * ColumnDef option list) list) =
@@ -5704,8 +5690,7 @@ let rec private outputColumnSourcesInScope
         | PlainSelect body -> namesForSelect body
     and namesForSelect body =
         let sources =
-            (body.From |> Option.toList) @ (body.Joins |> List.map _.Table)
-            |> List.collect FromItem.leaves
+            SelectStmt.sourceLeaves body
         let namesForSource = function
             | FromSubquery(nested, _) | FromLateral(nested, _) -> namesForBody nested
             | source -> selectSourceColumns store dbName source |> List.choose id |> List.map _.Name
@@ -5888,8 +5873,7 @@ let private bindNestedAggregates store registry dbName columnIndex qualifiers ex
                     match projection.Expression with
                     | Star _ -> None
                     | _ -> Some(projectionLabel projection))
-            (select.From |> Option.toList) @ (select.Joins |> List.map _.Table)
-            |> List.collect FromItem.leaves
+            SelectStmt.sourceLeaves select
             |> List.choose (function
                 | FromItem.Qualified qualifier as source ->
                     let columns = selectSourceColumns store dbName source |> List.choose id
@@ -9437,7 +9421,7 @@ and private tryScalarNumericAggregateMetadata (ctx: EvalContext) (select: Select
         when (equalsIgnoreCase name "SUM" || equalsIgnoreCase name "AVG" || equalsIgnoreCase name "MIN" || equalsIgnoreCase name "MAX")
              && Functions.isUnmodifiedBuiltinAggregate name ctx.Registry
              && select.Ctes.IsEmpty ->
-        FromItem.leaves (FromJoinGroup(source, select.Joins))
+        FromItem.joinedLeaves source select.Joins
         |> List.map (scalarAggregateSource ctx)
         |> tryAllSome
         |> Option.bind (fun sources ->
@@ -10619,13 +10603,7 @@ and private viewJsonSourceNames
             let sourceName (columnName: string) =
                 Map.tryFind (columnName.ToLowerInvariant()) upstream |> Option.defaultValue columnName
             let expandedProjections =
-                let hasStar =
-                    definition.Projections
-                    |> List.exists (fun projection ->
-                        match projection.Expression with
-                        | Star _ -> true
-                        | _ -> false)
-                if not hasStar then
+                if not (Projection.hasStar definition.Projections) then
                     definition.Projections
                 else
                     let columns =
@@ -10667,8 +10645,7 @@ and private viewJsonSourceNames
                         projectedSources viewDb view.Columns definition upstream true
                     | _ -> Map.empty
                 | Some _ -> Map.empty
-        ((select.From |> Option.toList) @ (select.Joins |> List.map _.Table))
-        |> List.collect FromItem.leaves
+        SelectStmt.sourceLeaves select
         |> List.collect (function
             | FromTable viewRef ->
                 let qualifier = viewRef.Alias |> Option.defaultValue viewRef.Table
@@ -13351,11 +13328,9 @@ and private resolveFromItemWithOuter store registry dbName outer item =
 // A simple derived LIMIT with no competing index consumes the clustered
 // primary key in its declared order. Lock planning needs the same prefix.
 and private orderLimitedScan (table: Table) (source: TableRef) (select: SelectStmt) =
-    let direct (projection: Projection) =
-        match projection.Expression with Col _ | QualifiedCol _ | Star _ -> true | _ -> false
     if select.Limit.IsNone || select.Where.IsSome || not (simpleProjectionShape { select with Offset = None })
        || not source.IndexHints.IsEmpty || not source.Partitions.IsEmpty
-       || not (List.forall direct select.Projections)
+       || not (List.forall Projection.isColumnOrStar select.Projections)
        || table.Indexes |> List.exists (fun index -> index.Kind = BTree && not (Storage.isPrimaryIndex index)) then select
     else
         match orderedIndexCandidates table with
@@ -14025,8 +14000,7 @@ and private validateTableIndexHintSources
             | None -> tryPhysicalTableRef store dbName tableRef |> Result.map ignore
         | _ -> Ok()
 
-    (Option.toList from @ (joins |> List.map _.Table))
-    |> List.collect FromItem.leaves
+    FromItem.fromClauseLeaves from joins
     |> traverse validate
     |> Result.map ignore
 
@@ -16761,8 +16735,7 @@ and private withCteScope
                 match cte.Body with
                 | PlainSelect select ->
                     let sources =
-                        (select.From |> Option.toList) @ (select.Joins |> List.map _.Table)
-                        |> List.collect FromItem.leaves
+                        SelectStmt.sourceLeaves select
                         |> List.choose (fun source -> FromItem.tryQualifier source |> Option.map (fun qualifier -> qualifier, selectSourceColumns store dbName source |> List.choose id))
 
                     outputColumnSources store dbName (qualifierRanges sources) select
@@ -17365,8 +17338,7 @@ and private prepareLockingRead
     (outer: EvalContext option)
     : Result<Map<string, Set<RowId>> * (Store * int option) option, QueryResult> =
     let sourceItems =
-        (select.From |> Option.toList) @ (select.Joins |> List.map _.Table)
-        |> List.collect FromItem.leaves
+        SelectStmt.sourceLeaves select
 
     let physicalSource =
         function
@@ -17584,8 +17556,7 @@ and private runSelectStmtWithOutput output store registry dbName (select: Select
         if not noRows then run ()
         else
             let skipped =
-                (Option.toList select.From @ List.map (fun (join: Join) -> join.Table) select.Joins)
-                |> List.collect FromItem.leaves
+                SelectStmt.sourceLeaves select
                 |> List.choose (function FromTable reference when cteReferenceIsMaterialized reference -> Some reference | _ -> None)
             if skipped.IsEmpty then run ()
             else DynamicScope.withThreadValue skippedCteMaterialization (skipped @ skippedCteMaterialization.Value) run
@@ -17924,8 +17895,7 @@ and private joinSortInput store registry dbName (select: SelectStmt) whereExpres
                     expression
             let predicates, _ = splitJoinWhere (List.map fst sources) (Option.map qualify whereExpression)
             let tableRefs =
-                (Option.toList select.From @ (select.Joins |> List.map _.Table))
-                |> List.collect FromItem.leaves
+                SelectStmt.sourceLeaves select
                 |> List.choose (function
                     | FromTable tableRef ->
                         let name = (tableRef.Alias |> Option.defaultValue tableRef.Table).ToLowerInvariant()
@@ -18232,10 +18202,7 @@ and private runUnlockedSelectStmt
                             if select.Where.IsNone && select.OrderBy.IsEmpty && select.GroupBy.IsEmpty
                                && select.Having.IsNone && not select.Distinct && select.Offset.IsNone
                                && not select.CalculateFoundRows
-                               && (select.Projections |> List.forall (fun projection ->
-                                   match projection.Expression with
-                                   | Col _ | QualifiedCol _ | Star _ -> true
-                                   | _ -> false)) then
+                               && List.forall Projection.isColumnOrStar select.Projections then
                                 match select.Limit with
                                 | Some(LiteralValue(VInt count)) when count >= 0L && count <= int64 System.Int32.MaxValue -> Some(int count)
                                 | _ -> None
@@ -23254,11 +23221,6 @@ and private tryIndexOrder
                 |> Option.bind planLookup))
 
 and private bindCorrelatedTopOrder registry (tref: TableRef) columns canSeekNull (select: SelectStmt) (outer: EvalContext option) readOuter : CorrelatedTopOrderBindings option =
-    let directProjection (projection: Projection) =
-        match projection.Expression with
-        | Col _ | QualifiedCol _ | Star _ -> true
-        | _ -> false
-
     let shadowsColumn () =
         routineVariables.Value.IsSome
         && (selectJoinExpressions select
@@ -23266,7 +23228,7 @@ and private bindCorrelatedTopOrder registry (tref: TableRef) columns canSeekNull
 
     if outer.IsNone || select.Limit.IsNone || select.OrderBy.IsEmpty || hasZeroRowLimit select
        || select.Distinct || select.CalculateFoundRows || not select.GroupBy.IsEmpty
-       || select.Having.IsSome || not (List.forall directProjection select.Projections) || shadowsColumn () then
+       || select.Having.IsSome || not (List.forall Projection.isColumnOrStar select.Projections) || shadowsColumn () then
         None
     else
         Option.map2 (fun context predicate -> context, predicate) outer select.Where
@@ -25333,8 +25295,7 @@ and private validateOnlyFullGroupBy
         | _ -> found
 
     let physicalSources =
-        (select.From |> Option.toList) @ (select.Joins |> List.map _.Table)
-        |> List.collect FromItem.leaves
+        SelectStmt.sourceLeaves select
         |> List.choose (function
             | FromTable tableRef ->
                 let qualifier = tableRef.Alias |> Option.defaultValue tableRef.Table
@@ -27966,10 +27927,9 @@ and private projectViewScores store registry (view: StoredView) (select: SelectS
         Error(materializedMatchError ())
     else
         let projections =
-            if select.Projections |> List.exists (fun p -> match p.Expression with Star _ -> true | _ -> false) then
+            if Projection.hasStar select.Projections then
                 let sources =
-                    (Option.toList select.From @ (select.Joins |> List.map _.Table))
-                    |> List.collect FromItem.leaves
+                    SelectStmt.sourceLeaves select
                     |> List.choose (fun item ->
                         FromItem.tryQualifier item |> Option.map (fun alias ->
                             alias, describeQueryColumns store registry view.Schema (SourceBody item) |> Option.defaultValue []))
@@ -28052,7 +28012,7 @@ and private fullTextMutationSources
     if matchNodes.IsEmpty then
         Ok { Overrides = Map.empty; Rewrite = id; ViewScores = Map.empty }
     else
-        let sourceItems = from :: (joins |> List.map _.Table) |> List.collect FromItem.leaves
+        let sourceItems = FromItem.joinedLeaves from joins
 
         fullTextRelations storeForSource dbName sourceItems
         |> Result.bind (fun relations -> bindFullTextNodes relations whereExpression matchNodes)
@@ -28104,7 +28064,7 @@ and private runFullTextSelect
     (outer: EvalContext option)
     : QueryResult * ColumnMetadata list * Value[] list =
     let unsupported () = Err(1191, "Can't find FULLTEXT index matching the column list"), [], []
-    let sourceItems = (select.From |> Option.toList) @ (select.Joins |> List.map _.Table) |> List.collect FromItem.leaves
+    let sourceItems = SelectStmt.sourceLeaves select
 
     match select.From, fullTextRelations (fun _ -> store) dbName sourceItems with
     | None, _ -> unsupported ()
@@ -28623,7 +28583,7 @@ and private runSelect
     | Ok() ->
 
     // A source-free SELECT has no columns to expand into a result header.
-    if select.From.IsNone && projections |> List.exists (_.Expression >> function Star _ -> true | _ -> false) then
+    if select.From.IsNone && Projection.hasStar projections then
         Err(1096, "No tables used"), [], []
     elif
         [ select.Having; select.Where ]
@@ -29071,8 +29031,7 @@ type private JoinPlanning =
 
 let private queryJoinPlanning store registry schema originalWhere (select: SelectStmt) =
     let sources =
-        (Option.toList select.From @ (select.Joins |> List.map _.Table))
-        |> List.collect FromItem.leaves
+        SelectStmt.sourceLeaves select
         |> List.choose (fun source ->
             FromItem.tryQualifier source |> Option.map (fun qualifier ->
                 qualifier, selectSourceColumns store schema source |> List.choose id))
@@ -29978,7 +29937,7 @@ let rec private viewWriteMergeError store dbName statement =
         | Insert(table, _, _, _, _) | InsertSelect(table, _, _, _, _)
         | Replace(table, _, _) | ReplaceSelect(table, _, _) | ReplaceSet(table, _) -> insertError table
         | Update update ->
-            let sources = FromTable update.From :: (update.Joins |> List.map _.Table) |> List.collect FromItem.leaves
+            let sources = FromItem.joinedLeaves (FromTable update.From) update.Joins
             let cteNames = update.Ctes |> List.map _.CteName
             let isCte (source: TableRef) =
                 source.Database.IsNone && (List.exists (equalsIgnoreCase source.Table) cteNames
@@ -30021,8 +29980,7 @@ let private bindJoinedDeleteTargetNames dbName (delete: DeleteStmt) =
         Ok(cteNames, [ table.Alias |> Option.defaultValue table.Table, FromTable table ])
     | MultiDeleteSource(from, joins) ->
         let sources =
-            (from :: (joins |> List.map _.Table))
-            |> List.collect FromItem.leaves
+            FromItem.joinedLeaves from joins
             |> List.choose (fun source ->
                 FromItem.tryQualifier source
                 |> Option.map (fun qualifier -> qualifier, source))
@@ -30127,8 +30085,7 @@ let private materializedViewWriteError store dbName statement =
             if Map.containsKey key plan.Targets then None
             else
                 let hasMaterializedInput owner =
-                    FromTable plan.UpdateFrom :: (plan.UpdateJoins |> List.map _.Table)
-                    |> List.collect FromItem.leaves
+                    FromItem.joinedLeaves (FromTable plan.UpdateFrom) plan.UpdateJoins
                     |> List.exists (function
                         | FromTable source when owner |> Option.forall (equalsIgnoreCase (source.Alias |> Option.defaultValue source.Table)) ->
                             findView permanent.Value view.Schema source |> Option.exists (materialized Set.empty)
@@ -30143,7 +30100,7 @@ let private materializedViewWriteError store dbName statement =
     let rec check = function
         | Explain(_, inner) -> check inner
         | Update update ->
-            let sources = FromTable update.From :: (update.Joins |> List.map _.Table) |> List.collect FromItem.leaves
+            let sources = FromItem.joinedLeaves (FromTable update.From) update.Joins
             let isCte (table: TableRef) =
                 table.Database.IsNone
                 && ((update.Ctes |> List.exists (fun cte -> equalsIgnoreCase cte.CteName table.Table))
@@ -30199,7 +30156,7 @@ let private validateViewWriteMatches store dbName (target: UpdatableView option)
     match selectMatchNodes query with
     | [] -> Ok()
     | matches ->
-        let items = (Option.toList query.From @ (query.Joins |> List.map _.Table)) |> List.collect FromItem.leaves
+        let items = SelectStmt.sourceLeaves query
         fullTextRelations (fun _ -> store) dbName items
         |> Result.bind (fun relations -> bindFullTextNodes relations query.Where matches)
         |> Result.bind (fun (_, _, views) ->
@@ -30370,8 +30327,7 @@ let private prepareDeleteViewSource store registry (stored: StoredView) (view: U
 
 let private prepareDeleteViewSources store registry dbName (delete: DeleteStmt) viewScores =
     let isTarget qualifier = delete.Targets |> List.exists (equalsIgnoreCase qualifier)
-    (delete.From :: (delete.Joins |> List.map _.Table))
-    |> List.collect FromItem.leaves
+    FromItem.joinedLeaves delete.From delete.Joins
     |> List.choose (function
         | FromTable source when not (source.Database.IsNone && Map.containsKey (source.Table.ToLowerInvariant()) (currentCteScope ())) ->
             let qualifier = source.Alias |> Option.defaultValue source.Table
@@ -30503,8 +30459,7 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
                     match cte.Body with
                     | PlainSelect body -> body
                     | UnionSelect(body, _, _, _, _) -> body
-                if first.Projections |> List.exists (fun projection ->
-                    match projection.Expression with Star _ -> true | _ -> false) then []
+                if Projection.hasStar first.Projections then []
                 else first.Projections |> List.map projectionLabel
         | None ->
             selectSourceColumns store defaultDatabase source
@@ -31526,8 +31481,7 @@ let private explainViewExpansion (store: Store) (root: StoredView) =
                         | None -> Some([ { reference with Database = Some database } ], [])
                     | _ -> None
 
-                (Option.toList select.From @ (select.Joins |> List.map _.Table))
-                |> List.collect FromItem.leaves
+                SelectStmt.sourceLeaves select
                 |> List.map resolve
                 |> tryAllSome
                 |> Option.map (fun parts ->
@@ -32407,8 +32361,7 @@ and private explainSelectBlock
     let cteBindings = extendExplainCtes store registry dbName outer select.Ctes
     let isCte = function FromTable tref -> (explainCteBinding cteBindings tref).IsSome | _ -> false
     let usesCte =
-        (Option.toList select.From @ List.map (fun (join: Join) -> join.Table) select.Joins)
-        |> List.collect FromItem.leaves
+        SelectStmt.sourceLeaves select
         |> List.exists isCte
     let joins = if usesCte then select.Joins else planJoinOrder store dbName select
 
@@ -33016,8 +32969,7 @@ let rec private explainStatement (format: ExplainFormat) (store: Store) (registr
         let selectType =
             let isDerived = match select.From with Some(FromSubquery _) -> true | _ -> false
             let hasLateral =
-                (Option.toList select.From @ (select.Joins |> List.map _.Table))
-                |> List.collect FromItem.leaves
+                SelectStmt.sourceLeaves select
                 |> List.exists (function FromLateral _ -> true | _ -> false)
             if (selectSubqueryExprs select |> List.exists containsSubqueryExpr) || isDerived || hasLateral then "PRIMARY" else "SIMPLE"
 
@@ -33426,11 +33378,8 @@ let private mutationExpressionIsVolatile (registry: Registry) = function
     | _ -> false
 
 let private joinedDeleteViewReads store registry canMerge schema select =
-    let sources (block: SelectStmt) =
-        Option.toList block.From @ List.map (fun (join: Join) -> join.Table) block.Joins
-        |> List.collect FromItem.leaves
     let columns schema block =
-        sources block |> List.choose (fun source ->
+        SelectStmt.sourceLeaves block |> List.choose (fun source ->
             FromItem.tryQualifier source
             |> Option.map (fun alias -> alias, selectSourceColumns store schema source |> List.choose id))
     let rec nonNullable (block: SelectStmt) columns expression =
@@ -33453,7 +33402,7 @@ let private joinedDeleteViewReads store registry canMerge schema select =
         | _ -> false
 
     let hasSource block =
-        sources block |> List.exists (function
+        SelectStmt.sourceLeaves block |> List.exists (function
             | FromTable table -> table.Database.IsSome || not (equalsIgnoreCase "DUAL" table.Table)
             | _ -> true)
 
@@ -33514,7 +33463,6 @@ let private mutationSubqueryTargetError store registry schema statement =
         | _ -> None
 
     let qualifier (table: TableRef) = table.Alias |> Option.defaultValue table.Table
-    let sourceTables source (joins: Join list) = source @ (joins |> List.map _.Table) |> List.collect FromItem.leaves
     let tableFunctionInputs = List.choose (function FromJsonTable(input, _, _, _) -> Some input | _ -> None)
     let cteNames (ctes: CommonTableExpr list) = List.map (fun cte -> cte.CteName.ToLowerInvariant()) ctes |> Set.ofList
     let isCte names (table: TableRef) = table.Database.IsNone && Set.contains (table.Table.ToLowerInvariant()) names
@@ -33524,7 +33472,7 @@ let private mutationSubqueryTargetError store registry schema statement =
 
     mutation statement
     |> Option.bind (fun (operation, source, joins, ctes, expressions, writes) ->
-        let rootSources = sourceTables [ source ] joins
+        let rootSources = FromItem.joinedLeaves source joins
         let queries =
             expressions @ List.collect Join.conditions joins @ tableFunctionInputs rootSources
             |> List.collect Expression.collectSubqueries
@@ -33556,7 +33504,7 @@ let private mutationSubqueryTargetError store registry schema statement =
 
             let rec mergedTables readStore seen currentSchema names (select: SelectStmt) =
                 let names = Set.union names (cteNames select.Ctes)
-                sourceTables (Option.toList select.From) select.Joins
+                SelectStmt.sourceLeaves select
                 |> List.collect (function
                     | FromTable table when not (isCte names table) -> resolveRead readStore seen currentSchema None table |> snd
                     | FromSubquery(PlainSelect derived as body, _) when queryBodyCanMerge registry body ->
@@ -33585,7 +33533,7 @@ let private mutationSubqueryTargetError store registry schema statement =
             let hasUncacheableProjection viewSchema (select: SelectStmt) =
                 let outerColumns =
                     lazy (
-                        sourceTables (Option.toList select.From) select.Joins
+                        SelectStmt.sourceLeaves select
                         |> List.choose (fun source ->
                             FromItem.tryQualifier source |> Option.map (fun alias ->
                                 alias, selectSourceColumns viewStore.Value viewSchema source |> List.choose id)))
@@ -33643,7 +33591,7 @@ let private mutationSubqueryTargetError store registry schema statement =
 
             and nestedReadKeys scope seen viewSchema names (select: SelectStmt) =
                 let names = Set.union names (cteNames select.Ctes)
-                sourceTables (Option.toList select.From) select.Joins
+                SelectStmt.sourceLeaves select
                 |> List.map (function
                     | FromTable table when not (isCte names table) ->
                         let database, name = tableKey viewSchema table
@@ -33664,7 +33612,7 @@ let private mutationSubqueryTargetError store registry schema statement =
                     | FromSubquery(PlainSelect derived, alias) when scope = DeleteRoot && derivedCanMerge schema (strategyFor alias) derived ->
                         let direct = expressionReads scope schema derived |> Set.toList |> List.map (fun key -> key, None, alias, None)
                         direct @ joinedReads scope (Set.union names (cteNames derived.Ctes)) (strategy derived)
-                            (sourceTables (Option.toList derived.From) derived.Joins)
+                            (SelectStmt.sourceLeaves derived)
                     | _ -> [])
 
             let joinedViewReads =
@@ -33673,7 +33621,7 @@ let private mutationSubqueryTargetError store registry schema statement =
 
             let rec subqueryReads names (select: SelectStmt) =
                 let names = Set.union names (cteNames select.Ctes)
-                let sources = sourceTables (Option.toList select.From) select.Joins
+                let sources = SelectStmt.sourceLeaves select
                 let inputs =
                     sources |> List.collect (function
                         | FromTable table when not (isCte names table) ->
@@ -33984,8 +33932,7 @@ let private validateViewBindings store registry schema functionDatabase statemen
     validateBindings store registry schema functionDatabase statement
 
 let private statementSources store schema (select: SelectStmt) =
-    (select.From |> Option.toList) @ (select.Joins |> List.map _.Table)
-    |> List.collect FromItem.leaves
+    SelectStmt.sourceLeaves select
     |> List.choose (fun source ->
         FromItem.tryQualifier source |> Option.map (fun qualifier ->
             qualifier, selectSourceColumns store schema source |> List.choose id))
@@ -34792,8 +34739,7 @@ let private deleteTargets (delete: DeleteStmt) =
     match delete.Source with
     | SingleDeleteTable table -> [ table ]
     | MultiDeleteSource(from, joins) ->
-        from :: (joins |> List.map _.Table)
-        |> List.collect FromItem.leaves
+        FromItem.joinedLeaves from joins
         |> List.choose (function
             | FromTable table when delete.Targets |> List.exists (equalsIgnoreCase (table.Alias |> Option.defaultValue table.Table)) -> Some table
             | _ -> None)
@@ -40341,8 +40287,7 @@ let validateSafeMutation (store: Store) (registry: Registry) (dbName: string) (s
         if limit.IsSome then Ok()
         else
             let tables =
-                (source :: (joins |> List.map _.Table))
-                |> List.collect FromItem.leaves
+                FromItem.joinedLeaves source joins
                 |> List.choose (function
                     | FromTable tableRef ->
                         physicalFastPathTable store dbName tableRef
@@ -41426,8 +41371,7 @@ let private transactionWriteTargetsIn
 
     let joinedTargets resolveTarget from (joins: Join list) (names: string list) predicate =
         let sources =
-            from :: (joins |> List.map _.Table)
-            |> List.collect FromItem.leaves
+            FromItem.joinedLeaves from joins
             |> List.choose (function FromTable table -> Some table | _ -> None)
 
         names
@@ -41458,7 +41402,7 @@ let private transactionWriteTargetsIn
                 joins |> List.collect (_.On >> conjuncts)
             else []
         let conditions = optionalConjuncts where @ innerConditions
-        let sources = from :: List.map (fun (join: Join) -> join.Table) joins |> List.collect FromItem.leaves
+        let sources = FromItem.joinedLeaves from joins
         let names = sources |> List.choose FromItem.tryQualifier |> List.map _.ToLowerInvariant()
         // A duplicate alias has no unique visible schema.
         if (qualifiedLiteralEqualities conditions).IsEmpty || (Set.ofList names).Count <> names.Length then Map.empty
@@ -42490,8 +42434,7 @@ let internal transactionWriteReadClaims
     | Update original when scope = WriteReadScope.LockingPartners || not original.Joins.IsEmpty ->
         let update = writableViewFirst store dbName original
         let outerSources =
-            FromTable update.From :: (update.Joins |> List.map _.Table)
-            |> List.collect FromItem.leaves
+            FromItem.joinedLeaves (FromTable update.From) update.Joins
         let viewSources = outerSources |> List.choose (function FromTable source -> Some source | _ -> None)
         let outerJoins = joinedEqualities update.From update.Joins
 

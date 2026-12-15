@@ -504,8 +504,7 @@ let rewriteSelectExpressions replace select =
     rewriteSelect (plainRewriteRules replace id) select
 
 let private relationAliases (select: SelectStmt) =
-    (Option.toList select.From @ List.map (fun (join: Join) -> join.Table) select.Joins)
-    |> List.collect FromItem.leaves
+    SelectStmt.sourceLeaves select
     |> List.choose FromItem.tryQualifier
 
 let internal bindCteColumnScopes outputColumns inherited (definitions: CommonTableExpr list) =

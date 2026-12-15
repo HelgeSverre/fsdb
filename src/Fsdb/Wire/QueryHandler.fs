@@ -3030,8 +3030,7 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
             match transaction.Isolation, statement with
             | (ReadUncommitted | ReadCommitted), _ when plainJoined -> true
             | (ReadUncommitted | ReadCommitted), Update update when claimReadPartners && canRefresh && not update.Joins.IsEmpty ->
-                FromTable update.From :: (update.Joins |> List.map _.Table)
-                |> List.collect FromItem.leaves
+                FromItem.joinedLeaves (FromTable update.From) update.Joins
                 |> List.exists (function
                     | FromTable source -> Executor.viewExists transaction.Snapshot (source.Database |> Option.defaultValue dbName) source.Table
                     | _ -> false)
@@ -4773,8 +4772,7 @@ let private permanentTemporaryOverlayWrite (session: Session) dbName statement =
 
     let temporarySources (ctes: CommonTableExpr list) from (joins: Join list) =
         let cteNames = ctes |> List.map (fun cte -> cte.CteName.ToLowerInvariant()) |> Set.ofList
-        from :: List.map (fun (join: Join) -> join.Table) joins
-        |> List.collect FromItem.leaves
+        FromItem.joinedLeaves from joins
         |> List.choose (function
             | FromTable source when source.Database.IsSome || not (cteNames.Contains(source.Table.ToLowerInvariant())) ->
                 temporaryTable source

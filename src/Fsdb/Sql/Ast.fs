@@ -808,12 +808,21 @@ module Projection =
     let create expression alias : Projection =
         { Expression = expression; Alias = alias; SourceName = None; BindingOrigin = None }
 
+    let internal hasStar (projections: Projection list) =
+        projections |> List.exists (fun projection ->
+            match projection.Expression with Star _ -> true | _ -> false)
+
+    let internal isColumnOrStar (projection: Projection) =
+        match projection.Expression with
+        | Col _ | QualifiedCol _ | Star _ -> true
+        | _ -> false
+
     let withExpression expression (projection: Projection) =
         let origin =
-            match projection.BindingOrigin, projection.Expression with
-            | Some origin, _ -> Some origin
-            | None, (Col _ | QualifiedCol _ | Star _) -> None
-            | None, _ -> Some(ComputedProjection projection.Expression)
+            match projection.BindingOrigin with
+            | Some _ as origin -> origin
+            | None when isColumnOrStar projection -> None
+            | None -> Some(ComputedProjection projection.Expression)
         { projection with Expression = expression; BindingOrigin = origin }
 
     let name fallback (projection: Projection) =
@@ -832,8 +841,18 @@ module FromItem =
         | Grouped _ -> None
 
     let rec leaves = function
-        | FromJoinGroup(source, joins) -> leaves source @ (joins |> List.collect (fun join -> leaves join.Table))
+        | FromJoinGroup(source, joins) -> joinedLeaves source joins
         | source -> [ source ]
+
+    and internal joinedLeaves source joins =
+        match joins with
+        | [] -> leaves source
+        | _ -> leaves source @ (joins |> List.collect (fun join -> leaves join.Table))
+
+    let internal fromClauseLeaves source (joins: Join list) =
+        match source with
+        | Some first -> joinedLeaves first joins
+        | None -> joins |> List.collect (fun join -> leaves join.Table)
 
     /// A RIGHT JOIN can expose its preserved operand to lateral sources in the left operand.
     let tryLateralRightJoin source joins =
@@ -949,6 +968,10 @@ module Join =
 
 [<RequireQualifiedAccess>]
 module SelectStmt =
+    /// Flatten join groups in SQL order, keeping derived queries in their own scope.
+    let internal sourceLeaves (select: SelectStmt) =
+        FromItem.fromClauseLeaves select.From select.Joins
+
     // Expression subqueries use a SELECT wrapper to carry a set-operation body.
     let internal setExpressionAlias = "__fsdb_set_expression"
 
