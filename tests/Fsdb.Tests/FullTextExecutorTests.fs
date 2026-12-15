@@ -57,7 +57,75 @@ let private outerScoreTests =
         [ "teams t JOIN (people p LEFT JOIN stories d ON p.id=d.pid) ON t.id=p.id"
           "teams t JOIN (stories d RIGHT JOIN people p ON p.id=d.pid) ON t.id=p.id" ]
 
+    let withViews () =
+        let store = fixture ()
+        for sql in
+            [ "CREATE VIEW visible AS SELECT id,pid,body AS text_body,title AS caption FROM stories WHERE pid<>4"
+              "CREATE VIEW filtered(doc_id,parent_id,b,t) AS SELECT * FROM visible WHERE id>=11"
+              "CREATE VIEW linked AS SELECT d.id,d.pid,d.body,d.title FROM stories d JOIN people p ON d.pid=p.id"
+              "CREATE VIEW outer_docs AS SELECT p.id AS pid,d.id,d.body,d.title FROM people p LEFT JOIN stories d ON d.pid=p.id" ] do
+            TestSupport.Sql.expectOk (run store sql) sql
+        store
+
+    let filteredScore = "MATCH(d.b,d.t) AGAINST('生日' IN BOOLEAN MODE)"
+    let filteredJoin = "teams t LEFT JOIN filtered d ON t.id=d.parent_id"
+
     testList "outer MATCH scores" [
+        testCase "nested aliases preserve corpus scores, visible columns and filters" <| fun _ ->
+            let rows = TestSupport.Sql.rows (withViews ())
+            let expected =
+                [ [ Some "1"; Some "11"; Some "0.031008" ]
+                  [ Some "2"; Some "22"; Some "0" ]
+                  [ Some "3"; None; Some "0" ]
+                  [ Some "4"; None; Some "0" ] ]
+            Expect.equal (rows $"SELECT t.id,d.doc_id,ROUND({filteredScore},6) FROM {filteredJoin} ORDER BY t.id") expected filteredJoin
+            Expect.equal (rows $"SELECT d.* FROM {filteredJoin} WHERE {filteredScore}")
+                [ [ Some "11"; Some "1"; Some "生日快乐"; Some "祝福" ] ] "only view columns"
+            Expect.equal (rows $"SELECT COUNT(*) FROM filtered d WHERE {filteredScore}") [ [ Some "1" ] ] "direct view"
+            for view in [ "linked"; "outer_docs" ] do
+                let source = $"teams t LEFT JOIN {view} d ON t.id=d.pid"
+                Expect.equal (rows $"SELECT t.id,d.id,ROUND({score},6) FROM {source} ORDER BY t.id") expected view
+
+        testCase "joined view writes keep document identity and do not change filtered rows" <| fun _ ->
+            let store = withViews ()
+            let execute = run store
+            Expect.equal (execute $"UPDATE {filteredJoin} SET t.flag={filteredScore}>0") (Affected 4UL) "assign score"
+            Expect.equal (ids (execute "SELECT flag FROM teams ORDER BY id")) [ "1"; "0"; "0"; "0" ] "team flags"
+            Expect.equal (execute $"DELETE d FROM {filteredJoin} WHERE {filteredScore}") (Affected 1UL) "delete via view"
+            Expect.equal (ids (execute "SELECT id FROM stories ORDER BY id")) [ "22"; "44" ] "filtered document remains"
+            Expect.equal (execute $"DELETE t FROM teams t LEFT JOIN linked d ON t.id=d.pid WHERE NOT {score}") (Affected 4UL) "read join view"
+
+        testCase "MATCH respects hidden, computed and materialized view columns" <| fun _ ->
+            let store = fixture ()
+            for view, definition, code in
+                [ "hidden", "SELECT id,pid,body FROM stories", 1054
+                  "uppercased", "SELECT id,pid,UPPER(body) AS body,title FROM stories", 1210
+                  "folded", "SELECT * FROM uppercased", 1210
+                  "limited", "SELECT * FROM stories LIMIT 1", 1214 ] do
+                TestSupport.Sql.expectOk (run store $"CREATE VIEW {view} AS {definition}") view
+                for sql in
+                    [ $"SELECT COUNT(*) FROM {view} d WHERE {score}"
+                      $"SELECT {score} FROM teams t LEFT JOIN {view} d ON t.id=d.pid"
+                      $"UPDATE teams t LEFT JOIN {view} d ON t.id=d.pid SET t.flag=1 WHERE {score}"
+                      $"UPDATE {view} d JOIN teams t ON t.id=d.pid SET d.title='changed' WHERE {score}"
+                      $"DELETE t FROM teams t LEFT JOIN {view} d ON t.id=d.pid WHERE {score}" ] do
+                    TestSupport.Sql.expectError code (run store sql) sql
+                if code <> 1214 then
+                    for sql in
+                        [ $"UPDATE {view} d SET d.pid=0 WHERE {score}"
+                          $"DELETE FROM {view} AS d WHERE {score}" ] do
+                        TestSupport.Sql.expectError code (run store sql) sql
+            Expect.equal (ids (run store "SELECT id FROM stories ORDER BY id")) [ "11"; "22"; "44" ] "invalid writes leave rows intact"
+
+        testCase "repeated projected fields retain their argument count when selecting a full-text index" <| fun _ ->
+            let store = fixture ()
+            let execute = run store
+            TestSupport.Sql.expectOk (execute "CREATE VIEW repeated AS SELECT id,pid,body,body AS title FROM stories") "repeat field"
+            Expect.equal (ids (execute $"SELECT d.id FROM repeated d WHERE {score} ORDER BY d.id")) [ "11"; "44" ] "view"
+            Expect.equal (ids (execute "SELECT id FROM stories WHERE MATCH(title,title) AGAINST('生日' IN BOOLEAN MODE) ORDER BY id"))
+                [ "11"; "44" ] "the two-column corpus"
+            TestSupport.Sql.expectError 1191 (execute "SELECT id FROM stories WHERE MATCH(title) AGAINST('生日')") "single argument"
+
         testCase "a procedure parameter shadowing a join key cannot restrict documents" <| fun _ ->
             let store = fixture ()
             let parameter =
