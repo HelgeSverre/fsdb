@@ -810,6 +810,14 @@ let private collectsCommitEvents (store: Store) =
 let internal requiresImmediateAutoIncrementPublication (store: Store) =
     hasCommitConsumer store
 
+/// Table names are keyed case-insensitively by their lowercased form.
+/// WAL replay uses the same key when it looks tables up directly in Catalog.
+let normalizeTableName (name: string) = name.ToLowerInvariant()
+
+let internal isTemporaryTable (store: Store) (database: string) table =
+    not store.TableShadows.IsEmpty
+    && store.TableShadows.ContainsKey(database.ToLowerInvariant(), normalizeTableName table)
+
 let rec private eventRollbackWork = function
     | WithDdlAllowInvalidDates(_, event)
     | WithFullTextWordLengths(_, event)
@@ -1386,12 +1394,6 @@ let setZeroDateModes (store: Store) (noZeroDate: bool) (noZeroInDate: bool) : un
 
 let setOnlyFullGroupBy (store: Store) (enabled: bool) : unit =
     updateSqlMode store "ONLY_FULL_GROUP_BY" enabled (fun mode -> { mode with OnlyFullGroupBy = enabled })
-
-/// Table names are keyed case-insensitively by their lowercased form —
-/// public because `Persistence`'s WAL replay looks tables up in `Catalog`
-/// directly (bypassing this module's checked write paths on purpose; see
-/// the note on `Persistence.applyEvent`), so it needs the same key.
-let normalizeTableName (name: string) = name.ToLowerInvariant()
 
 let private lockNamespaceKey (databaseName: string) (tableName: string) =
     databaseName.ToLowerInvariant() + "\u0000" + normalizeTableName tableName
@@ -4230,7 +4232,7 @@ let private findReadLayout catalog database name (current: Table) =
     | _ -> catalog |> Map.values |> Seq.collect Map.values |> Seq.tryFind sameLayout
 
 let internal lockingReadLayoutUnavailable (store: Store) (database: string) name current =
-    not (Map.containsKey (database.ToLowerInvariant(), normalizeTableName name) store.TableShadows)
+    not (isTemporaryTable store database name)
     && (tryConsistentReadView store |> Option.exists (fun catalog -> (findReadLayout catalog database name current).IsNone))
 
 let internal lockingReadUnavailableIndexes store database name (current: Table) =
@@ -5098,8 +5100,7 @@ let private acquireKeylessWriteCohort (store: Store) deadline database context o
 let private withInsertLocksUsing transactionLocks (store: Store) (dbName: string) tableName rowIds keys body =
     let timeout = Fsdb.Limits.statementLockWaitTimeout ()
     let keyless =
-        if List.exists primaryLockKey keys
-           || Map.containsKey (dbName.ToLowerInvariant(), normalizeTableName tableName) store.TableShadows then false
+        if List.exists primaryLockKey keys || isTemporaryTable store dbName tableName then false
         else
             tableSnapshot store dbName tableName
             |> Result.toOption
@@ -9063,8 +9064,7 @@ let internal tryLockOrderedSecondaryRead
     let tryAcquire snapshot =
         Limits.checkQueryInterruption queryCancellation.Value
         tableAt snapshot database tableName
-        |> Option.filter (fun _ ->
-            not (Map.containsKey (database.ToLowerInvariant(), normalizeTableName tableName) snapshot.TableShadows))
+        |> Option.filter (fun _ -> not (isTemporaryTable snapshot database tableName))
         |> Option.bind (fun table ->
             orderedSecondaryLockGroups table
             |> Option.bind (fun (primary, groups) ->

@@ -1684,7 +1684,7 @@ let private tryStoredViewDefinition (store: Store) (dbName: string) (viewName: s
               CollationConnection = view.CollationConnection })
 
 let private tryStoredView (store: Store) (dbName: string) (viewName: string) =
-    if store.TableShadows.ContainsKey(dbName.ToLowerInvariant(), viewName.ToLowerInvariant()) then
+    if isTemporaryTable store dbName viewName then
         None
     else
         tryStoredViewDefinition store dbName viewName
@@ -1762,9 +1762,6 @@ let private commitJoinedMutation (store: Store) baseCatalog snapshot = function
         store.Catalog <- split.TemporaryAfter.Catalog
         split.PublishPermanent split.PermanentAfter
     | None -> Storage.commitCatalogInto store baseCatalog snapshot
-
-let private isTemporaryTable (store: Store) (database: string) table =
-    store.TableShadows.ContainsKey(database.ToLowerInvariant(), normalizeTableName table)
 
 let private groupJoinedMutationTargets store dbName (sources: MutationSource list) indices =
     indices
@@ -30218,7 +30215,7 @@ let private prepareDeleteViewSources store registry dbName (delete: DeleteStmt) 
                     tryDeletableView store registry schema source.Table
                     |> Option.filter (fun view ->
                         view.UpdateJoins.IsEmpty
-                        && (not (Map.containsKey (view.Database.ToLowerInvariant(), view.Table.ToLowerInvariant()) store.TableShadows)
+                        && (not (isTemporaryTable store view.Database view.Table)
                             || (permanentMutationPublisher store).IsSome))
                     |> Option.map (fun view -> qualifier.ToLowerInvariant(), stored, view))
         | _ -> None)
@@ -37926,7 +37923,7 @@ let rec private executeAsWithViewSources
             |> Option.bind (fun statement ->
                 Auth.requiredPrivileges db statement
                 |> List.tryPick (function
-                    | _, Auth.OnTable(database, table) when store.TableShadows.ContainsKey(database.ToLowerInvariant(), table.ToLowerInvariant()) -> Some table
+                    | _, Auth.OnTable(database, table) when isTemporaryTable store database table -> Some table
                     | _ -> None))
 
         let objectError =
