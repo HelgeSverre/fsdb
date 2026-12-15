@@ -2642,6 +2642,16 @@ let tests =
                     let close = "98.35131744058366 -11.498194004050555"
                     check 1L $"(101 -12,{shared},{close},98 -10,99 -9,101 -12)" $"(99 -12,{shared},97 -12,99 -12)"
 
+                    let upper = "(3.95 1.2,4 1,5 0.4,3.95 1.2)"
+                    let lower tip = $"(4.1 0.6,{tip},2.5 1.9,4.1 0.6)"
+                    check 1L upper (lower "4 1")
+                    check 1L upper (lower "3.999999999999999 1")
+                    check 0L upper (lower "4.000000000000001 0.9999999999999998")
+
+                    check 1L
+                        "(-88 -77,-88.19848325238746 -80.97819683238131,-87 -81,-88 -77)"
+                        "(-87 -84,-88.19848325238748 -80.9781968323813,-90 -81,-87 -84)"
+
                 testCase "geometry validity rejects malformed in-memory component shapes"
                 <| fun _ ->
                     let geometry shape = { Srid = 0; Shape = shape }

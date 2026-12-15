@@ -63,6 +63,14 @@ def recorded_components():
     )
 
 
+def overlay_pairs():
+    first = polygon([[(-0.50, 1.23), (-0.40, 4.23), (2.50, 3.63)]])
+    for i, middle in enumerate([(2.10, 4.33), (-0.65, 5.23)]):
+        second = polygon([[(0.80, 2.63), middle, (1.70, 2.53)]])
+        yield f"overlay_{i}_forward", first, second
+        yield f"overlay_{i}_reverse", second, first
+
+
 def rounded_components():
     def orientations(name, first, second):
         for reverse, swap in product([False, True], repeat=2):

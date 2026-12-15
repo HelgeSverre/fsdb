@@ -1513,17 +1513,37 @@ type private GeographicRingRelation =
 
 // Andoyer's acos rounds distinct points to zero distance when the
 // uncontracted dot product reaches one.
-let private geographicInverseRoundsToZero (lat1, lon1) (lat2, lon2) =
-    sin lat1 * sin lat2 + cos lat1 * cos lat2 * cos (lon2 - lon1) >= 1.0
+let private geographicInverseRoundsToZeroWith sine (lat1, lon1) (lat2, lon2) =
+    sine lat1 * sine lat2 + cos lat1 * cos lat2 * cos (lon2 - lon1) >= 1.0
+
+let private geographicInverseRoundsToZero = geographicInverseRoundsToZeroWith sin
 
 let private geographicRoundedContact first second =
-    let hasDirections corner =
-        let collapsed = geographicInverseRoundsToZero corner.Vertex
-        not (collapsed corner.Previous || collapsed corner.Following)
+    // Near a pole a one-bit difference in sin can create a contact. Require
+    // agreement with the sine recovered from the smaller cosine component.
+    let polarSine latitude =
+        if abs latitude <= Math.PI / 4.0 then sin latitude
+        else
+            let c = cos latitude
+            Math.CopySign(sqrt (Math.FusedMultiplyAdd(-c, c, 1.0)), latitude)
 
-    geographicInverseRoundsToZero first.Vertex second.Vertex
-    && not (equalGeographicCoordinates first.Vertex second.Vertex)
-    && hasDirections first && hasDirections second
+    geographicInverseRoundsToZero first second
+    && geographicInverseRoundsToZeroWith polarSine first second
+
+let private geographicCornerHasDirections corner =
+    let collapsed = geographicInverseRoundsToZero corner.Vertex
+    not (collapsed corner.Previous || collapsed corner.Following)
+
+let private geographicUpperContactCrosses side corner boundary =
+    // At two upper endpoints, Boost compares the bearings from the lower
+    // ends before snapping the intersection coordinate to a vertex.
+    let incoming, tip = corner.Previous, corner.Vertex
+    let origin, destination = boundary.Vertex, boundary.Following
+    fst incoming <= fst tip && fst destination < fst origin
+    && side incoming tip origin * side incoming tip destination < 0
+    && side destination origin tip = 0
+    // The boundary reverses after the arrival test.
+    && side destination origin incoming * side origin destination corner.Following > 0
 
 let private geographicRoundedArrival flattening azimuth side =
     let bounds first last =
@@ -1592,6 +1612,7 @@ let private geographicRingRelation referenceSystem =
     let azimuth first last = geographicSegmentAzimuthsUsing azimuths flattening first last |> fst
     let side first last point = geographicAzimuthSide (azimuth first point) (azimuth first last)
     let arrival = geographicRoundedArrival flattening azimuth side
+    let upperCrosses = geographicUpperContactCrosses side
     let combine first second =
         match first, second with
         | GeographicRingRelation.Overlap, _
@@ -1600,23 +1621,32 @@ let private geographicRingRelation referenceSystem =
         | _, GeographicRingRelation.ExteriorTouch -> GeographicRingRelation.ExteriorTouch
         | _ -> GeographicRingRelation.CheckContainment
 
+    let cornerRelation a b =
+        if a.Vertex = b.Vertex then
+            if geographicSharedCornerOverlaps side a b then GeographicRingRelation.Overlap
+            else GeographicRingRelation.CheckContainment
+        else
+            let coincident = equalGeographicCoordinates a.Vertex b.Vertex
+            if not (coincident || geographicRoundedContact a.Vertex b.Vertex)
+               || not (geographicCornerHasDirections a && geographicCornerHasDirections b) then
+                GeographicRingRelation.CheckContainment
+            elif not coincident then combine (arrival a b) (arrival b a)
+            elif upperCrosses a b || upperCrosses b a then GeographicRingRelation.Overlap
+            else GeographicRingRelation.CheckContainment
+
     fun first second ->
         match geographicRingContacts referenceSystem first second with
         | None -> GeographicRingRelation.Overlap
         | Some _ ->
             let left, right = geographicRingCorners first, geographicRingCorners second
-            seq {
-                for index in 0 .. left.Length - 1 do
-                    Limits.checkQueryCancellation index
-                    let a = left.[index]
-                    for b in right do
-                        if a.Vertex = b.Vertex then
-                            if geographicSharedCornerOverlaps side a b then yield GeographicRingRelation.Overlap
-                        elif geographicRoundedContact a b then
-                            yield arrival a b
-                            yield arrival b a
-            }
-            |> Seq.fold combine GeographicRingRelation.CheckContainment
+            let rec scan i j relation =
+                if i = left.Length || relation = GeographicRingRelation.Overlap then relation
+                elif j = right.Length then scan (i + 1) 0 relation
+                else
+                    if j = 0 then Limits.checkQueryCancellation i
+                    let contact = cornerRelation left.[i] right.[j]
+                    scan i (j + 1) (combine relation contact)
+            scan 0 0 GeographicRingRelation.CheckContainment
 
 let private geographicMultiPolygonIsValid referenceSystem polygons =
     let relation = geographicRingRelation referenceSystem

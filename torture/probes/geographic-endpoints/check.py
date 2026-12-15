@@ -10,7 +10,12 @@ import subprocess
 import sys
 import tempfile
 
-from polygon_cases import boundary_only_rings, polygon, recorded_components
+from polygon_cases import (
+    boundary_only_rings,
+    overlay_pairs,
+    polygon,
+    recorded_components,
+)
 from polygon_cases import cases as polygon_cases
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
@@ -104,6 +109,21 @@ def check_line_pairs(mysql, fsdb, count):
     assert not differences, "line topology or zero-distance classification differs"
 
 
+def polygon_inputs(mysql, seed, srid):
+    def geometry(wkt):
+        return f"ST_GeomFromText('{wkt}',{srid})"
+
+    for name, wkt in polygon_cases(seed):
+        yield name, geometry(wkt), {"wkt": wkt}
+
+    # Feed both validators the same bytes. Generating each overlay locally
+    # can change a contact by one representable coordinate.
+    for name, left, right in overlay_pairs():
+        difference = f"ST_SymDifference({geometry(left)},{geometry(right)})"
+        wkb = VALIDITY.scalar(mysql, f"SELECT HEX(ST_AsWKB({difference}))")
+        yield name, f"ST_GeomFromWKB(X'{wkb}',{srid})", {"wkb": wkb}
+
+
 def check_polygons(mysql, fsdb, version, seed, srid):
     def relation(connection, sql):
         with connection.cursor() as cursor:
@@ -137,8 +157,8 @@ def check_polygons(mysql, fsdb, version, seed, srid):
             {"name": name, "mysql": relation(mysql, sql), "fsdb": relation(fsdb, sql)}
         )
     valid = total = 0
-    for name, wkt in polygon_cases(seed):
-        sql = f"SELECT ST_IsValid(ST_GeomFromText('{wkt}',{srid}))"
+    for name, geometry, source in polygon_inputs(mysql, seed, srid):
+        sql = f"SELECT ST_IsValid({geometry})"
         expected = VALIDITY.scalar(mysql, sql)
         valid += expected
         total += 1
@@ -153,7 +173,7 @@ def check_polygons(mysql, fsdb, version, seed, srid):
             differences.append(
                 {
                     "name": name,
-                    "wkt": wkt,
+                    **source,
                     "mysql": expected,
                     "fsdb": actual,
                 }
