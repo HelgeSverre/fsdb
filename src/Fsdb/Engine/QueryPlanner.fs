@@ -119,16 +119,7 @@ let private numericJoinInput (table: Storage.Table, column, candidates) =
             min rows (max 1.0 (min (0.5 * rows) estimate))
     let rowsPerProbe =
         Storage.tryEqualityIndexCoveredByColumns table [ column ]
-        |> Option.map (fun index ->
-            if index.Unique then 1.0
-            else
-                table.Statistics
-                |> Option.bind (fun stats ->
-                    Map.tryFind index.Name stats.IndexCardinality
-                    |> Option.bind List.tryHead
-                    |> Option.map (fun distinct -> float stats.RowEstimate / float (max 1 distinct)))
-                |> Option.defaultValue 1.0
-                |> max 1.0)
+        |> Option.map (Storage.estimatedRowsPerProbe table)
     { Rows = rows; Filtered = filtered; RowsPerProbe = rowsPerProbe }
 
 let private numericJoinCost ordered first second =

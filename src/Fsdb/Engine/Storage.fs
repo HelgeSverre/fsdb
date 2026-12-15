@@ -9503,18 +9503,59 @@ let private setCatalogTable address table (catalog: Catalog) =
         catalog |> Map.add databaseName (database |> Map.add address.Table table)
     | None -> catalog
 
-/// Refreshes the table-statistics snapshot exposed by metadata queries.
-/// Ordinary row changes intentionally retain the previous estimate.
+// MySQL can expose fresh cardinalities in SHOW INDEX while a cached table
+// handle still costs each probe at one row. Another opener refreshes the
+// estimate shared by both connections. Index revisions survive row changes
+// and give a recreated table its own cache lifetime.
+type private IndexSample =
+    | OpenedBy of int
+    | RowsPerKey of Map<string, float>
+
+let private indexSamples = ConditionalWeakTable<Map<string, int64>, IndexSample ref>()
+
+let private rowsPerKey rows distinct =
+    max 1.0 (float rows / float (max 1 distinct))
+
+let internal observeTableOpen connection (table: Table) =
+    if not table.SecondaryIndex.IsEmpty then
+        let sample () =
+            table.SecondaryIndex
+            |> Map.map (fun _ buckets -> rowsPerKey table.RowsArray.Count buckets.Count)
+            |> RowsPerKey
+        let initial _ =
+            if table.RowsArray.Count = 0 then ref (OpenedBy connection) else ref (sample ())
+        let slot = indexSamples.GetValue(table.ReadIndexRevisions, initial)
+        match Volatile.Read(&slot.contents) with
+        | OpenedBy first as previous when first <> connection ->
+            Interlocked.CompareExchange(&slot.contents, sample (), previous) |> ignore
+        | _ -> ()
+
+let internal estimatedRowsPerProbe (table: Table) (index: EqualityIndexMatch) =
+    if index.Unique then 1.0
+    else
+        match indexSamples.TryGetValue table.ReadIndexRevisions with
+        | true, slot ->
+            match Volatile.Read(&slot.contents) with
+            | RowsPerKey estimates -> Map.tryFind index.Name estimates |> Option.defaultValue 1.0
+            | OpenedBy _ -> 1.0
+        | _ -> 1.0
+
+/// ANALYZE publishes metadata and refreshes the planner's leading-key estimates.
 let analyzeTable (store: Store) (dbName: string) (tableName: string) : Result<unit, StorageError> =
     withDatabasePublishing store dbName
-        (fun statistics -> [ TableStatisticsRefreshed(dbName, tableName, statistics) ])
+        (fun (_, statistics) -> [ TableStatisticsRefreshed(dbName, tableName, statistics) ])
         (fun database ->
             tryGetTable dbName database tableName
             |> Result.map (fun table ->
                 let statistics = captureTableStatistics DateTime.UtcNow table
                 let key = normalizeTableName tableName
-                Map.add key { table with Statistics = Some statistics } database, statistics))
-    |> Result.map ignore
+                Map.add key { table with Statistics = Some statistics } database, (table.ReadIndexRevisions, statistics)))
+    |> Result.map (fun (revisions, statistics) ->
+        if not revisions.IsEmpty then
+            let estimates =
+                statistics.IndexCardinality
+                |> Map.map (fun _ counts -> List.tryHead counts |> Option.map (rowsPerKey statistics.RowEstimate) |> Option.defaultValue 1.0)
+            indexSamples.AddOrUpdate(revisions, ref (RowsPerKey estimates)))
 
 let private flushTableFullText flushPostings table =
     if table.FullTextIndexes.IsEmpty then table

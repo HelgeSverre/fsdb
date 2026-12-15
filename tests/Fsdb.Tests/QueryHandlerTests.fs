@@ -1899,6 +1899,27 @@ let tests =
                   let sql = numericJoinSql source "o" + " ORDER BY d.id"
                   run sql |> expectIds [ 2 ] sql
 
+          testCase "multi-value numeric IN distinguishes opening an index from inspecting its metadata"
+          <| fun _ ->
+              let owner = TestSupport.Sql.sessionWith numericJoinTables
+              let peer = create 2 owner.Store
+              let sql = numericJoinSql "names d JOIN labels o" "d" + " ORDER BY d.id"
+              let check session expected = handle session sql |> snd |> expectIds expected sql
+              let execute session statement =
+                  let next, result = handle session statement
+                  TestSupport.Sql.expectOk result statement
+                  next
+
+              check owner [ 1; 2 ]
+              let peer = execute peer "SELECT COUNT(*) FROM labels"
+              let peer = execute peer "SHOW INDEX FROM names"
+              check owner [ 1; 2 ]
+              let peer = execute peer "SELECT COUNT(*) FROM names"
+              check owner [ 2 ]
+              check peer [ 2 ]
+              let owner = execute owner "DROP TABLE names,labels"
+              check (List.fold execute owner numericJoinTables) [ 1; 2 ]
+
           testCase "grouped full-text joins with LIMIT retain source scope"
           <| fun _ ->
               let session = create 1 (Fsdb.Storage.create ())

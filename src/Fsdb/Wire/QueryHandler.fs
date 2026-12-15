@@ -3882,6 +3882,11 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
         | Error(code, msg) -> session, Err(code, msg)
         | Ok() ->
 
+        for access in accesses do
+            match Storage.tableSnapshot store access.Database access.Table with
+            | Ok table -> Storage.observeTableOpen session.ConnectionId table
+            | Error _ -> ()
+
         // Transaction stores begin with default strictness. Derive the full
         // mode value from the session before each statement.
         sessionValue session "sql_mode"
@@ -3894,8 +3899,6 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
             sessionValue session "innodb_ft_user_stopword_table"
             |> Option.orElseWith (fun () -> Session.tryGlobalVariable session.Store "innodb_ft_server_stopword_table" |> Option.flatten)
         store.FullTextStopwordSettings <- lazy (resolveFullTextStopwords session.Store stopwordSource)
-
-
 
         let registry = registryFor session
 
