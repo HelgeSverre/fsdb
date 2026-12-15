@@ -156,8 +156,10 @@ After rollback, it affects zero rows.
 
 All twelve exact-number checks match through both derived and CTE
 projections. The four pending-insert schedules also match.
-The scientific-notation control still updates two targets on Fsdb where
-MySQL updates one.
+The [scientific-notation control](2026-12-15-decimal-key-comparisons.md#joined-view-locks)
+also targets a single row. The view filter and the outer read both use
+the key obtained from the DOUBLE's round-trip digits. A pending insert
+of that key blocks the update until its owner finishes.
 
 ## Binary, text, and date keys
 

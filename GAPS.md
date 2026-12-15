@@ -379,6 +379,14 @@ materialized correlated sources. The audited two-table inner join with a
 selective DECIMAL index and a smaller DOUBLE-bound table uses MySQL's exact
 index cut in either written join order, including the plan-dependent
 `DECIMAL(20,2)` comparisons near `2^53`; other join plans and shapes remain open.
+[Scientific-notation filters on DECIMAL keys](torture/findings/2026-12-15-decimal-key-comparisons.md)
+fold a direct DOUBLE literal to its round-trip digits. An indexed correlated
+equality can pick a single key where an unindexed comparison with the same
+outer DOUBLE matches several rows. A stable scalar read of a literal or
+column from one unfiltered table can supply that key when it returns at
+most one row. The audited primary-key ranges also use stored precision for
+broad slices. Secondary-index cost estimates and more complex scalar
+subqueries can still change the chosen plan.
 Signed `BIGINT` multiplication retains the correlated scan path so overflow
 on nonmatching rows remains observable; [the native overflow probe](torture/findings/2026-11-04-correlated-signed-multiplication.md#bigint-overflow-boundary)
 now matches error 1690 in literal, scan, and correlated evaluation. Bounded
@@ -2468,6 +2476,9 @@ both CAST and typed CONVERT. Audited DECIMAL CAST values now warn on invalid
 or partially consumed text and clamp rounded overflow to the target precision,
 using the projection's source label or alias in the range warning; larger
 numeric domains beyond .NET decimal precision remain open.
+[DOUBLE conversions and DECIMAL writes](torture/findings/2026-12-15-decimal-key-comparisons.md#conversion-and-overflow)
+preserve distinct keys above `2^53` and check column precision after rounding.
+The audited `INSERT IGNORE` paths clip overflow before duplicate-key lookup.
 Audited finite text beyond .NET decimal precision, such as `1e29` cast to
 `DECIMAL(10,2)`, now clamps with MySQL's range warning; audited exponents
 past the 81-digit expansion boundary retain both conversion warnings before
@@ -3609,7 +3620,7 @@ implementation effort:
    through [unfiltered derived projections and simple CTEs](benchmarks/results/2026-11-25-bound-joined-view-update.md#locks-through-projected-outer-sources),
    including renamed keys. Exact primary-key probes also support
    [unsigned integer keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#unsigned-primary-keys),
-   [exact decimal keys](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#exact-decimal-keys),
+   [decimal keys, including scientific notation](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#exact-decimal-keys),
    and [binary literals, same-collation text, and typed dates](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#binary-text-and-date-keys)
    on outer read operands. An explicit outer key also takes row and gap
    locks when a binary collation governs the mixed text comparison. In
