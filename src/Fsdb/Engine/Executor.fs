@@ -1608,7 +1608,7 @@ type private WritableViewSource =
       AccessPath: ViewAccess list
       ReadAccessPaths: ViewReadAccess list list
       JoinCheck: JoinViewCheck option
-      Mergeable: bool }
+      AllowsJoinedInsert: bool }
 
 type private UpdatableView =
     { ViewDatabase: string
@@ -2034,7 +2034,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
             false
             expression
 
-    let inner (join: Join) =
+    let isInnerJoin (join: Join) =
         match join.Kind with
         | InnerJoin | StraightJoin | CrossJoin | NaturalJoin -> true
         | LeftJoin | RightJoin | NaturalLeftJoin | NaturalRightJoin -> false
@@ -2144,10 +2144,11 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                 | FromTable table -> physical table
                 | FromSubquery _ -> true
                 | _ -> false
-            if List.forall inner select.Joins then true
+            if List.forall isInnerJoin select.Joins then true
             else
                 match mutation with
-                | JoinedUpdate -> joinedToTable || (canExpand source && (select.Joins |> List.forall (fun join -> canExpand join.Table)))
+                | JoinedUpdate ->
+                    joinedToTable || (canExpand source && (select.Joins |> List.forall (fun join -> canExpand join.Table)))
                 | ColumnWrite | RowDelete _ -> false
 
         let supportsMutation =
@@ -2576,7 +2577,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                       ReadAccessPaths =
                                         [ [ { View = stored; Definition = statement; WritableColumns = [] } ] ]
                                       JoinCheck = None
-                                      Mergeable = false }
+                                      AllowsJoinedInsert = false }
 
                     match tryStoredView store database tableRef.Table with
                     | Some stored ->
@@ -2896,7 +2897,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                             [ [ own ] ]
                                             @ (nested.ReadAccessPaths |> List.map (fun path -> own :: path))
                                           JoinCheck = nested.JoinCheck |> Option.map (fun check -> { Predicate = check.Predicate |> Option.map qualify })
-                                          Mergeable = List.forall inner nested.UpdateJoins })
+                                          AllowsJoinedInsert = List.forall isInnerJoin nested.UpdateJoins })
                             |> Option.orElseWith (fun () -> readOnlySource stored (Select definition) definition.Projections)
                         | Ok(Union(first, _, _, _, _) as statement) -> readOnlySource stored statement first.Projections
                         | _ -> None
@@ -2932,7 +2933,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                               AccessPath = []
                               ReadAccessPaths = []
                               JoinCheck = None
-                              Mergeable = true })
+                              AllowsJoinedInsert = true })
 
                 let readOnlySource reference qualifier columns : WritableViewSource =
                     { Reference = reference
@@ -2950,7 +2951,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                       AccessPath = []
                       ReadAccessPaths = []
                       JoinCheck = None
-                      Mergeable = false }
+                      AllowsJoinedInsert = false }
 
                 let resolveSourceItem = function
                     | FromTable tableRef -> resolveSource tableRef
@@ -3026,20 +3027,20 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                 expressionShadowsExpandedQualifier expandedAliases expression
                             | _ -> false)
 
-                let unsupportedJoinedSourcePosition =
+                let supportedJoinedSourcePosition =
                     let positions =
                         sources
                         |> List.mapi (fun index source -> if source.JoinedSources.IsEmpty then None else Some index)
                         |> List.choose id
-                    match positions, source with
-                    | [], _
-                    | [ 0 ], FromTable _ -> false
-                    | [ 1 ], FromTable first when joinedToTable && physical first && select.Joins.Head.Kind <> StraightJoin -> false
-                    | [ position ], (FromSubquery _ | FromLateral _ | FromJsonTable _)
-                        when InformationSchema.tryLeadingReadOnlyWritableTarget source select.Joins = Some position -> false
-                    | _ -> true
+                    match positions, source, select.Joins with
+                    | [], _, _
+                    | [ 0 ], FromTable _, _ -> true
+                    | [ 1 ], FromTable first, [ join ] -> join.Kind <> StraightJoin && physical first
+                    | [ position ], (FromSubquery _ | FromLateral _ | FromJsonTable _), joins ->
+                        InformationSchema.tryLeadingReadOnlyWritableTarget source joins = Some position
+                    | _ -> false
 
-                if sources.Length <> sourceItems.Length || unsafeNestedShadow || unsupportedJoinedSourcePosition then
+                if sources.Length <> sourceItems.Length || unsafeNestedShadow || not supportedJoinedSourcePosition then
                     None
                 else
                     let sourceFor qualifier =
@@ -3130,7 +3131,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
 
                         let insertableTargets =
                             if
-                                (sources |> List.exists (fun source -> not source.Mergeable))
+                                (sources |> List.exists (fun source -> not source.AllowsJoinedInsert))
                                 || (projected |> List.exists (fun (_, _, target) -> target.IsNone))
                             then
                                 Set.empty
