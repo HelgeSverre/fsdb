@@ -477,6 +477,9 @@ cover natural, boolean, accent-aware, and boolean-prefix queries.
 The [single-table relevance-order comparison](results/e6735c5f-fulltext-relevance-comparison.md)
 measures the later `MATCH ... LIMIT` streaming change against its immediate
 predecessor on the same host.
+The [30,000-document join comparison](results/2026-12-15-fulltext-outer-joins.md)
+and its [follow-up on alternative keys and correlated lookups](results/2026-12-16-fulltext-correlated-keys.md)
+measure how much work the planner can avoid before scoring.
 
 Against the pre-index 10k baseline, natural search fell from 53.7 ms to 2.76
 ms, accent-aware search from 51.2 ms to 1.62 ms, boolean search from 50.7 ms

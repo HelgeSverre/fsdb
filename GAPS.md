@@ -228,6 +228,9 @@ descending indexes.
 The [correlated `COUNT(*)` shortcut](torture/findings/2026-10-17-correlated-count-coverage.md)
 reads index cardinality only when distinct, complete stored key parts cover
 every equality; prefix collisions and uncovered predicates retain row filtering.
+[Correlated counts with MATCH](torture/findings/2026-12-16-fulltext-correlated-keys.md#correlated-counts)
+bind the full-text index before filtering. A single-table search can use
+compatible outer keys to restrict scoring while retaining corpus-wide relevance.
 Joined correlated `COUNT(*)`, `EXISTS` and eligible [scalar aggregates](torture/findings/2026-12-15-correlated-joined-aggregates.md)
 group inner rows once per subquery. Equality keys can combine exact integers,
 decimals and [text with matching collations](torture/findings/2026-11-26-correlated-text-keys.md).
@@ -1706,8 +1709,9 @@ No additional confirmed gaps are currently recorded for this area.
 ## 11. Full-text search
 
 Natural-language, boolean, and query-expansion modes use MySQL 8.4's
-oracle-verified TF × IDF² scoring with its epsilon floor and built-in stopword
-list. Word stopwords are filtered when indexing; ordinary queries can still
+TF × IDF² scoring and built-in stopword list. Terms in every document
+receive a small positive weight. Terms missing from even one document
+can score lower. Word stopwords are filtered when indexing. Ordinary queries can still
 match surviving collation-equivalent or historical postings
 ([oracle evidence](torture/findings/2026-10-07-fulltext-word-stopword-postings.md)). Boolean syntax covers
 `+ - > < ~ word* "phrases" @N proximity ()` with depth cap; [unbalanced
@@ -1758,7 +1762,8 @@ of their posting and matched rows.
 
 | Gap | MySQL 8.4 | fsdb | Impact | Class |
 |---|---|---|---|---|
-| MATCH planning | optimizer can combine FULLTEXT access with every other access path | Bounded AND/OR searches stream posting candidates. Source-local equality, indexed `IN`, range and spatial bounds can restrict scoring. A qualified inner join with an exact unique probe can follow relevance order from either side. [Inner and cross joins](torture/findings/2026-10-07-fulltext-join-bounds.md) and [eligible outer joins](torture/findings/2026-12-15-fulltext-outer-joins.md) propagate key bounds while retaining full-corpus scores. Mixed comparison domains and disjunctive join keys can still require the full index. | medium (scale) | divergence |
+| MATCH planning | optimizer can combine FULLTEXT access with every other access path | Equality, indexed `IN`, range and spatial bounds can restrict scoring. A qualified inner join with an exact unique probe can follow relevance order from either side. [Inner and cross joins](torture/findings/2026-10-07-fulltext-join-bounds.md) and [eligible outer joins](torture/findings/2026-12-15-fulltext-outer-joins.md) propagate key bounds, including [bounded alternatives](torture/findings/2026-12-16-fulltext-correlated-keys.md#alternative-join-keys). Mixed comparison domains and unbounded alternatives can still require the full index. | medium (scale) | divergence |
+| Dependent full-text searches | a dependent full-text index scan with a one-row limit can skip hits on repeated outer keys | Fsdb evaluates each key independently. [Repeated probes](torture/findings/2026-12-16-fulltext-correlated-keys.md#remaining-difference-with-dependent-searches) can differ for `EXISTS` and unordered `LIMIT 1`. Counts and ordered lookups agree on the fixture. | medium | divergence |
 | Transaction relevance | MySQL uses an approximate global table-row estimate for ranking | visibility cases agree; fsdb uses the committed corpus count rather than estimates that remain changed after rollback until ANALYZE ([controlled oracle](torture/findings/2026-10-07-fulltext-transaction-visibility.md#relevance-and-implementation-boundary)); follows the deliberate statistics policy in section 16 | high (relevance correctness) | deliberate divergence |
 | CJK | ngram and mecab parsers, WITH PARSER clause | ngram DDL, search modes, stopword and phrase boundaries, mutation, startup token sizes, and preserved postings across WAL/snapshot recovery are implemented; common metadata-only MODIFY/CHANGE column definitions also preserve historical postings ([recovery oracle](torture/findings/2026-10-07-ngram-startup-sizing.md)); [multi-column searches and relevance at startup sizes 1–10](torture/findings/2026-10-07-ngram-fulltext.md) match the audited default-collation MySQL corpus, including Unicode formatting and zero-width controls, combining-mark boundaries, decomposed and voiced kana, width and script variants, compatibility ideographs, ideographic variation selectors, CJK punctuation presentation forms, and numeric symbols, within score tolerance; [legacy `utf8mb4_unicode_ci` punctuation](torture/findings/2026-10-15-legacy-ngram-punctuation.md), [enclosed CJK forms](torture/findings/2026-10-17-enclosed-cjk-legacy-ngram.md), and [U+2100–U+21FF letterlike symbols](torture/findings/2026-10-17-letterlike-legacy-ngram.md), and [U+3000–U+31FF kana and Bopomofo forms](torture/findings/2026-10-17-kana-extension-legacy-ngram.md) match their audited MySQL ngram and equality cases; [later compatibility ideographs and sampled supplementary scalars](torture/findings/2026-10-17-compatibility-ideograph-audit.md) now match their audited native-MySQL cases; the pinned MySQL 8.4.11 build has no MeCab plugin and rejects `WITH PARSER mecab` with error 1128, which fsdb matches; exact legacy weight bytes, broader legacy-collation behavior, and MeCab on plugin-enabled servers remain open | medium (for CJK) | partial |
 
@@ -2391,8 +2396,12 @@ scores zero in reads and writes. Direct field aliases in mergeable views
 retain the base index. [Concurrent writes](torture/findings/2026-12-15-fulltext-outer-joins.md#waiting-for-an-indexed-row)
 retain the original search results only for unchanged documents and can skip
 locked nonmatches when the full-text index drives a joined UPDATE.
-Mixed-domain and disjunctive inference, more complex view plans and MeCab
-remain open.
+[Alternatives in join keys](torture/findings/2026-12-16-fulltext-correlated-keys.md)
+can each supply a different index bound. A disjunction with an unbounded
+branch or more than 64 combinations falls back to other required conditions.
+[Relevance cutoffs](torture/findings/2026-12-16-fulltext-correlated-keys.md#score-cutoffs)
+use the SQL-visible rank for reads, aggregates and writes. Mixed-domain
+inference, dependent early exits, more complex view plans and MeCab remain open.
 
 ## 12. Wire protocol and prepared statements
 

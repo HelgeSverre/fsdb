@@ -275,6 +275,12 @@ ORDER BY src.id;
 The [join and write examples](../torture/findings/2026-12-15-fulltext-outer-joins.md)
 also cover grouped joins, search bounds and concurrent updates.
 
+A correlated `COUNT(*)` can use an indexed owner key alongside `MATCH`.
+Relevance still depends on the whole index. For a specific first document,
+use `ORDER BY` with a unique tie-breaker before `LIMIT 1`. For membership,
+`COUNT(*) > 0` avoids a [difference with repeated full-text probes](../torture/findings/2026-12-16-fulltext-correlated-keys.md#remaining-difference-with-dependent-searches)
+observed with `EXISTS` on MySQL 8.4.11.
+
 ## GUI clients and introspection
 
 The introspection surface follows queries sent by real clients. Fixtures cover

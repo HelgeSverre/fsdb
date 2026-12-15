@@ -237,8 +237,8 @@ document and twice in another. Its unweighted scores are 1 and 2.
 The `<快乐` penalty cancels the first score exactly and leaves the
 second at 1. MySQL 8.4.11 omits the first row from `WHERE MATCH`.
 Fsdb now preserves that outcome on both its dictionary and map
-paths, including quoted, grouped, and short-prefix forms. The
-IDF floor still applies while scoring ubiquitous terms.
+paths, including quoted, grouped, and short-prefix forms. Terms in
+every document receive a [special weight](2026-12-16-fulltext-correlated-keys.md#score-cutoffs).
 [InnoDB full-text ranking](https://github.com/mysql/mysql-server/blob/mysql-8.4.11/storage/innobase/fts/fts0que.cc).
 
 A separate 1,934-query binary bigram corpus with optimization and

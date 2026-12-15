@@ -51,7 +51,9 @@ counts virtual column evaluations for 1,000 documents. The left join
 above took 2,000 evaluations before the change. The test requires fewer
 than 30 for the ten matching documents, with and without a score filter.
 The [30,000-document benchmark](../../benchmarks/results/2026-12-15-fulltext-outer-joins.md)
-measures the effect on query latency and includes an unbounded `OR` case.
+measures the effect on query latency and includes an `OR` case that was
+unbounded in that build. Fsdb can now [combine independent bounds for
+both alternatives](2026-12-16-fulltext-correlated-keys.md#alternative-join-keys).
 
 ## Searching exposed view columns
 
