@@ -12,6 +12,8 @@ open Fsdb.QueryHandler
 
 let private note code message = Fsdb.Diagnostics.Note, code, message
 let private warning code message = Fsdb.Diagnostics.Warning, code, message
+let private truncatedDouble text = warning 1292 $"Truncated incorrect DOUBLE value: '{text}'"
+let private truncatedDecimal text = warning 1292 $"Truncated incorrect DECIMAL value: '{text}'"
 let private error code message = Fsdb.Diagnostics.Error, code, message
 
 let private conditionTriples session =
@@ -1744,6 +1746,61 @@ let tests =
                   let rows = if suffix = "" then [ [ Some "7.0000" ]; [ Some "7.0000" ]; [ None ] ] else []
                   Expect.equal result (ResultSet([ "a" ], rows)) "valid AVG retains its scale"
                   Expect.equal (valid.Diagnostics |> List.map _.Code) [ 1292 ] "one conversion warning"
+
+          testCase "computed correlated comparisons report each converted string bound once"
+          <| fun _ ->
+              let session =
+                  [ "CREATE TABLE owners(id INT PRIMARY KEY)"
+                    "CREATE TABLE charges(owner_id INT,k INT)"
+                    "CREATE TABLE prices(id INT)"
+                    "INSERT INTO owners VALUES(1),(2),(3)"
+                    "INSERT INTO charges VALUES(1,2),(1,3),(2,NULL)"
+                    "INSERT INTO prices VALUES(1),(1),(2)" ]
+                  |> List.fold (fun session sql ->
+                      let next, result = handle session sql
+                      TestSupport.Sql.expectOk result sql
+                      next) (create 1 (Fsdb.Storage.create ()))
+              let check predicate suffix expected warnings =
+                  let sql =
+                      $"SELECT (SELECT SUM(c.k) FROM charges c JOIN prices p ON c.owner_id=p.id WHERE c.owner_id=o.id AND ({predicate})) AS a FROM owners o{suffix} ORDER BY o.id"
+                  let current, result = handle session sql
+                  Expect.equal result (ResultSet([ "a" ], List.map List.singleton expected)) sql
+                  Expect.equal (conditionTriples current) warnings sql
+
+              let rows = [ Some "4"; None; None ]
+              let comparison = "CAST(c.k AS DOUBLE) < '3x'"
+              let membership = "CAST(c.k AS SIGNED) IN ('2x','4y')"
+              let inWarnings = [ truncatedDouble "2x"; truncatedDouble "4y" ]
+              check comparison "" rows [ truncatedDouble "3x" ]
+              check "'3x' > ABS(c.k)" "" rows [ truncatedDouble "3x" ]
+              check "c.k*2 = '4x'" "" rows [ truncatedDouble "4x" ]
+              check "CAST(c.k AS DECIMAL(9,2)) < '3x' AND c.k+0 > '1x'" "" rows [ truncatedDecimal "3x"; truncatedDouble "1x" ]
+              check membership "" rows inWarnings
+              check ("c.k IS NOT NULL OR " + comparison) "" [ Some "10"; None; None ] []
+              for suffix, expected in [ " WHERE o.id=2", [ None ]; " WHERE o.id=3", [ None ]; " WHERE 0", [] ] do
+                  check comparison suffix expected []
+                  check membership suffix expected inWarnings
+
+          testCase "computed correlated string bounds preserve decimal precision beyond 2^53"
+          <| fun _ ->
+              let session, _ = handle (create 1 (Fsdb.Storage.create ())) "CREATE TABLE o(id INT PRIMARY KEY)"
+              let session, _ = handle session "INSERT INTO o VALUES(1)"
+              let session, _ = handle session "CREATE TABLE i(owner INT,k BIGINT,d DECIMAL(22,2))"
+              let session, _ = handle session "INSERT INTO i VALUES(1,9007199254740993,9007199254740993.00)"
+              let check predicate expected warnings =
+                  let sql = $"SELECT (SELECT SUM({predicate}) FROM i WHERE i.owner=o.id) AS a FROM o"
+                  let current, result = handle session sql
+                  Expect.equal result (ResultSet([ "a" ], [ [ Some expected ] ])) sql
+                  Expect.equal (conditionTriples current) warnings sql
+              let bound = "9007199254740992x"
+              check "i.d+0='9007199254740992'" "0" []
+              check "i.k+0='9007199254740992'" "1" []
+              for expression, expected, diagnostic in
+                  [ "i.d+0", "0", truncatedDecimal bound
+                    "i.k+0", "1", truncatedDouble bound ] do
+                  check $"{expression}='{bound}'" expected [ diagnostic ]
+                  check $"{expression} IN ('{bound}')" expected [ diagnostic ]
+                  check $"{expression} IN ('{bound}','0y')" "1" [ truncatedDouble bound; truncatedDouble "0y" ]
 
           testCase "decorrelated nullable counts retain conversion warning cardinality"
           <| fun _ ->

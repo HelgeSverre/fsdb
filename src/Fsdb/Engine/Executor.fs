@@ -998,7 +998,7 @@ type private DecorrelatedGroups =
       Values: Dictionary<Value list, Value> }
 
 type private CorrelatedNumericWarningState =
-    | Pending of string
+    | Pending of target: string * text: string
     | Reported
 
 type private HavingCountSelects =
@@ -1134,20 +1134,30 @@ let private metadataProbe = System.Threading.AsyncLocal<bool>()
 
 /// A probe may discover a constant conversion before real rows exist. Keep
 /// that condition pending until the enclosing SELECT commits its diagnostics.
-let private recordCorrelatedNumericWarning expression text =
+let private recordCorrelatedNumericWarning expression target text =
     let warnings = (currentStatementMemo ()).CorrelatedNumericWarnings
     match warnings.TryGetValue expression with
     | true, Reported -> ()
     | found, previous ->
-        let firstText =
+        let target, text =
             match found, previous with
-            | true, Pending original -> original
-            | _ -> text
+            | true, Pending(kind, original) -> kind, original
+            | _ -> target, text
         if Diagnostics.isSuppressed () || metadataProbe.Value then
-            warnings.[expression] <- Pending firstText
+            warnings.[expression] <- Pending(target, text)
         else
             warnings.[expression] <- Reported
-            Diagnostics.numericConversion "DOUBLE" firstText
+            Diagnostics.numericConversion target text
+
+let private correlatedDoubleBound expression text =
+    let number, truncated = Value.coerceLeadingDouble text
+    if truncated then recordCorrelatedNumericWarning expression "DOUBLE" text
+    VDouble number
+
+let private normalizeCorrelatedInList candidates =
+    candidates |> List.map (function
+        | LiteralValue(VString text) as literal -> Lit(correlatedDoubleBound literal text)
+        | other -> other)
 
 let private pendingCorrelatedNumericWarningCheckpoint () =
     let pending =
@@ -1174,11 +1184,11 @@ let private flushCorrelatedNumericWarnings () =
             let pending =
                 warnings
                 |> Seq.choose (fun (KeyValue(expression, state)) ->
-                    match state with Pending text -> Some(expression, text) | Reported -> None)
+                    match state with Pending(target, text) -> Some(expression, target, text) | Reported -> None)
                 |> Seq.toArray
-            for expression, text in pending do
+            for expression, target, text in pending do
                 warnings.[expression] <- Reported
-                Diagnostics.numericConversion "DOUBLE" text
+                Diagnostics.numericConversion target text
 
 let private compileStatementRegex
     (expression: Expr)
@@ -5298,6 +5308,10 @@ let private isIntegerType typeId =
 
 let private isIntegerMetadata (metadata: ColumnMetadata) = isIntegerType metadata.TypeId
 
+let private isNumericResultMetadata (metadata: ColumnMetadata) =
+    isIntegerMetadata metadata || metadata.TypeId = TypeNewDecimal
+    || metadata.TypeId = TypeDouble || metadata.TypeId = TypeFloat
+
 /// Expression precision is independent of display width and ZEROFILL.
 let private storedIntegerWidth = function
     | TTinyInt unsigned -> Some(if unsigned then 3 else 4)
@@ -7202,6 +7216,9 @@ let private isTextColumn column =
         | TChar _ | TVarchar _ | TTinyText | TText | TMediumText | TLongText -> true
         | _ -> false)
 
+let private referencesColumn expression =
+    Expression.exists (function Col _ | QualifiedCol _ -> true | _ -> false) expression
+
 let private compareWithColumnDomain
     (ctx: EvalContext)
     (leftExpr: Expr) (leftColumn: ColumnDef option) left
@@ -7214,24 +7231,22 @@ let private compareWithColumnDomain
     | _ -> ()
     // MySQL keeps an integer column exact against a constant DOUBLE
     // expression, but compares it approximately with a row-derived DOUBLE.
-    let rowDependent expression =
-        Expression.exists (function Col _ | QualifiedCol _ -> true | _ -> false) expression
     match left, right with
     | VGeometry _, VString text ->
         Value.compare left (VBytes(Charset.encode (sourceCharset ctx rightExpr) text))
     | VString text, VGeometry _ ->
         Value.compare (VBytes(Charset.encode (sourceCharset ctx leftExpr) text)) right
     | VInt integer, VDouble bound
-        when isIntegerColumn leftColumn && rightColumn.IsNone && not (rowDependent rightExpr) ->
+        when isIntegerColumn leftColumn && rightColumn.IsNone && not (referencesColumn rightExpr) ->
         Value.compareIntegerToDouble (bigint integer) bound
     | VUInt integer, VDouble bound
-        when isIntegerColumn leftColumn && rightColumn.IsNone && not (rowDependent rightExpr) ->
+        when isIntegerColumn leftColumn && rightColumn.IsNone && not (referencesColumn rightExpr) ->
         Value.compareIntegerToDouble (bigint integer) bound
     | VDouble bound, VInt integer
-        when isIntegerColumn rightColumn && leftColumn.IsNone && not (rowDependent leftExpr) ->
+        when isIntegerColumn rightColumn && leftColumn.IsNone && not (referencesColumn leftExpr) ->
         -(Value.compareIntegerToDouble (bigint integer) bound)
     | VDouble bound, VUInt integer
-        when isIntegerColumn rightColumn && leftColumn.IsNone && not (rowDependent leftExpr) ->
+        when isIntegerColumn rightColumn && leftColumn.IsNone && not (referencesColumn leftExpr) ->
         -(Value.compareIntegerToDouble (bigint integer) bound)
     // A row-derived text column compares with a DECIMAL expression in the
     // approximate numeric domain. A quoted constant instead keeps MySQL's
@@ -7903,8 +7918,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                 evalNullLeftComparison ctx op left right
             | leftValue ->
                 eval right
-                |> Result.bind (comparisonResultWithNulls
-                    ctx left (tryColumnDefForExpr ctx left) leftValue right (tryColumnDefForExpr ctx right) op))
+                |> Result.bind (compareScalarOperands ctx op left leftValue right))
     | BinOp(op, a, b) ->
         // Value arithmetic has no error channel, so the closest expression
         // frame maps signed and unsigned domain exceptions to error 1690.
@@ -8008,7 +8022,12 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                         VNull
                     else
                         VInt 0L)))
+    | In(e, [ LiteralValue(VString _) as candidate ]) when ctx.Outer.IsSome && (tryComputedNumericOperand ctx e |> Option.isSome) ->
+        eval (BinOp(Eq, e, candidate))
     | (In(e, xs) as membershipExpression) ->
+        let xs =
+            if ctx.Outer.IsSome && isComputedNumericInList ctx e xs then normalizeCorrelatedInList xs
+            else xs
         eval e
         |> Result.bind (fun ve ->
             match ve with
@@ -8858,7 +8877,7 @@ and private trySourceFreeScalarSubquery (ctx: EvalContext) (select: SelectStmt) 
                 when not (scalarSubqueryMaterializes ctx.Registry select)
                     && ((fixedLiteralProjection projection
                           && Expression.exists (function Subquery _ -> true | _ -> false) condition)
-                         || Expression.exists (function Col _ | QualifiedCol _ -> true | _ -> false) projection) ->
+                         || referencesColumn projection) ->
                 let rec qualifiedExpression = function
                     | Lit _ | QualifiedCol _ -> true
                     | BinOp(_, left, right) -> qualifiedExpression left && qualifiedExpression right
@@ -9239,9 +9258,7 @@ and private tryScalarNumericAggregateMetadata (ctx: EvalContext) (select: Select
                 contextFactory ctx.Store ctx.Registry ctx.DbName (columnIndexOf columns) qualifiers (Some ctx) (probeRow columns)
                 |> joinOutputScope qualifiers select.From select.Joins
             metadataOfExpr inner projection)
-        |> Option.filter (fun metadata ->
-            isIntegerMetadata metadata || metadata.TypeId = TypeNewDecimal
-            || metadata.TypeId = TypeDouble || metadata.TypeId = TypeFloat)
+        |> Option.filter isNumericResultMetadata
         |> Option.map (fun metadata ->
             { metadata with Flags = BinaryFlag ||| (metadata.Flags &&& UnsignedFlag) })
     | _ -> None
@@ -10867,7 +10884,7 @@ and private tryCorrelatedAggregateBindingError (outer: EvalContext) (select: Sel
         when isAggregateFunctionName outer.Registry name ->
         match qualifiedArgument argument, source with
         | _, FromJoinGroup _ -> scopedBindingError ()
-        | _ when not select.Joins.IsEmpty && Expression.exists (function Col _ | QualifiedCol _ -> true | _ -> false) argument ->
+        | _ when not select.Joins.IsEmpty && referencesColumn argument ->
             scopedBindingError ()
         | Some(qualifier, columnName), FromTable tableRef
             when equalsIgnoreCase (tableRef.Alias |> Option.defaultValue tableRef.Table) qualifier ->
@@ -13447,6 +13464,48 @@ and private validateSkippedComparisonOperand context expression =
         validateUnevaluatedExpression allowAggregates context expression
         |> Result.bind (fun () -> validateNestedWidths expression)
 
+and private tryComputedNumericOperand context expression : ColumnMetadata option =
+    match expression with
+    | Cast _ | Neg _ | BinOp _ | FuncCall _ | Case _ when referencesColumn expression ->
+        metadataOfExpr context expression |> Option.filter isNumericResultMetadata
+    | _ -> None
+
+and private isComputedNumericInList context operand candidates =
+    match operand, candidates with
+    | (Col _ | QualifiedCol _), _ -> false
+    | _, _ :: _ :: _ ->
+        List.exists (function LiteralValue(VString _) -> true | _ -> false) candidates
+        && List.forall (function LiteralValue _ -> true | _ -> false) candidates
+        && (tryComputedNumericOperand context operand).IsSome
+    | _ -> false
+
+and private computedStringBound context operand literal text =
+    match tryComputedNumericOperand context operand with
+    | Some metadata when metadata.TypeId = TypeNewDecimal ->
+        // Value.compare reads the decimal prefix exactly, including values above 2^53.
+        if System.String.IsNullOrWhiteSpace text || (Value.coerceLeadingDouble text |> snd) then
+            recordCorrelatedNumericWarning literal "DECIMAL" text
+        VString text
+    | Some _ -> correlatedDoubleBound literal text
+    | None -> VString text
+
+/// A computed comparison converts its string literal on first use. NULL on
+/// the left can skip the conversion, and a metadata probe is not a use.
+and private compareScalarOperands context op left leftValue right rightValue =
+    let compare a b =
+        comparisonResultWithNulls context left (tryColumnDefForExpr context left) a
+            right (tryColumnDefForExpr context right) op b
+    match leftValue, rightValue with
+    | VString _, _ | _, VString _
+        when context.Outer.IsSome && not metadataProbe.Value && not (Diagnostics.isSuppressed ()) ->
+        match left, right with
+        | LiteralValue(VString text), _ ->
+            compare (computedStringBound context right left text) rightValue
+        | _, LiteralValue(VString text) when leftValue <> VNull ->
+            compare leftValue (computedStringBound context left right text)
+        | _ -> compare leftValue rightValue
+    | _ -> compare leftValue rightValue
+
 and private evalNullLeftComparison context operator left right =
     validateSkippedComparisonOperand context right
     |> Result.bind (fun () ->
@@ -13507,16 +13566,6 @@ and private prepareWhereMatches
         | TTinyInt _ | TSmallInt _ | TMediumInt _ | TInt _ -> integerBounds
         | _ -> false
 
-    let normalizeCorrelatedDoubleBound integerBounds (column: ColumnDef) expression bound =
-        match column.Type, bound with
-        | columnType, VString text when correlatedBounds && usesApproximateBound integerBounds columnType ->
-            let number, truncated = Value.coerceLeadingDouble text
-            if truncated && System.Double.IsFinite number then
-                recordCorrelatedNumericWarning expression text
-                VDouble number
-            else bound
-        | _ -> bound
-
     let directComparison eager integerBounds op columnExpression constantExpression columnOnLeft =
         match tryDirectColumnForExpr context columnExpression with
         | Some(index, column)
@@ -13529,7 +13578,11 @@ and private prepareWhereMatches
             let boundResult =
                 lazy (
                     evalExpr context constantExpression
-                    |> Result.map (normalizeCorrelatedDoubleBound integerBounds column constantExpression))
+                    |> Result.map (fun bound ->
+                        match bound with
+                        | VString text when correlatedBounds && usesApproximateBound integerBounds column.Type ->
+                            correlatedDoubleBound constantExpression text
+                        | _ -> bound))
             if eager then ignore boundResult.Value
             Some(fun (row: Value[]) ->
                 match boundResult.Value with
@@ -13563,19 +13616,13 @@ and private prepareWhereMatches
             |> Option.orElseWith (fun () -> directComparison eager integerBounds op right left false)
             |> Option.defaultWith (fun () -> evaluate expression)
         | In(value, candidates) when correlatedBounds ->
-            match tryDirectColumnForExpr context value with
-            | Some(_, column) ->
-                let normalized =
-                    candidates
-                    |> List.map (fun candidate ->
-                        match candidate with
-                        | LiteralValue(VString text) ->
-                            match normalizeCorrelatedDoubleBound integerBounds column candidate (VString text) with
-                            | VDouble number -> Lit(VDouble number)
-                            | _ -> candidate
-                        | _ -> candidate)
-                evaluate (In(value, normalized))
-            | None -> evaluate expression
+            // MySQL converts a constant IN list at setup, even on an empty scan.
+            let convert =
+                match tryDirectColumnForExpr context value with
+                | Some(_, column) -> usesApproximateBound integerBounds column.Type
+                | None -> isComputedNumericInList context value candidates
+            if convert then evaluate (In(value, normalizeCorrelatedInList candidates))
+            else evaluate expression
         | _ -> evaluate expression
 
     match where, elidedWhereTruth context where with
@@ -20843,7 +20890,7 @@ and private tryMaterializedCorrelatedLookup
                     (columnIndexOf columns) (singleQualifier qualifier columns) None
             let innerScope = subqueryScopeFromColumns columns [ qualifier, columns ]
             let rowLocalExpression expression =
-                Expression.exists (function Col _ | QualifiedCol _ -> true | _ -> false) expression
+                referencesColumn expression
                 && not (Expression.exists (function
                     | Exists _ | Subquery _ | InSubquery _ | QuantifiedComparison _
                     | MatchAgainst _ | WindowOver _ -> true
