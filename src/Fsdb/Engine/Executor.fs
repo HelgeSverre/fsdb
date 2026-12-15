@@ -7289,14 +7289,6 @@ let private canReorderNumericJoin (select: SelectStmt) (left: TableRef) (right: 
     && List.forall simpleProjection select.Projections
     && List.forall (function QualifiedCol _, _ -> true | _ -> false) select.OrderBy
 
-let private preferRightNumericJoin (left: Table) leftName (right: Table) rightName =
-    let indexed table name = Storage.tryEqualityIndexCoveredByColumns table [ name ] |> Option.isSome
-    let leftRows = left.RowsArray.Count
-    let rightRows = right.RowsArray.Count
-    indexed left leftName
-    && (if indexed right rightName then rightRows = 1 && leftRows > 1
-        else rightRows < leftRows || (rightRows = 1 && leftRows = 1))
-
 let private singleMatchOwner predicate =
     collectMatchAgainst predicate
     |> List.collect (function
@@ -7326,10 +7318,16 @@ let private planNumericJoinIn (physical: TableRef -> Table option) (select: Sele
 
             match predicate with
             | _ when select.StraightJoin || join.Kind = StraightJoin -> transfer leftKey
-            | NumericJoinIn(key, _) when isKey key && canReorderNumericJoin select leftRef rightRef ->
-                if preferRightNumericJoin left leftName right rightName then
+            | NumericJoinIn(key, candidates) when isKey key && canReorderNumericJoin select leftRef rightRef ->
+                let filter target = if matches key target then Some candidates.Length else None
+                let driveRight =
+                    QueryPlanner.preferRightNumericJoin
+                        (not select.OrderBy.IsEmpty)
+                        (left, leftName, filter leftKey)
+                        (right, rightName, filter rightKey)
+                if driveRight then
                     { (transfer rightKey) with From = Some join.Table; Joins = [ { join with Table = source } ] }
-                else select
+                else transfer leftKey
             | _ ->
                 match singleMatchOwner predicate with
                 | Some owner when owner = leftOwner -> transfer leftKey

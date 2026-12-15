@@ -22,6 +22,19 @@ let private queryFixture statements =
         session <- next
         result
 
+let private numericJoinTables =
+    [ "CREATE TABLE names(id INT PRIMARY KEY,k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,KEY(k))"
+      "CREATE TABLE labels(k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)"
+      "INSERT INTO names VALUES(1,'①'),(2,'1'),(3,'other')"
+      "INSERT INTO labels VALUES('1'),('a'),('b')" ]
+
+let private numericJoinSql fromClause owner =
+    $"SELECT d.id FROM {fromClause} ON o.k=d.k WHERE {owner}.k IN (1,NULL)"
+
+let private expectIds expected sql result =
+    let rows = expected |> List.map (fun id -> [ Some(string id) ])
+    Expect.equal result (ResultSet([ "id" ], rows)) sql
+
 let private checkScalarAggregate session sql expectedRows expectedMetadata =
     let shapes (columns: ColumnMetadata list) =
         columns |> List.map (fun column -> column.TypeId, column.ColumnLength, column.Decimals, column.Flags)
@@ -1858,6 +1871,33 @@ let tests =
               match run "SELECT a.id FROM a LEFT JOIN (b JOIN c ON c.id=a.id) ON a.id=b.id" with
               | Err(1054, _) -> ()
               | other -> failtestf "inner ON cannot see outer left source: %A" other
+
+          testCase "multi-value numeric IN accounts for sort work and analyzed index density"
+          <| fun _ ->
+              let run = queryFixture numericJoinTables
+              let check expected sql = run sql |> expectIds expected sql
+              let execute sql = TestSupport.Sql.expectOk (run sql) sql
+              let sources = [ "names d JOIN labels o"; "labels o JOIN names d" ]
+
+              for source in sources do
+                  let sql = numericJoinSql source "d"
+                  check [ 2 ] sql
+                  check [ 1; 2 ] (sql + " ORDER BY d.id")
+                  check [ 2; 1 ] (sql + " ORDER BY d.id DESC")
+
+              execute "ANALYZE TABLE labels"
+              check [ 1; 2 ] (numericJoinSql sources.Head "d" + " ORDER BY d.id")
+              execute "ANALYZE TABLE names"
+              for source in sources do
+                  check [ 2 ] (numericJoinSql source "d" + " ORDER BY d.id")
+                  check [ 1; 2 ] (numericJoinSql source "o" + " ORDER BY d.id")
+
+          testCase "multi-value numeric IN can move to the written left source"
+          <| fun _ ->
+              let run = queryFixture (numericJoinTables @ [ "DROP INDEX k ON names"; "CREATE INDEX k ON labels(k)" ])
+              for source in [ "names d JOIN labels o"; "labels o JOIN names d" ] do
+                  let sql = numericJoinSql source "o" + " ORDER BY d.id"
+                  run sql |> expectIds [ 2 ] sql
 
           testCase "grouped full-text joins with LIMIT retain source scope"
           <| fun _ ->

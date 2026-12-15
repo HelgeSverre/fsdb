@@ -100,3 +100,60 @@ let chooseJoinForCandidateRows leftRows rightRows candidateRows =
 let chooseJoin leftRows rightRows distinctRightKeys =
     let candidatesPerProbe = estimateUniformEqualityCandidates rightRows distinctRightKeys 1
     chooseJoinForCandidateRows leftRows rightRows (int64 (max 0 leftRows) * int64 candidatesPerProbe)
+
+/// MySQL costs the written IN predicate before attaching it to the
+/// driving key. Keep fractional estimates through the sort comparison.
+type private JoinInput =
+    { Rows: float
+      Filtered: float
+      RowsPerProbe: float option }
+
+let private numericJoinInput (table: Storage.Table, column, candidates) =
+    let rows = float table.RowsArray.Count
+    let filtered =
+        match candidates with
+        | None -> rows
+        | Some count ->
+            // Each constant selects at least one row or 10%, capped at half the table.
+            let estimate = float count * max 1.0 (0.1 * rows)
+            min rows (max 1.0 (min (0.5 * rows) estimate))
+    let rowsPerProbe =
+        Storage.tryEqualityIndexCoveredByColumns table [ column ]
+        |> Option.map (fun index ->
+            if index.Unique then 1.0
+            else
+                table.Statistics
+                |> Option.bind (fun stats ->
+                    Map.tryFind index.Name stats.IndexCardinality
+                    |> Option.bind List.tryHead
+                    |> Option.map (fun distinct -> float stats.RowEstimate / float (max 1 distinct)))
+                |> Option.defaultValue 1.0
+                |> max 1.0)
+    { Rows = rows; Filtered = filtered; RowsPerProbe = rowsPerProbe }
+
+let private numericJoinCost ordered first second =
+    // The small-table trace charges one page per scan or probe, one
+    // evaluation per candidate pair and one sort unit per output row.
+    let page = 0.25
+    let evaluation = 0.1
+    let access, output =
+        match second.RowsPerProbe with
+        | Some density -> page * first.Filtered, first.Filtered * density
+        | None -> page + evaluation * (second.Rows - second.Filtered), first.Filtered * second.Filtered
+    let scan = page + evaluation * first.Rows
+    let sort = if ordered then output else 0.0
+    scan + access + evaluation * output + sort, second.RowsPerProbe.IsNone, second.RowsPerProbe, first.Filtered
+
+let internal preferRightNumericJoin ordered left right =
+    let left = numericJoinInput left
+    let right = numericJoinInput right
+    // MySQL explores an unindexed source first, then the smaller scan.
+    // A cheaper prefix that yields at most one whole row can prune its rival.
+    let priority input = input.RowsPerProbe.IsSome, input.Rows
+    let dominates first second =
+        first.Rows <= second.Rows && first.Filtered <= second.Filtered
+        && (first.RowsPerProbe.IsNone || first.Filtered < 2.0)
+    let rightFirst = priority right < priority left
+    if rightFirst && dominates right left then true
+    elif not rightFirst && dominates left right then false
+    else numericJoinCost ordered right left < numericJoinCost ordered left right
