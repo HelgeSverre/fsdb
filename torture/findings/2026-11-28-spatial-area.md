@@ -277,6 +277,11 @@ operand orders for both input pairs. Fsdb accepts that same WKB. Fsdb
 also accepts MySQL's WKB in one order for each pair. The near-tangent
 lobes in the SQL fixture reproduce one of these pairs.
 
+The [rounded contact audit](2026-12-15-geographic-rounded-contacts.md)
+isolates the validator by replaying identical MySQL WKB in both engines.
+It covers the updated contact rules and the remaining discrepancies.
+The choice of which rings to include in a symmetric difference is separate.
+
 ### Linux rounding in directed differences
 
 Directed geographic polygon differences on ARM64 and x64 Linux now use

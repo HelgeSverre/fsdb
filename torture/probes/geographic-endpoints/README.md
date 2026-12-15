@@ -36,10 +36,15 @@ Run `uv run python check.py --polygons` for the polygon-validity parity
 assertion. It covers holes, multipart shapes, collections, independently
 reversed rings, contact cycles, boundary-only vertices, antimeridian and polar
 configurations, and global shapes with seed 9176. It also rechecks the two
-recorded global component relations. The mode requires parity; any mismatch
-exits nonzero. Its JSON records all fixed-fixture oracle results, the total
-disagreement count, error counts, and the first 20 examples.
-The verdict checks the complete corpus, rather than the truncated examples.
+recorded global component relations. The [rounded contact cases](../../findings/2026-12-15-geographic-rounded-contacts.md)
+vary the separation of the tips, the direction of a short edge, winding,
+and component order. For the overlay fixtures, MySQL generates the symmetric
+difference in both operand orders. Both engines read the same WKB and run
+`ST_IsValid`, so the comparison isolates the validators.
+
+Any mismatch in the full corpus exits nonzero. The JSON includes all fixed
+fixture results, the total disagreement count, error counts, and the first
+20 examples with their WKT or hexadecimal WKB.
 Use `--polygon-seed 9177` for an independent global sample or
 `--polygon-srid 4258` / `--polygon-srid 4267` for GRS 1980 / Clarke 1866.
 
