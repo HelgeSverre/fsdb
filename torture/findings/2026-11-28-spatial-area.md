@@ -271,16 +271,17 @@ represents near-endpoint positions as vertices. A turn fraction can place
 a contact just before or after that vertex and change which source
 coordinates the walk emits. Copying intermediate vertices by source arc
 restored the rounded areas of four other multipolygons. Exchanging the
-two engines' WKB for the remaining validity losses isolates a separate
-`ST_IsValid` divergence. MySQL rejects the prototype's WKB in both
-operand orders for both input pairs. Fsdb accepts that same WKB. Fsdb
-also accepts MySQL's WKB in one order for each pair. The near-tangent
-lobes in the SQL fixture reproduce one of these pairs.
+two engines' WKB for the remaining validity losses isolated a separate
+`ST_IsValid` divergence. MySQL rejected the prototype's WKB in both
+operand orders for both input pairs. In that experiment, Fsdb accepted
+that same WKB. It also accepted MySQL's WKB in one order for each pair.
+The near-tangent lobes in the SQL fixture reproduce one of these pairs.
 
 The [rounded contact audit](2026-12-15-geographic-rounded-contacts.md)
-isolates the validator by replaying identical MySQL WKB in both engines.
-It covers the updated contact rules and the remaining discrepancies.
-The choice of which rings to include in a symmetric difference is separate.
+replays identical MySQL WKB in both engines. For the near-tangent lobes,
+Fsdb now matches MySQL's `0` in both operand orders on macOS ARM64,
+Linux ARM64, and Linux x64. This check leaves the choice of rings in
+`ST_SymDifference` to MySQL.
 
 ### Linux rounding in directed differences
 
