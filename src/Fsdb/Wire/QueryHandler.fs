@@ -4103,10 +4103,9 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
         let lastInsertId, lastGeneratedId, result, columnMetadata, calculatedFoundRows =
             try
                 DynamicScope.withThreadValue storedFunctionSession (Some session) (fun () ->
-                    Executor.withCommittedStatementStore session.Store (fun () ->
-                        let strictConversion = store.ExecutionSettings.SqlMode.Strict && isDataChangeStatement stmt && not (ignoresDataChangeErrors stmt)
-                        Diagnostics.withStrictNumericConversion strictConversion (fun () ->
-                            Diagnostics.withDivisionByZeroPolicy (divisionByZeroPolicy store stmt) evaluateWithLockingView)))
+                    let strictConversion = store.ExecutionSettings.SqlMode.Strict && isDataChangeStatement stmt && not (ignoresDataChangeErrors stmt)
+                    Diagnostics.withStrictNumericConversion strictConversion (fun () ->
+                        Diagnostics.withDivisionByZeroPolicy (divisionByZeroPolicy store stmt) evaluateWithLockingView))
             finally
                 if startedDynamicWriteRebase then
                     dynamicWriteBase <- Storage.finishDynamicWriteRebase store
@@ -4300,8 +4299,9 @@ let private executeParsedCoreWith lockBoundary readOverlay (session: Session) (s
                     (accountOf session)
                     session.ActiveRoles
                     (fun () ->
-                        Limits.withLockWaitTimeout (lockWaitTimeout session)
-                            (fun () -> executeParsedStatement readOverlay accesses session stmt)))
+                        Limits.withLockWaitTimeout (lockWaitTimeout session) (fun () ->
+                            Executor.withCommittedStatementStore session.Store stmt (fun () ->
+                                executeParsedStatement readOverlay accesses session stmt))))
 
         let executed, result =
             match lockBoundary with
@@ -4407,9 +4407,10 @@ type private AutocommitExecution =
 let private autocommitExecution (session: Session) dbName statement =
     match directAutocommitTarget statement with
     | Some table ->
-        let mayRunNestedWrites =
+        let needsTrackedStatement =
             Expression.statementExists
                 (function
+                | MatchAgainst _
                 | Exists _
                 | Subquery _
                 | InSubquery _
@@ -4423,7 +4424,7 @@ let private autocommitExecution (session: Session) dbName statement =
         let store = Session.currentStore session
         match Storage.tableSnapshot store database table with
         | Error _ -> TrackStatement
-        | Ok _ when mayRunNestedWrites -> TrackStatement
+        | Ok _ when needsTrackedStatement -> TrackStatement
         | Ok target ->
             match statement with
             | Insert(_, _, _, _ :: _, _) -> TrackStatement

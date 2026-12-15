@@ -1305,7 +1305,11 @@ let private observedTriggerWrites = System.Threading.AsyncLocal<(Value[] * HashS
 let private viewCheckScope = System.Threading.AsyncLocal<ViewCheckScope option>()
 let private lockingReadRows = System.Threading.AsyncLocal<Map<string, Set<RowId>>>()
 let private suppressReadRowLocks = new System.Threading.ThreadLocal<bool>()
-let private committedStatementStore = System.Threading.AsyncLocal<Store option>()
+type private CommittedStatement =
+    { Live: Store
+      SearchCatalog: Catalog option }
+
+let private committedStatement = System.Threading.AsyncLocal<CommittedStatement option>()
 let private lockingReadStore = System.Threading.AsyncLocal<(Store option * (unit -> Store)) option>()
 let private insertSourcePrimaryRead =
     System.Threading.AsyncLocal<(Store -> Registry -> string -> SelectStmt -> (Store * SelectStmt) option) option>()
@@ -1772,10 +1776,17 @@ let private temporaryMutationScopeFor (store: Store) =
     temporaryMutationScope.Value
     |> Option.filter (fun scope -> obj.ReferenceEquals(scope.Overlay.Databases, store.Databases))
 
-let internal withCommittedStatementStore store body =
+let internal withCommittedStatementStore store statement body =
     // Keep the shared root visible when the statement uses a private catalog.
     let committed = temporaryMutationScopeFor store |> Option.map _.Committed |> Option.defaultValue store
-    DynamicScope.withValue committedStatementStore (Some committed) body
+    // A locking write can refresh rows after a wait. Its MATCH postings still
+    // belong to the documents visible when the search began.
+    let searchCatalog =
+        match statement with
+        | Update _ | Delete _ when Expression.statementExists (function MatchAgainst _ -> true | _ -> false) statement ->
+            Some committed.Catalog
+        | _ -> None
+    DynamicScope.withValue committedStatement (Some { Live = committed; SearchCatalog = searchCatalog }) body
 
 let private permanentMutationPublisher store =
     temporaryMutationScopeFor store |> Option.map _.Publish
@@ -27615,12 +27626,16 @@ and private fullTextScoresForTable
     (matchNodes: Expr list)
     =
     let scoringTable, visibleIds =
-        match committedStatementStore.Value with
+        match committedStatement.Value with
         | None -> table, None
-        | Some store ->
-            match tableSnapshot store dbName table.OriginalName with
-            | Ok committed when obj.ReferenceEquals(table.FullTextIndexes, committed.FullTextIndexes) -> committed, None
-            | Ok committed ->
+        | Some statement ->
+            let indexed =
+                match statement.SearchCatalog with
+                | Some catalog -> InformationSchema.findTable catalog dbName table.OriginalName |> Result.toOption
+                | None -> tableSnapshot statement.Live dbName table.OriginalName |> Result.toOption
+            match indexed with
+            | Some committed when obj.ReferenceEquals(table.FullTextIndexes, committed.FullTextIndexes) -> committed, None
+            | Some committed ->
                 let visible =
                     table.RowsArray.Indexed
                     |> Seq.choose (fun (rowId, _) ->
@@ -27633,7 +27648,7 @@ and private fullTextScoresForTable
                         if unchanged then Some rowId else None)
                     |> Set.ofSeq
                 committed, Some visible
-            | Error _ -> table, Some Set.empty
+            | None -> table, Some Set.empty
 
     let indexColumns =
         table.Indexes
@@ -35974,8 +35989,8 @@ let rec private executeAsWithViewSources
         let callsCustomFunction = updateCallsCustomFunction registry statement
         // A live update can refresh a key on the shared root without a transaction rebase.
         let canWaitInPlace =
-            committedStatementStore.Value
-            |> Option.exists (fun committed -> obj.ReferenceEquals(committed.CatalogPublication, runStore.CatalogPublication))
+            committedStatement.Value
+            |> Option.exists (fun statement -> obj.ReferenceEquals(statement.Live.CatalogPublication, runStore.CatalogPublication))
         let write candidates predicate updater =
             Storage.withPermissiveIndexExpressions ignoreErrors (fun () ->
                 updateRowsWithAssignmentsById canWaitInPlace runStore db table candidates predicate assignedColumns ignoreErrors updater)
