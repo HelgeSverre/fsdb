@@ -218,16 +218,19 @@ let private outerJoinBounds =
             TestSupport.Sql.expectOk (execute sql) sql
 
         let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
-        let matches = [ for id in 42..100..942 -> [ Some "42"; Some(string id); Some "0.009392" ] ]
+        let hit owner id = [ Some(string owner); Some(string id); Some "0.009392" ]
+        let matches = [ for id in 42..100..942 -> hit 42 id ]
         let unmatched id = [ Some id; None; Some "0" ]
         let projected = matches @ [ unmatched "999"; unmatched "1000" ]
-        let check source filter expected =
+        let verify source filter expected =
             calls <- 0
             let sql = $"SELECT r.id,d.id,ROUND({score},6) FROM {source} WHERE {filter} ORDER BY r.id,d.id"
             match execute sql with
             | ResultSet(_, rows) -> Expect.equal rows expected sql
             | other -> failtestf "%s returned %A" sql other
-            Expect.isLessThan calls 30 sql
+        let check source filter expected =
+            verify source filter expected
+            Expect.isLessThan calls 30 (source + " WHERE " + filter)
 
         let selected = "r.id IN(42,999,1000)"
         let chain = "roots r LEFT JOIN owners o ON o.id=r.id LEFT JOIN cjk_docs d ON d.owner_id=o.id"
@@ -245,6 +248,27 @@ let private outerJoinBounds =
               selected (matches @ [ unmatched "999" ])
         check "roots r LEFT JOIN owners o ON o.id=r.id AND r.id=42 LEFT JOIN cjk_docs d ON d.owner_id=o.id"
               "r.id BETWEEN 42 AND 43" (matches @ [ unmatched "43" ])
+
+        let withFallback = [ hit 42 42; hit 42 43 ] @ [ for id in 142..100..942 -> hit 42 id ] @ [ hit 999 43 ]
+        let allRoots = withFallback @ [ hit 1000 43 ]
+        let either = "d.owner_id=o.id OR d.id=43"
+        let direct = chain + " OR d.id=43"
+        let inner = "roots r JOIN owners o ON o.id=r.id CROSS JOIN cjk_docs d"
+        let grouped = $"roots r LEFT JOIN (owners o LEFT JOIN cjk_docs d ON {either}) ON o.id=r.id"
+        let reversed = $"cjk_docs d RIGHT JOIN owners o ON ({either}) RIGHT JOIN roots r ON r.id=o.id"
+        for bound in [ selected; "(r.id=42 OR r.id=999 OR r.id=1000)" ] do
+            check direct bound allRoots
+            check direct (bound + " AND " + score) allRoots
+            check inner $"({either}) AND {bound}" withFallback
+            for source in [ grouped; reversed ] do
+                check source bound (withFallback @ [ unmatched "1000" ])
+                check source (bound + " AND " + score) withFallback
+
+        check direct "r.id=43" [ for id in 43..100..943 -> hit 43 id ]
+        check chain "r.id=42 AND (d.id=43 OR d.id IS NULL)" []
+        verify (chain + " OR d.id+1=44") selected allRoots
+        let manyChoices = [ for id in 1..70 -> $"r.id={id}" ] @ [ "r.id=999" ] |> String.concat " OR "
+        verify chain $"({manyChoices}) AND r.id<>43" (matches @ [ unmatched "999" ])
 
 let tests =
     testList

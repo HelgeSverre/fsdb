@@ -6497,10 +6497,11 @@ let private hasFalseLiteralConjunct canSkipComparedDivision whereExpr =
 let private hasTrueLiteralDisjunct canSkipComparedDivision whereExpr =
     hasDecisiveLiteralBranch disjuncts true canSkipComparedDivision whereExpr
 
-let private combineConjuncts =
-    function
+let private combinePredicates op = function
     | [] -> None
-    | first :: rest -> rest |> List.fold (fun combined expression -> BinOp(And, combined, expression)) first |> Some
+    | first :: rest -> rest |> List.fold (fun combined expression -> BinOp(op, combined, expression)) first |> Some
+
+let private combineConjuncts = combinePredicates And
 
 let private canPushIntoSource (qualifier: string) =
     let rec eligible =
@@ -6545,10 +6546,30 @@ let private compatibleEqualityColumns (left: ColumnDef) (right: ColumnDef) =
 
     left.Type = right.Type && sameTextDomain
 
+// Each alternative keeps its own equality graph and optional join owners.
+// Limit the product of independent ORs. An unsupported or over-budget OR
+// contributes no bounds, but other conjuncts can still restrict the search.
+let private extendFullTextConstraints owners constraintFor paths predicate =
+    let maxAlternatives = 64
+    let rec extend paths = function
+        | BinOp(And, left, right) ->
+            match extend paths left with
+            | None -> extend paths right
+            | Some bounded -> extend bounded right |> Option.orElse (Some bounded)
+        | BinOp(Or, left, right) ->
+            match extend paths left, extend paths right with
+            | Some a, Some b when List.length a + List.length b <= maxAlternatives -> Some(a @ b)
+            | _ -> None
+        | term ->
+            constraintFor term
+            |> Option.map (fun bound -> paths |> List.map (fun path -> (owners, bound) :: path))
+
+    extend paths predicate |> Option.defaultValue paths
+
 // A real document implies that every join on its optional side matched.
 // Ordinary equality and literal comparisons also require both operands to
 // be present. Only follow those implications, never an optional sibling.
-let private requiredFullTextConstraints qualifier groups =
+let private requiredFullTextConstraints qualifier path =
     let require sources = function
         | JoinKeyEquality((left, _), (right, _)) -> sources |> Set.add left |> Set.add right
         | JoinKeyBound((owner, _), _, _) -> Set.add owner sources
@@ -6559,13 +6580,13 @@ let private requiredFullTextConstraints qualifier groups =
         match active with
         | [] -> constraints
         | _ ->
-            let added = List.collect snd active
+            let added = List.map snd active
             collect (List.fold require required added) remaining (added @ constraints)
 
-    collect (Set.singleton qualifier) groups []
+    collect (Set.singleton qualifier) path []
 
-let private inferredFullTextBounds qualifier groups =
-    let constraints = requiredFullTextConstraints qualifier groups
+let private inferredFullTextBounds qualifier path =
+    let constraints = requiredFullTextConstraints qualifier path
     let edges =
         constraints
         |> List.collect (function
@@ -6664,16 +6685,17 @@ let private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins
                 | _ -> None
             | _ -> None
 
-    let groups =
-        if not eligible then []
+    let paths =
+        if not eligible then [ [] ]
         else
-            let required = optionalConjuncts whereExpression |> List.choose (constraintFor completeScope)
-            let conditions =
-                scopedJoins
-                |> List.map (fun (visible, optional, join) ->
-                    let owners = if Set.isEmpty optional then visible else optional
-                    owners, conjuncts join.On |> List.choose (constraintFor visible))
-            (completeScope, required) :: conditions
+            let initial =
+                match whereExpression with
+                | None -> [ [] ]
+                | Some predicate -> extendFullTextConstraints completeScope (constraintFor completeScope) [ [] ] predicate
+            scopedJoins
+            |> List.fold (fun paths (visible, optional, join) ->
+                let owners = if Set.isEmpty optional then visible else optional
+                extendFullTextConstraints owners (constraintFor visible) paths join.On) initial
 
     let boundsFor qualifier =
         // A local ON filter of an enclosing join must not manufacture an
@@ -6687,7 +6709,12 @@ let private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins
                     |> List.filter (fun predicate ->
                         canPushIntoSource qualifier predicate
                         && (optional.Count = 1 || predicateRejectsNullRows qualifier predicate)))
-        local @ inferredFullTextBounds qualifier groups
+        let inferred =
+            paths
+            |> List.map (inferredFullTextBounds qualifier >> List.distinct >> combineConjuncts)
+            |> tryAllSome
+            |> Option.bind (List.distinct >> combinePredicates Or)
+        local @ Option.toList inferred
 
     let nullable = scopedJoins |> Seq.map (fun (_, optional, _) -> optional) |> Set.unionMany
     nullable, boundsFor
@@ -28201,13 +28228,10 @@ and private runFullTextSelect
 
                                     rows :> (RowId * Value[]) seq
                                 | None ->
-                                    match source.Item with
-                                    | FromTable tableRef
-                                        when select.Locking.IsEmpty
-                                             && (select.Joins.IsEmpty || Set.contains qualifier nullableSources) ->
-                                        physicalCandidates
-                                        |> Option.map (snd >> Seq.ofList)
-                                        |> Option.defaultWith (fun () -> source.Table.RowsArray.Indexed)
+                                    // A preserved row can survive an outer join even if no document matches.
+                                    match physicalCandidates with
+                                    | Some(_, rows) when nullableSources.IsEmpty || Set.contains qualifier nullableSources ->
+                                        Seq.ofList rows
                                     | _ -> source.Table.RowsArray.Indexed
 
                             let columns = source.Table.Columns @ (synthetic |> List.map (fun (_, name) -> syntheticColumn name (TDouble false) false))
