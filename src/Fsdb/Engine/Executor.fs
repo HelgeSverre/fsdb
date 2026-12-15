@@ -3846,6 +3846,15 @@ let private collectMatchAgainst (expr: Expr) : Expr list =
         expr
     |> List.rev
 
+let private selectMatchNodes (select: SelectStmt) =
+    (select.Projections |> List.collect (_.Expression >> collectMatchAgainst))
+    @ (select.Where |> Option.map collectMatchAgainst |> Option.defaultValue [])
+    @ (select.Having |> Option.map collectMatchAgainst |> Option.defaultValue [])
+    @ (select.OrderBy |> List.collect (fst >> collectMatchAgainst))
+    @ (select.GroupBy |> List.collect collectMatchAgainst)
+    @ (select.Joins |> List.collect (Join.conditions >> List.collect collectMatchAgainst))
+    |> List.distinct
+
 /// Bare column names outside window expressions, including MATCH columns.
 let private collectColRefs (expr: Expr) : string list =
     Expression.fold
@@ -11528,6 +11537,51 @@ and private validateTableIndexHints (tableRef: TableRef) (table: Table) : Result
 
     validateIndexHintNames tableRef (tableRef.Alias |> Option.defaultValue table.OriginalName) known
 
+/// Stored definitions run with their own catalog, grants and CTE scope.
+and private readStoredView (store: Store) registry (view: StoredView) resolve =
+    let key = view.Schema.ToLowerInvariant(), view.Name.ToLowerInvariant()
+    let stack = currentViewStack ()
+    if Set.contains key stack then
+        Error(Err(1462, sprintf "View's SELECT contains a recursive reference to view '%s'" view.Name))
+    elif stack.Count >= Limits.maxViewMetadataNesting then
+        Error(Err(1436, "Thread stack overrun while expanding stored views"))
+    else
+        let viewStore = storeForStoredView store
+        let read statement body =
+            registryForView viewStore registry view statement
+            |> Result.mapError Err
+            |> Result.bind (fun authorized ->
+                withFunctionDatabase (Some view.Schema) (fun () -> resolve viewStore authorized body)
+                |> Result.mapError (function
+                    | Err(1054, _) | Err(1146, _) | Err(1305, _) | Err(1356, _) ->
+                        Err(invalidViewError view.Schema view.Name)
+                    | error -> error))
+
+        DynamicScope.withValue viewStack (Set.add key stack) (fun () ->
+            withoutCteScope (fun () ->
+                match parseStoredViewStatement view with
+                | Ok(Select select as statement) -> read statement (PlainSelect select)
+                | Ok(Union(first, rest, orderBy, limit, offset) as statement) ->
+                    read statement (UnionSelect(first, rest, orderBy, limit, offset))
+                | _ -> Error(Err(1356, sprintf "View '%s.%s' references invalid table(s) or column(s)" view.Schema view.Name))))
+
+and private resolveStoredView store registry (view: StoredView) =
+    let effectiveAccount = registryAccount registry |> Option.map Auth.formatAccount |> Option.defaultValue ""
+    let cacheKey = view.Schema.ToLowerInvariant(), view.Name.ToLowerInvariant(), effectiveAccount.ToLowerInvariant()
+    let memo = (currentStatementMemo ()).Views
+
+    match memo.TryGetValue cacheKey with
+    | true, cached -> cached
+    | _ ->
+        let materialization =
+            if equalsIgnoreCase view.Algorithm "TEMPTABLE" then ForceMaterialization
+            else AllowMerge
+        let resolved =
+            readStoredView store registry view (fun viewStore authorized body ->
+                resolveRelationBodyWithOutput MergedRelationValues viewStore authorized view.Schema view.Columns materialization body None)
+        if not (isNull (box memo)) then memo.[cacheKey] <- resolved
+        resolved
+
 /// Resolves one `TableRef` (a real table, or `information_schema`'s virtual
 /// one) to its columns and rows — the one place both the base `FROM` and
 /// every `JOIN` target resolve through, so there's exactly one
@@ -11588,55 +11642,7 @@ and private resolveTableRef
         Ok(vt.Columns, if planningProbe.Value then [] else vt.Rows())
     else
         match tryStoredView store tableDb tableRef.Table with
-        | Some view ->
-            let viewStore = storeForStoredView store
-            let effectiveAccount = registryAccount registry |> Option.map Auth.formatAccount |> Option.defaultValue ""
-            let stackKey = view.Schema.ToLowerInvariant(), view.Name.ToLowerInvariant()
-            let cacheKey = fst stackKey, snd stackKey, effectiveAccount.ToLowerInvariant()
-            let stack = currentViewStack ()
-            let memo = (currentStatementMemo ()).Views
-
-            match memo.TryGetValue cacheKey with
-            | true, cached -> cached
-            | _ when Set.contains stackKey stack ->
-                Error(Err(1462, sprintf "View's SELECT contains a recursive reference to view '%s'" view.Name))
-            | _ when stack.Count >= Limits.maxViewMetadataNesting ->
-                Error(Err(1436, "Thread stack overrun while expanding stored views"))
-            | _ ->
-                let savedCtes = currentCteScope ()
-
-                try
-                    viewStack.Value <- Set.add stackKey stack
-                    cteScope.Value <- Map.empty
-
-                    let resolve viewRegistry body =
-                        let materialization =
-                            if equalsIgnoreCase view.Algorithm "TEMPTABLE" then ForceMaterialization
-                            else AllowMerge
-                        withFunctionDatabase (Some view.Schema) (fun () ->
-                            resolveRelationBodyWithOutput MergedRelationValues viewStore viewRegistry view.Schema view.Columns materialization body None)
-                        |> Result.mapError (function
-                            | Err(1054, _) | Err(1146, _) | Err(1305, _) | Err(1356, _) ->
-                                Err(invalidViewError view.Schema view.Name)
-                            | result -> result)
-
-                    let resolved =
-                        match parseStoredViewStatement view with
-                        | Result.Ok((Select select) as statement) ->
-                            match registryForView viewStore registry view statement with
-                            | Result.Error(code, message) -> Error(Err(code, message))
-                            | Result.Ok viewRegistry -> resolve viewRegistry (PlainSelect select)
-                        | Result.Ok((Union(first, rest, orderBy, limit, offset)) as statement) ->
-                            match registryForView viewStore registry view statement with
-                            | Result.Error(code, message) -> Error(Err(code, message))
-                            | Result.Ok viewRegistry -> resolve viewRegistry (UnionSelect(first, rest, orderBy, limit, offset))
-                        | _ -> Error(Err(1356, sprintf "View '%s.%s' references invalid table(s) or column(s)" view.Schema view.Name))
-
-                    if not (isNull (box memo)) then memo.[cacheKey] <- resolved
-                    resolved
-                finally
-                    viewStack.Value <- stack
-                    cteScope.Value <- savedCtes
+        | Some view -> resolveStoredView store registry view
         | None ->
             if planningProbe.Value then
                 tableSnapshot store tableDb tableRef.Table
@@ -17823,14 +17829,7 @@ and private runUnlockedSelectStmt
     let select, costedFilterOwner = chooseNumericJoinBase store dbName select
     let select = transferNumericJoinIn store dbName costedFilterOwner select
     let select, preferredBaseRows = reorderNullRejectedLeftJoin store registry dbName select
-    let matchNodes =
-        (select.Projections |> List.collect (_.Expression >> collectMatchAgainst))
-        @ (select.Where |> Option.map collectMatchAgainst |> Option.defaultValue [])
-        @ (select.Having |> Option.map collectMatchAgainst |> Option.defaultValue [])
-        @ (select.OrderBy |> List.collect (fst >> collectMatchAgainst))
-        @ (select.GroupBy |> List.collect collectMatchAgainst)
-        @ (select.Joins |> List.collect (Join.conditions >> List.collect collectMatchAgainst))
-        |> List.distinct
+    let matchNodes = selectMatchNodes select
 
     match select.From with
     | Some source when matchNodes.IsEmpty && (FromItem.tryLateralRightJoin source select.Joins).IsSome ->
