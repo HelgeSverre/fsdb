@@ -1002,6 +1002,38 @@ let tests =
                             "decimal and string outer keys compare numerically, row by row"
                     | other -> failtestf "expected coerced correlated counts, got %A" other ]
 
+          testCase "joined aggregates reuse exact results per correlated key"
+          <| fun _ ->
+              let store = newStore ()
+              let execute = runDefault store
+              for sql in
+                  [ "CREATE TABLE owners(id INT PRIMARY KEY, tenant INT, tag VARCHAR(12) COLLATE utf8mb4_unicode_ci)"
+                    "CREATE TABLE charges(id INT PRIMARY KEY,tenant INT,tag VARCHAR(12) COLLATE utf8mb4_unicode_ci,amount DECIMAL(10,2),units INT,sku INT)"
+                    "CREATE TABLE prices(id INT PRIMARY KEY,sku INT,price INT,active INT)"
+                    "INSERT INTO owners VALUES(1,1,'École'),(2,1,'ecole '),(3,1,NULL),(4,2,'上海'),(5,NULL,'École'),(6,2,'empty'),(7,1,'nulls'),(8,3,'orphan')"
+                    "INSERT INTO charges VALUES(11,1,'ecole',4.50,2,1),(12,1,'ÉCOLE ',2.25,3,2),(13,1,'école',NULL,NULL,3),(14,1,NULL,-1.25,7,2),(15,2,'上海',10.00,4,1),(16,NULL,'ecole',3.50,1,2),(17,1,'nulls',NULL,NULL,2),(18,3,'orphan',6.25,6,4),(19,2,'上海',-2.50,2,2)"
+                    "INSERT INTO prices VALUES(1,1,5,1),(2,1,6,1),(3,2,4,1),(4,3,2,0)" ] do
+                  TestSupport.Sql.expectOk (execute sql) sql
+
+              let source = "charges c JOIN prices p ON c.sku=p.sku AND c.tenant=o.tenant WHERE c.tag<=>o.tag AND p.active=1"
+              let extra = [ 100 .. 299 ] |> List.map (sprintf "(%d,1,'ecole')") |> String.concat ","
+              TestSupport.Sql.expectOk (execute ("INSERT INTO owners VALUES" + extra)) "repeated outer keys"
+              for aggregate, first, third, fourth, seventh, absent in
+                  [ "SUM(c.amount)", "11.25", Some "-1.25", "17.50", None, None
+                    "AVG(DISTINCT c.amount)", "3.375000", Some "-1.250000", "3.750000", None, None
+                    "MIN(units)", "2", Some "7", "2", None, None
+                    "MAX(p.price)", "6", Some "4", "6", Some "4", None
+                    "COUNT(DISTINCT c.units)", "2", Some "1", "2", Some "0", Some "0"
+                    "SUM(c.units*p.price)", "34", Some "28", "52", None, None
+                    "SUM(IF(p.price>4,c.units,NULL))", "4", None, "8", None, None ] do
+                  let sql = $"SELECT (SELECT {aggregate} FROM {source}) AS a FROM owners o ORDER BY o.id"
+                  let result, examined = withExaminedRows (fun () -> execute sql)
+                  let expected =
+                      [ Some first; Some first; third; Some fourth; absent; absent; seventh; absent ]
+                      @ List.replicate 200 (Some first)
+                  Expect.equal result (ResultSet([ "a" ], List.map List.singleton expected)) aggregate
+                  Expect.isLessThan examined 350L (aggregate + " groups the inner rows once")
+
           testCase "joined correlated text and integer keys share one inner pass"
           <| fun _ ->
               let store = newStore ()

@@ -988,10 +988,14 @@ type private DecorrelatedKey =
       NullSafe: bool
       Domain: DecorrelatedKeyDomain }
 
-/// Inner-key row counts for a correlated subquery, computed once per statement.
-type private DecorrelatedKeyCounts =
+type private DecorrelatedMeasure =
+    | MatchCount of argument: Expr
+    | ScalarFold of name: string * argument: Expr
+
+/// One typed aggregate result per inner key, scoped to the statement.
+type private DecorrelatedGroups =
     { OuterKeys: DecorrelatedKey list
-      Counts: Dictionary<Value list, int64> }
+      Values: Dictionary<Value list, Value> }
 
 type private CorrelatedNumericWarningState =
     | Pending of string
@@ -1053,7 +1057,7 @@ type private StatementMemo =
       PhysicalProjections: Dictionary<FromItem, PhysicalProjection option>
       ScopedPhysicalProjections: Dictionary<FromItem, Dictionary<obj, PhysicalProjection option>>
       EqualityIndexMatches: Dictionary<Table, Dictionary<string list, Storage.EqualityIndexMatch list>>
-      DecorrelatedKeyCounts: Dictionary<SelectStmt, DecorrelatedKeyCounts option>
+      DecorrelatedGroups: Dictionary<SelectStmt, DecorrelatedGroups option>
       CorrelatedNumericWarnings: Dictionary<Expr, CorrelatedNumericWarningState>
       CorrelatedRangeSetups: HashSet<Expr>
       PendingCorrelatedRangeSetups: Dictionary<Expr, (TableRef * PhysicalRangeSelection * CorrelatedRangePhase) list>
@@ -1109,7 +1113,7 @@ let private freshStatementMemo () =
       PhysicalProjections = Dictionary<FromItem, PhysicalProjection option>(HashIdentity.Reference)
       ScopedPhysicalProjections = Dictionary<FromItem, Dictionary<obj, PhysicalProjection option>>(HashIdentity.Reference)
       EqualityIndexMatches = Dictionary<Table, Dictionary<string list, Storage.EqualityIndexMatch list>>(HashIdentity.Reference)
-      DecorrelatedKeyCounts = Dictionary<SelectStmt, DecorrelatedKeyCounts option>(HashIdentity.Reference)
+      DecorrelatedGroups = Dictionary<SelectStmt, DecorrelatedGroups option>(HashIdentity.Reference)
       CorrelatedNumericWarnings = Dictionary<Expr, CorrelatedNumericWarningState>(HashIdentity.Reference)
       CorrelatedRangeSetups = HashSet<Expr>(HashIdentity.Reference)
       PendingCorrelatedRangeSetups = Dictionary<Expr, (TableRef * PhysicalRangeSelection * CorrelatedRangePhase) list>(HashIdentity.Reference)
@@ -8746,7 +8750,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                 tryCorrelatedAggregateBindingError ctx select
                 |> Option.orElseWith (fun () -> tryCorrelatedCount ctx select)
                 |> Option.orElseWith (fun () -> tryFoldCorrelatedRangeAggregate ctx select)
-                |> Option.orElseWith (fun () -> tryDecorrelatedCount ctx select)
+                |> Option.orElseWith (fun () -> tryDecorrelatedAggregate ctx select)
                 |> Option.orElseWith (fun () -> trySourceFreeScalarSubquery ctx select)
             else None
         match shortcut with
@@ -11171,7 +11175,7 @@ and private tryCorrelatedExists (outer: EvalContext) (select: SelectStmt) : Resu
                                 equalsIgnoreCase leftQualifier rightQualifier
                                 && equalsIgnoreCase leftName rightName
                             | _ -> false
-                        tryDecorrelatedKeyShape outer nullableSelect
+                        tryDecorrelatedKeyShape outer nullableSelect (MatchCount argument)
                         |> Option.exists (fun (_, grouped) ->
                             select.GroupBy
                             |> List.forall (fun groupKey ->
@@ -11460,8 +11464,8 @@ and private isPlainRowPredicate (expression: Expr) : bool =
 
 /// Splits a subquery's WHERE and inner-join ON clauses into top-level
 /// `outer.column = inner.column` or `<=>` conjuncts and a local remainder. Grouping
-/// the remainder by the inner keys yields every outer row's match count.
-and private tryDecorrelatedKeyShape (outer: EvalContext) (select: SelectStmt) : (DecorrelatedKey list * SelectStmt) option =
+/// the remainder by the inner keys yields one result per matching tuple.
+and private tryDecorrelatedKeyShape (outer: EvalContext) (select: SelectStmt) measure : (DecorrelatedKey list * SelectStmt) option =
     let sources =
         (select.From |> Option.toList) @ (select.Joins |> List.map _.Table)
         |> List.choose (function FromTable table -> Some table | _ -> None)
@@ -11475,13 +11479,21 @@ and private tryDecorrelatedKeyShape (outer: EvalContext) (select: SelectStmt) : 
                 table.Columns |> List.tryFind (fun (column: ColumnDef) -> equalsIgnoreCase column.Name columnName))
         | _ -> None
 
-    let countColumnIsPhysical =
-        if not (isPlainQualifiedColumnCountSelect outer.Registry select) then true
-        else
-            match select.Projections with
-            | [ { Expression = FuncCall(_, [ QualifiedCol(qualifier, columnName) ]) } ] ->
-                physicalColumn qualifier columnName |> Option.exists (fun column -> column.Generated.IsNone)
-            | _ -> false
+    let storedColumn expression =
+        match expression with
+        | QualifiedCol(qualifier, name) -> physicalColumn qualifier name
+        | Col name when (tryRoutineVariable name).IsNone ->
+            sources
+            |> List.choose (fun source -> physicalColumn (source.Alias |> Option.defaultValue source.Table) name)
+            |> List.tryExactlyOne
+        | _ -> None
+        |> Option.filter (fun column -> column.Generated.IsNone)
+
+    let canGroup =
+        match measure with
+        | MatchCount(Star None) -> true
+        | MatchCount column -> (storedColumn column).IsSome
+        | ScalarFold(name, argument) -> safeCorrelatedAggregateArgument outer.Registry storedColumn name argument
 
     let keyDomain outerKey innerKey =
         match tryColumnDefForExpr outer outerKey, innerKey with
@@ -11495,7 +11507,7 @@ and private tryDecorrelatedKeyShape (outer: EvalContext) (select: SelectStmt) : 
             | _ -> ExactNumeric
         | _ -> ExactNumeric
     let isPlainBlock =
-        countColumnIsPhysical
+        canGroup
         && select.GroupBy.IsEmpty
         && select.Having.IsNone
         && select.Limit.IsNone
@@ -11562,28 +11574,14 @@ and private tryDecorrelatedKeyShape (outer: EvalContext) (select: SelectStmt) : 
                 keyPairs |> List.map (fun (outerKey, innerKey, nullSafe) ->
                     { OuterExpression = outerKey; NullSafe = nullSafe; Domain = keyDomain outerKey innerKey })
             let innerKeys = keyPairs |> List.map (fun (_, innerKey, _) -> innerKey)
-            let keyProjections =
-                innerKeys
-                |> List.map (fun innerKey ->
-                    { Expression = innerKey
-                      Alias = None
-                      SourceName = None
-                      BindingOrigin = None })
-            let countArgument =
-                match select.Projections with
-                | [ { Expression = FuncCall(name, [ QualifiedCol _ as argument ]) } ]
-                    when equalsIgnoreCase name "COUNT"
-                         && isPlainQualifiedColumnCountSelect outer.Registry select -> argument
-                | _ -> Star None
-            let countProjection =
-                { Expression = FuncCall("COUNT", [ countArgument ])
-                  Alias = None
-                  SourceName = None
-                  BindingOrigin = None }
+            let aggregate =
+                match measure with
+                | MatchCount argument -> FuncCall("COUNT", [ argument ])
+                | ScalarFold(name, argument) -> FuncCall(name, [ argument ])
 
             let grouped =
                 { select with
-                    Projections = keyProjections @ [ countProjection ]
+                    Projections = (innerKeys @ [ aggregate ]) |> List.map (fun expression -> Projection.create expression None)
                     Distinct = false
                     Joins = joins
                     Where = combineConjuncts remainder
@@ -11597,102 +11595,106 @@ and private tryDecorrelatedKeyShape (outer: EvalContext) (select: SelectStmt) : 
         | _ -> None
     | _ -> None
 
-and private decorrelatedKeyCounts
-    (outer: EvalContext)
-    (select: SelectStmt)
-    (outerKeys: DecorrelatedKey list, grouped: SelectStmt)
-    : DecorrelatedKeyCounts option =
-    let memo = (currentStatementMemo ()).DecorrelatedKeyCounts
+and private collectDecorrelatedGroups (outer: EvalContext) measure (outerKeys: DecorrelatedKey list) grouped =
+    let group () =
+        DynamicScope.withValue correlatedNumericWarningScope true (fun () ->
+            runSelectStmt outer.Store outer.Registry outer.DbName grouped None)
 
-    match memo.TryGetValue select with
-    | true, counts -> counts
-    | false, _ ->
-        let group () =
-            DynamicScope.withValue correlatedNumericWarningScope true (fun () ->
-                runSelectStmt outer.Store outer.Registry outer.DbName grouped None)
+    let speculative =
+        match measure with
+        | ScalarFold _ -> true
+        | MatchCount _ -> outerKeys |> List.exists (fun key -> match key.Domain with CollatedText _ -> true | ExactNumeric -> false)
+    let result =
+        if speculative then
+            // A group that no outer row requests must not emit a diagnostic
+            // or mark a real warning as already reported.
+            let result, conditions =
+                DynamicScope.withValue statementMemo (freshStatementMemo ()) (fun () ->
+                    Diagnostics.captureStatement (fun () ->
+                        try Some(group ()) with Diagnostics.RaisedCondition _ -> None))
+            if conditions.Count = 0 then result else None
+        else
+            Some(group ())
 
-        let result =
-            if outerKeys |> List.exists (fun key -> match key.Domain with CollatedText _ -> true | ExactNumeric -> false) then
-                // Keep both the diagnostics and their deduplication state local to the speculative pass.
-                let grouped, conditions =
-                    DynamicScope.withValue statementMemo (freshStatementMemo ()) (fun () ->
-                        Diagnostics.captureStatement (fun () ->
-                            try Some(group ()) with Diagnostics.RaisedCondition _ -> None))
-                if conditions.Count = 0 then grouped else None
+    match result with
+    | Some(ResultSet _, _, rows) ->
+        let values = Dictionary<Value list, Value>()
+        let width = outerKeys.Length
+        let add (row: Value[]) =
+            if row.Length <> width + 1 then false
             else
-                Some(group ())
+                let keys = row |> Array.take width |> Array.toList
+                if List.exists2 (fun key value -> not key.NullSafe && value = VNull) outerKeys keys then true
+                else
+                    match List.map2 decorrelatedKeyValue outerKeys keys |> tryAllSome with
+                    | None -> false
+                    | Some key ->
+                        // Counts are additive. Averages and distinct results
+                        // cannot be combined if two SQL groups map to one key.
+                        match measure, row.[width] with
+                        | MatchCount _, VInt count ->
+                            match values.TryGetValue key with
+                            | true, VInt prior -> values.[key] <- VInt(prior + count)
+                            | _ -> values.[key] <- VInt count
+                            true
+                        | MatchCount _, _ -> false
+                        | ScalarFold _, value -> values.TryAdd(key, Value.materialize value)
 
-        let counts =
-            match result with
-            | Some(ResultSet _, _, rows) ->
-                let counts = Dictionary<Value list, int64>()
+        if List.forall add rows then Some { OuterKeys = outerKeys; Values = values } else None
+    | _ -> None
 
-                let collected =
-                    rows
-                    |> List.forall (fun row ->
-                        if row.Length <> outerKeys.Length + 1 then false
-                        else
-                            let keys = row |> Array.take outerKeys.Length |> Array.toList
-                            match row.[outerKeys.Length] with
-                            | VInt _ when List.exists2 (fun key value -> not key.NullSafe && value = VNull) outerKeys keys -> true
-                            | VInt count ->
-                                match List.map2 decorrelatedKeyValue outerKeys keys |> tryAllSome with
-                                | Some key ->
-                                    let previous = match counts.TryGetValue key with true, value -> value | _ -> 0L
-                                    counts.[key] <- previous + count
-                                    true
-                                | None -> false
-                            | _ -> false)
+/// Keep the aggregate's typed value until the outer query formats it.
+and private tryDecorrelatedValue (outer: EvalContext) (select: SelectStmt) measure : Result<Value, EvalError> option =
+    let memo = (currentStatementMemo ()).DecorrelatedGroups
+    let groups =
+        match memo.TryGetValue select with
+        | true, cached -> cached
+        | _ when Diagnostics.isSuppressed () || metadataProbe.Value -> None
+        | _ ->
+            let grouped =
+                tryDecorrelatedKeyShape outer select measure
+                |> Option.bind (fun (keys, query) -> collectDecorrelatedGroups outer measure keys query)
+            memo.[select] <- grouped
+            grouped
 
-                if collected then Some { OuterKeys = outerKeys; Counts = counts } else None
-            | _ -> None
+    groups
+    |> Option.bind (fun groups ->
+        let empty =
+            match measure with
+            | MatchCount _ | ScalarFold("COUNT", _) -> VInt 0L
+            | ScalarFold _ -> VNull
+        match groups.OuterKeys |> traverse (fun key -> evalExpr outer key.OuterExpression) with
+        | Error error -> Some(Error error)
+        | Ok keys when List.exists2 (fun key value -> not key.NullSafe && value = VNull) groups.OuterKeys keys ->
+            Some(Ok empty)
+        | Ok keys ->
+            List.map2 decorrelatedKeyValue groups.OuterKeys keys
+            |> tryAllSome
+            |> Option.map (fun key ->
+                match groups.Values.TryGetValue key with
+                | true, value -> Ok value
+                | false, _ -> Ok empty))
 
-        memo.[select] <- counts
-        counts
-
-/// The outer row's match count, or `None` when ordinary evaluation must handle coercion.
 and private tryDecorrelatedMatchCount (outer: EvalContext) (select: SelectStmt) : Result<int64, EvalError> option =
-    let memo = (currentStatementMemo ()).DecorrelatedKeyCounts
-    let cached = memo.TryGetValue select
-    let shape =
-        match cached with
-        | true, Some counts -> Some(counts.OuterKeys, None)
-        | true, None -> None
-        | false, _ ->
-            tryDecorrelatedKeyShape outer select
-            |> Option.map (fun (outerKeys, grouped) -> outerKeys, Some grouped)
+    let argument =
+        match select.Projections with
+        | [ { Expression = FuncCall(_, [ QualifiedCol _ as argument ]) } ]
+            when isPlainQualifiedColumnCountSelect outer.Registry select -> argument
+        | _ -> Star None
+    tryDecorrelatedValue outer select (MatchCount argument)
+    |> Option.bind (function
+        | Ok(VInt count) -> Some(Ok count)
+        | Error error -> Some(Error error)
+        | _ -> None)
 
-    shape
-    |> Option.bind (fun (outerKeys, grouped) ->
-        let values = outerKeys |> List.map (fun key -> evalExpr outer key.OuterExpression)
-        match values |> List.tryPick (function Error error -> Some error | _ -> None) with
-        | Some error -> Some(Error error)
-        | None ->
-            let keys = values |> List.choose (function Ok value -> Some value | _ -> None)
-            if List.exists2 (fun key value -> not key.NullSafe && value = VNull) outerKeys keys then None
-            else
-                (List.map2 decorrelatedKeyValue outerKeys keys |> tryAllSome)
-                |> Option.bind (fun key ->
-                    let counts =
-                        match cached with
-                        | true, Some counts -> Some counts
-                        | _ when Diagnostics.isSuppressed () || metadataProbe.Value -> None
-                        | _ ->
-                            grouped
-                            |> Option.bind (fun grouped -> decorrelatedKeyCounts outer select (outerKeys, grouped))
-                    counts
-                    |> Option.map (fun counts ->
-                        match counts.Counts.TryGetValue key with
-                        | true, count -> Ok count
-                        | false, _ -> Ok 0L)))
-
-and private tryDecorrelatedCount (outer: EvalContext) (select: SelectStmt) : Result<Value, EvalError> option =
-    if (isPlainCountRowsSelect outer.Store outer.DbName outer.Registry select
-        || isPlainQualifiedColumnCountSelect outer.Registry select)
-       && not select.Distinct then
+and private tryDecorrelatedAggregate (outer: EvalContext) (select: SelectStmt) =
+    if isPlainCountRowsSelect outer.Store outer.DbName outer.Registry select
+       || isPlainQualifiedColumnCountSelect outer.Registry select then
         tryDecorrelatedMatchCount outer select |> Option.map (Result.map VInt)
-    else
-        None
+    elif not select.Joins.IsEmpty && hasPlainAggregateShape select then
+        tryCorrelatedAggregateFunction outer.Registry select
+        |> Option.bind (fun (name, argument) -> tryDecorrelatedValue outer select (ScalarFold(name, argument)))
+    else None
 
 and private tryDecorrelatedExists (outer: EvalContext) (select: SelectStmt) : Result<Value, EvalError> option =
     if select.Projections |> List.forall plainExistsProjection then
