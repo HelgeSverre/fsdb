@@ -2343,6 +2343,64 @@ let tests =
                   [ [ Some "1" ]; [ Some "2" ]; [ Some "4" ] ] "a matching name does not grant a write target"
               Expect.equal (run store "UPDATE pairs SET y=y+10") (Affected 2UL) "physical column"
 
+          testCase "merged view keys in joined updates belong to the preserved outer operand"
+          <| fun _ ->
+              for definition, owner, other, unmatched in
+                  [ "SELECT id,x,y FROM a LEFT JOIN b USING(id)", "a", "b", "13"
+                    "SELECT * FROM a NATURAL LEFT JOIN b", "a", "b", "13"
+                    "SELECT * FROM a RIGHT JOIN b USING(id)", "b", "a", "14"
+                    "SELECT id,x,y FROM a NATURAL RIGHT JOIN b", "b", "a", "14" ] do
+                  let store = joinedKeyFixture definition
+                  let original = rows store $"SELECT * FROM {other} ORDER BY id"
+                  Expect.equal (rows store "SELECT is_updatable FROM information_schema.views WHERE table_name='pairs'")
+                      [ [ Some "NO" ] ] definition
+                  TestSupport.Sql.expectError 1288 (run store "UPDATE pairs SET id=id+10") definition
+                  let update = "UPDATE steps JOIN pairs d ON d.id=k SET "
+                  TestSupport.Sql.expectError 1393 (run store (update + "d.x=0,d.y=0")) definition
+                  Expect.equal (run store (update + "d.id=d.id+10")) (Affected 3UL) definition
+                  Expect.equal (rows store $"SELECT id FROM {owner} ORDER BY id")
+                      [ [ Some "11" ]; [ Some "12" ]; [ Some unmatched ] ] definition
+                  Expect.equal (rows store $"SELECT * FROM {other} ORDER BY id") original definition
+
+          testCase "merged view keys keep the filter and nullable side through a renamed layer"
+          <| fun _ ->
+              let store = joinedKeyFixture "SELECT * FROM a NATURAL RIGHT JOIN b"
+              let create = "CREATE VIEW visible AS SELECT id AS rid,x AS n,y AS v FROM pairs WHERE id<>2"
+              expectOk (run store create) create
+              TestSupport.Sql.expectError 1288 (run store "UPDATE visible SET n=0") "standalone update"
+              let update = "UPDATE visible d JOIN steps ON d.rid=k SET "
+              Expect.equal (run store (update + "d.n=d.n+10")) (Affected 1UL) "only one visible match"
+              Expect.equal (run store (update + "d.v=d.v+10")) (Affected 2UL) "include the unmatched right row"
+              Expect.equal (rows store "SELECT x FROM a ORDER BY id")
+                  [ [ Some "20" ]; [ Some "20" ]; [ Some "30" ] ] "nullable side"
+              Expect.equal (rows store "SELECT y FROM b ORDER BY id")
+                  [ [ Some "110" ]; [ Some "200" ]; [ Some "410" ] ] "preserved side"
+
+          testCase "merged view keys preserve outer joins beside derived sources in either order"
+          <| fun _ ->
+              for source, affected, keyWritable in
+                  [ "(SELECT * FROM a) s LEFT JOIN b USING(id)", 2UL, false
+                    "(SELECT * FROM a) s RIGHT JOIN b USING(id)", 3UL, true
+                    "b LEFT JOIN (SELECT * FROM a) s USING(id)", 3UL, true
+                    "b RIGHT JOIN (SELECT * FROM a) s USING(id)", 2UL, false ] do
+                  let store = joinedKeyFixture $"SELECT id,x,y FROM {source}"
+                  let update = "UPDATE pairs d JOIN steps ON d.id=k SET "
+                  TestSupport.Sql.expectError 1288 (run store (update + "d.x=0")) source
+                  Expect.equal (run store (update + "d.y=d.y+10")) (Affected affected) source
+                  let keyChange = run store (update + "d.id=d.id+10")
+                  if keyWritable then Expect.equal keyChange (Affected affected) source
+                  else TestSupport.Sql.expectError 1288 keyChange source
+
+          testCase "merged view keys preserve the unmatched row in a longer outer join chain"
+          <| fun _ ->
+              let store = joinedKeyFixture "SELECT id,x,y,delta FROM a LEFT JOIN b USING(id) JOIN steps ON k=id WHERE id<>2"
+              TestSupport.Sql.expectError 1288 (run store "UPDATE pairs SET x=0") "standalone update"
+              let update = "UPDATE pairs d JOIN steps s ON d.id=s.k SET "
+              Expect.equal (run store (update + "d.x=0")) (Affected 2UL) "preserved rows"
+              Expect.equal (run store (update + "d.y=0")) (Affected 1UL) "matched rows"
+              Expect.equal (rows store "SELECT x FROM a ORDER BY id")
+                  [ [ Some "0" ]; [ Some "20" ]; [ Some "0" ] ] "the view filter still applies"
+
           testCase "subquery views follow MySQL updateability boundaries"
           <| fun _ ->
               let store = Fsdb.Storage.create ()

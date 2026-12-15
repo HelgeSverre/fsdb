@@ -1907,6 +1907,13 @@ let private resolveViewOrderExpression projections expression =
     | Col name as column -> tryProjectionExpressionNamed projections name |> Option.defaultValue column
     | resolved -> resolved
 
+let private reverseOuterJoin = function
+    | LeftJoin -> RightJoin
+    | RightJoin -> LeftJoin
+    | NaturalLeftJoin -> NaturalRightJoin
+    | NaturalRightJoin -> NaturalLeftJoin
+    | kind -> kind
+
 let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerge (store: Store) (view: StoredView) (select: SelectStmt) : UpdatableView option =
     let combine left right =
         match left, right with
@@ -2117,19 +2124,24 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
             |> InformationSchema.flattenInnerJoinedOperands store.Catalog view.Schema
         let key = view.Schema.ToLowerInvariant(), view.Name.ToLowerInvariant()
 
-        // MySQL keeps IS_UPDATABLE=NO and rejects standalone writes, but
-        // a joined UPDATE can merge a direct outer join into its own sources.
+        // MySQL reports IS_UPDATABLE=NO for an outer join. A joined
+        // UPDATE can still target a physical component through a projection.
         let supportsJoinList source =
-            let physical (table: TableRef) =
-                InformationSchema.findTable store.Catalog (table.Database |> Option.defaultValue view.Schema) table.Table
-                |> Result.isOk
-            match mutation, source, select.Joins with
-            | JoinedUpdate, FromTable left, [ { Kind = LeftJoin | RightJoin; Table = FromTable right; Using = [] } ] ->
-                Set.isEmpty seen && physical left && physical right
-            | _ ->
-                select.Joins
-                |> List.forall (fun join ->
-                    join.Kind = InnerJoin || join.Kind = StraightJoin || join.Kind = CrossJoin || join.Kind = NaturalJoin)
+            let inner (join: Join) =
+                match join.Kind with
+                | InnerJoin | StraightJoin | CrossJoin | NaturalJoin -> true
+                | LeftJoin | RightJoin | NaturalLeftJoin | NaturalRightJoin -> false
+            let canExpand = function
+                | FromTable table ->
+                    InformationSchema.findTable store.Catalog (table.Database |> Option.defaultValue view.Schema) table.Table
+                    |> Result.isOk
+                | FromSubquery _ -> true
+                | _ -> false
+            if List.forall inner select.Joins then true
+            else
+                match mutation with
+                | JoinedUpdate -> canExpand source && (select.Joins |> List.forall (fun join -> canExpand join.Table))
+                | ColumnWrite | RowDelete _ -> false
 
         let supportsMutation =
             match mutation with
@@ -3183,8 +3195,8 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                     if nestedJoins.IsEmpty then rewrittenJoins
                                     else joinsAfterExpandedFirstSource original
                                 Some(physical, nestedJoins @ outerJoins, original, select.Joins)
-                            | (FromSubquery _ | FromLateral _ | FromJsonTable _), derived :: ({ Reference = FromTable physical; JoinedSources = nestedJoins } as targetSource) :: _, join :: trailing
-                                when (join.Kind = InnerJoin || join.Kind = StraightJoin || join.Kind = CrossJoin || join.Kind = NaturalJoin) ->
+                            | (FromSubquery _ | FromLateral _ | FromJsonTable _), derived :: ({ Reference = FromTable physical; JoinedSources = nestedJoins } as targetSource) :: _, join :: trailing ->
+                                let join = { join with Kind = reverseOuterJoin join.Kind }
                                 let physicalQualifier = physical.Alias |> Option.defaultValue physical.Table
                                 let commonColumns =
                                     if join.Kind = NaturalJoin then
@@ -30426,12 +30438,6 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
         match prior with
         | [] -> FromTable update.From
         | earlier -> FromJoinGroup(FromTable update.From, List.rev earlier)
-    let reverseOuterJoin = function
-        | LeftJoin -> RightJoin
-        | RightJoin -> LeftJoin
-        | NaturalLeftJoin -> NaturalRightJoin
-        | NaturalRightJoin -> NaturalLeftJoin
-        | kind -> kind
 
     let rec move (prior: Join list) (remaining: Join list) =
         match remaining with
