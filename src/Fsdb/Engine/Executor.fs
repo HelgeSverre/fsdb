@@ -1044,6 +1044,7 @@ type private StatementMemo =
       SharedDerivedGroups: Dictionary<string, (CteGroup * SelectOrUnion) list>
       SharedDerivedRows: Dictionary<CteGroup, Result<ColumnDef list * Value[] list, QueryResult>>
       ExpressionSubqueries: Dictionary<SelectStmt, MemoizedSubquery>
+      FullTextFilters: Dictionary<Expr, bool>
       LiteralMemberships: Dictionary<Expr, EqualityMembership option>
       Regexes: Dictionary<Expr, MemoizedRegex>
       CorrelatedEqualities: Dictionary<CorrelatedEqualityKey, Storage.TransientEqualityLookup option>
@@ -1090,6 +1091,7 @@ let private freshStatementMemo () =
       SharedDerivedGroups = Dictionary<string, (CteGroup * SelectOrUnion) list>(System.StringComparer.OrdinalIgnoreCase)
       SharedDerivedRows = Dictionary<CteGroup, Result<ColumnDef list * Value[] list, QueryResult>>()
       ExpressionSubqueries = Dictionary<SelectStmt, MemoizedSubquery>(HashIdentity.Reference)
+      FullTextFilters = Dictionary<Expr, bool>(HashIdentity.Reference)
       LiteralMemberships = Dictionary<Expr, EqualityMembership option>(HashIdentity.Reference)
       Regexes = Dictionary<Expr, MemoizedRegex>(HashIdentity.Reference)
       CorrelatedEqualities = Dictionary()
@@ -4768,13 +4770,23 @@ let private expressionSubqueryContext (ctx: EvalContext) select =
     | Some scope -> scope select ctx
     | None -> ctx
 
-// Raw index rows have no MATCH scores. Let the full-text SELECT path bind
-// the index and prepare the scores before evaluating a correlated filter.
+// The filter's shape is shared by all outer rows. Its bound keys and scores
+// can change on every probe.
+let private requiresFullTextScores predicate =
+    let filters = (currentStatementMemo ()).FullTextFilters
+    match filters.TryGetValue predicate with
+    | true, required -> required
+    | _ ->
+        let required = not (collectMatchAgainst predicate).IsEmpty
+        filters.[predicate] <- required
+        required
+
+// Raw index rows lack the scores prepared by the full-text SELECT path.
 let private canProbeCorrelatedRows (ctx: EvalContext) (select: SelectStmt) =
     select.Locking.IsEmpty
     && not readingInsertSource.Value
     && not (hasReadViewRestrictions ctx.Store)
-    && not (select.Where |> Option.exists (Expression.exists (function MatchAgainst _ -> true | _ -> false)))
+    && not (select.Where |> Option.exists requiresFullTextScores)
 
 /// Resolves a bare column against `ctx`, falling back to
 /// `ctx.Outer`/its own outer/... on a miss — see `EvalContext.Outer`. Two or
