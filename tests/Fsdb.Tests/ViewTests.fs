@@ -2411,6 +2411,42 @@ let tests =
                   Expect.equal (rows admin.Store "SELECT x FROM a ORDER BY id")
                       (expected |> List.map (fun x -> [ Some x ])) $"{key}, {limit}"
 
+          testCase "a nested outer view joined with a table allows updates in either order"
+          <| fun _ ->
+              for source in [ "pairs v JOIN steps p"; "steps p JOIN pairs v" ] do
+                  let store = joinedKeyFixture "SELECT id,x,y FROM a LEFT JOIN b USING(id) WHERE id<>2"
+                  let create = $"CREATE VIEW matched AS SELECT v.id,x,y,p.k,p.delta FROM {source} ON v.id=p.k"
+                  expectOk (run store create) create
+                  Expect.equal (rows store "SELECT is_updatable FROM information_schema.views WHERE table_name='matched'")
+                      [ [ Some "YES" ] ] source
+                  TestSupport.Sql.expectError 1471 (run store "INSERT INTO matched(id,x) VALUES(9,90)") source
+                  TestSupport.Sql.expectError 1395 (run store "DELETE FROM matched") source
+                  TestSupport.Sql.expectError 1393 (run store "UPDATE matched SET x=0,delta=0") source
+                  Expect.equal (run store "UPDATE matched SET x=0") (Affected 2UL) source
+                  Expect.equal (run store "UPDATE matched SET y=0") (Affected 1UL) source
+                  Expect.equal (run store "UPDATE matched SET delta=0") (Affected 2UL) source
+                  Expect.equal (rows store "SELECT k FROM steps WHERE delta=0 ORDER BY k")
+                      [ [ Some "1" ]; [ Some "3" ] ] "the physical partner respects the nested filter"
+
+          testCase "a nested outer view keeps its filter in the join on the nullable side"
+          <| fun _ ->
+              for source, preservesSteps in
+                  [ "pairs v LEFT JOIN steps p", false
+                    "steps p RIGHT JOIN pairs v", false
+                    "pairs v RIGHT JOIN steps p", true
+                    "steps p LEFT JOIN pairs v", true ] do
+                  let store = joinedKeyFixture "SELECT id,x,y FROM b NATURAL RIGHT JOIN a WHERE id<>2"
+                  let create = $"CREATE VIEW matched AS SELECT v.id,x,y,p.k,p.delta FROM {source} ON v.id=p.k"
+                  expectOk (run store create) create
+                  TestSupport.Sql.expectError 1288 (run store "UPDATE matched SET x=0") source
+                  let update = "UPDATE matched d JOIN steps g ON g.k=d.k SET "
+                  TestSupport.Sql.expectError 1393 (run store (update + "d.x=0,d.delta=0")) source
+                  Expect.equal (run store (update + "d.x=0")) (Affected 2UL) source
+                  let expected = if preservesSteps then [ [ Some "2" ]; [ Some "4" ]; [ Some "5" ] ] else []
+                  Expect.equal (run store (update + "d.delta=0 WHERE d.id IS NULL"))
+                      (Affected(uint64 expected.Length)) source
+                  Expect.equal (rows store "SELECT k FROM steps WHERE delta=0 ORDER BY k") expected source
+
           testCase "subquery views follow MySQL updateability boundaries"
           <| fun _ ->
               let store = Fsdb.Storage.create ()

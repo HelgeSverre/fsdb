@@ -2034,7 +2034,12 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
             false
             expression
 
-    let rec classify seen (view: StoredView) (select: SelectStmt) =
+    let inner (join: Join) =
+        match join.Kind with
+        | InnerJoin | StraightJoin | CrossJoin | NaturalJoin -> true
+        | LeftJoin | RightJoin | NaturalLeftJoin | NaturalRightJoin -> false
+
+    let rec classify mutation seen (view: StoredView) (select: SelectStmt) =
         let definition = select
         let expressionQueries (body: SelectStmt) =
             let queries = ResizeArray<SelectStmt>()
@@ -2124,23 +2129,25 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
             |> InformationSchema.flattenInnerJoinedOperands store.Catalog view.Schema
         let key = view.Schema.ToLowerInvariant(), view.Name.ToLowerInvariant()
 
+        let physical (table: TableRef) =
+            InformationSchema.findTable store.Catalog (table.Database |> Option.defaultValue view.Schema) table.Table
+            |> Result.isOk
+        let joinedToTable =
+            match select.From, select.Joins with
+            | Some(FromTable left), [ { Table = FromTable right } ] -> physical left || physical right
+            | _ -> false
+
         // MySQL reports IS_UPDATABLE=NO for an outer join. A joined
         // UPDATE can still target a physical component through a projection.
         let supportsJoinList source =
-            let inner (join: Join) =
-                match join.Kind with
-                | InnerJoin | StraightJoin | CrossJoin | NaturalJoin -> true
-                | LeftJoin | RightJoin | NaturalLeftJoin | NaturalRightJoin -> false
             let canExpand = function
-                | FromTable table ->
-                    InformationSchema.findTable store.Catalog (table.Database |> Option.defaultValue view.Schema) table.Table
-                    |> Result.isOk
+                | FromTable table -> physical table
                 | FromSubquery _ -> true
                 | _ -> false
             if List.forall inner select.Joins then true
             else
                 match mutation with
-                | JoinedUpdate -> canExpand source && (select.Joins |> List.forall (fun join -> canExpand join.Table))
+                | JoinedUpdate -> joinedToTable || (canExpand source && (select.Joins |> List.forall (fun join -> canExpand join.Table)))
                 | ColumnWrite | RowDelete _ -> false
 
         let supportsMutation =
@@ -2212,7 +2219,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                         underlyingStored
                         |> Option.bind (fun stored ->
                             match parseStoredViewStatement stored with
-                            | Ok(Select definition) -> classify (Set.add key seen) stored definition
+                            | Ok(Select definition) -> classify mutation (Set.add key seen) stored definition
                             | _ -> None)
 
                     let rewriteSource =
@@ -2579,7 +2586,13 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                 stored.Definer.Equals(view.Definer, System.StringComparison.OrdinalIgnoreCase)
                                 && stored.SecurityType.Equals(view.SecurityType, System.StringComparison.OrdinalIgnoreCase)
 
-                            let nested = classify (Set.add key seen) stored definition
+                            // An inner join to a physical table supplies the joined
+                            // update context even when the caller names only the view.
+                            let componentMutation =
+                                match mutation with
+                                | ColumnWrite when joinedToTable -> JoinedUpdate
+                                | _ -> mutation
+                            let nested = classify componentMutation (Set.add key seen) stored definition
 
                             nested
                             |> Option.bind (fun nested ->
@@ -2883,7 +2896,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                             [ [ own ] ]
                                             @ (nested.ReadAccessPaths |> List.map (fun path -> own :: path))
                                           JoinCheck = nested.JoinCheck |> Option.map (fun check -> { Predicate = check.Predicate |> Option.map qualify })
-                                          Mergeable = true })
+                                          Mergeable = List.forall inner nested.UpdateJoins })
                             |> Option.orElseWith (fun () -> readOnlySource stored (Select definition) definition.Projections)
                         | Ok(Union(first, _, _, _, _) as statement) -> readOnlySource stored statement first.Projections
                         | _ -> None
@@ -3021,6 +3034,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                     match positions, source with
                     | [], _
                     | [ 0 ], FromTable _ -> false
+                    | [ 1 ], FromTable first when joinedToTable && physical first && select.Joins.Head.Kind <> StraightJoin -> false
                     | [ position ], (FromSubquery _ | FromLateral _ | FromJsonTable _)
                         when InformationSchema.tryLeadingReadOnlyWritableTarget source select.Joins = Some position -> false
                     | _ -> true
@@ -3150,11 +3164,11 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                 select.Joins
                                 (List.tail sources)
 
-                        let joinsAfterExpandedFirstSource (original: TableRef) =
+                        let joinsOverExpandedSources (original: TableRef) =
                             let initial = FromItem.logicalColumns columnsOf (FromTable original)
                             let expanded, _ =
-                                List.zip3 select.Joins (List.tail sources) rewrittenJoins
-                                |> List.mapFold (fun left (originalJoin, rightSource, rewrittenJoin) ->
+                                List.zip select.Joins rewrittenJoins
+                                |> List.mapFold (fun left (originalJoin, rewrittenJoin) ->
                                     let keys =
                                         left
                                         |> Result.bind (fun left ->
@@ -3188,13 +3202,31 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                     join, next) initial
                             expanded
 
+                        // A filter on an optional operand belongs in ON. Moving it
+                        // into WHERE would discard the preserved, unmatched rows.
+                        let sourcePredicate, optionalPredicate =
+                            match sources, select.Joins with
+                            | [ left; right ], [ { Kind = LeftJoin | NaturalLeftJoin } ] -> left.Predicate, right.Predicate
+                            | [ left; right ], [ { Kind = RightJoin | NaturalRightJoin } ] -> right.Predicate, left.Predicate
+                            | _ -> sources |> List.fold (fun combined source -> combine combined source.Predicate) None, None
+                        let filterOptional (joins: Join list) =
+                            match joins, optionalPredicate with
+                            | [ join ], Some predicate -> [ { join with On = BinOp(And, join.On, predicate) } ]
+                            | _ -> joins
+
                         let updateSources =
                             match source, sources, select.Joins with
+                            | FromTable original, [ left; { Reference = FromTable physical; JoinedSources = nestedJoins } ], _
+                                when not nestedJoins.IsEmpty ->
+                                let reversed =
+                                    joinsOverExpandedSources original
+                                    |> List.map (fun join -> { join with Kind = reverseOuterJoin join.Kind; Table = left.Reference })
+                                Some(physical, nestedJoins @ filterOptional reversed, original, select.Joins)
                             | FromTable original, { Reference = FromTable physical; JoinedSources = nestedJoins } :: _, _ ->
                                 let outerJoins =
-                                    if nestedJoins.IsEmpty then rewrittenJoins
-                                    else joinsAfterExpandedFirstSource original
-                                Some(physical, nestedJoins @ outerJoins, original, select.Joins)
+                                    if nestedJoins.IsEmpty && optionalPredicate.IsNone then rewrittenJoins
+                                    else joinsOverExpandedSources original
+                                Some(physical, nestedJoins @ filterOptional outerJoins, original, select.Joins)
                             | (FromSubquery _ | FromLateral _ | FromJsonTable _), derived :: ({ Reference = FromTable physical; JoinedSources = nestedJoins } as targetSource) :: _, join :: trailing ->
                                 let join = { join with Kind = reverseOuterJoin join.Kind }
                                 let physicalQualifier = physical.Alias |> Option.defaultValue physical.Table
@@ -3319,11 +3351,6 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                 | _ -> None
                             | _ -> None
 
-                        let sourcePredicate =
-                            sources
-                            |> List.choose _.Predicate
-                            |> List.fold (fun combined predicate -> combine combined (Some predicate)) None
-
                         let predicate = combine sourcePredicate (select.Where |> Option.map rewriteSources)
 
                         let checkPredicates =
@@ -3386,7 +3413,7 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                               SecurityType = view.SecurityType })
             | _ -> None
 
-    classify Set.empty view select
+    classify mutation Set.empty view select
 
 let private updatableViewOfSelect store view select =
     updatableViewOfSelectWith ColumnWrite true false store view select
