@@ -75,6 +75,27 @@ let tests =
                     "SELECT TRX_ID FROM information_schema.innodb_trx", [ "TRX_ID" ] ] do
                   Expect.equal (run store (sql + " LIMIT 0")) (ResultSet(expected, [])) sql
 
+          testCase "VIEWS exposes the MySQL column types, nullability and collations"
+          <| fun _ ->
+              let sql =
+                  "SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLLATION_NAME FROM information_schema.columns \
+                   WHERE table_schema='information_schema' AND table_name='VIEWS' ORDER BY ordinal_position"
+              let expected =
+                  [ [ "TABLE_CATALOG"; "varchar(64)"; "NO"; "utf8mb3_bin" ]
+                    [ "TABLE_SCHEMA"; "varchar(64)"; "NO"; "utf8mb3_bin" ]
+                    [ "TABLE_NAME"; "varchar(64)"; "NO"; "utf8mb3_bin" ]
+                    [ "VIEW_DEFINITION"; "longtext"; "YES"; "utf8mb3_bin" ]
+                    [ "CHECK_OPTION"; "enum('NONE','LOCAL','CASCADED')"; "YES"; "utf8mb3_bin" ]
+                    [ "IS_UPDATABLE"; "enum('NO','YES')"; "YES"; "utf8mb3_bin" ]
+                    [ "DEFINER"; "varchar(288)"; "YES"; "utf8mb3_bin" ]
+                    [ "SECURITY_TYPE"; "varchar(7)"; "YES"; "utf8mb3_bin" ]
+                    [ "CHARACTER_SET_CLIENT"; "varchar(64)"; "NO"; "utf8mb3_general_ci" ]
+                    [ "COLLATION_CONNECTION"; "varchar(64)"; "NO"; "utf8mb3_general_ci" ] ]
+              Expect.equal
+                  (run (setup ()) sql)
+                  (ResultSet([ "COLUMN_NAME"; "COLUMN_TYPE"; "IS_NULLABLE"; "COLLATION_NAME" ], List.map (List.map Some) expected))
+                  sql
+
           testCase "TABLES lists every real table with its row count, case-insensitive db/table names"
           <| fun _ ->
               let store = setup ()

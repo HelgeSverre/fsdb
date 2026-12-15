@@ -1501,16 +1501,20 @@ let private processlistRows () : Value[] list =
 // ---------------------------------------------------------------------------
 
 let private viewsColumns =
-    [ strCol "TABLE_CATALOG"
-      strCol "TABLE_SCHEMA"
-      strCol "TABLE_NAME"
-      strCol "VIEW_DEFINITION"
-      strCol "CHECK_OPTION"
-      strCol "IS_UPDATABLE"
-      strCol "DEFINER"
-      strCol "SECURITY_TYPE"
-      strCol "CHARACTER_SET_CLIENT"
-      strCol "COLLATION_CONNECTION" ]
+    let utf8mb3 collation (column: ColumnDef) =
+        { column with Charset = Some "utf8mb3"; Collation = Some collation }
+    let binary = utf8mb3 "utf8mb3_bin"
+    let general = utf8mb3 "utf8mb3_general_ci"
+    [ requiredCol "TABLE_CATALOG" (TVarchar 64) |> binary
+      requiredCol "TABLE_SCHEMA" (TVarchar 64) |> binary
+      requiredCol "TABLE_NAME" (TVarchar 64) |> binary
+      col "VIEW_DEFINITION" TLongText |> binary
+      col "CHECK_OPTION" (TEnum [ "NONE"; "LOCAL"; "CASCADED" ]) |> binary
+      col "IS_UPDATABLE" (TEnum [ "NO"; "YES" ]) |> binary
+      col "DEFINER" (TVarchar 288) |> binary
+      col "SECURITY_TYPE" (TVarchar 7) |> binary
+      requiredCol "CHARACTER_SET_CLIENT" (TVarchar 64) |> general
+      requiredCol "COLLATION_CONNECTION" (TVarchar 64) |> general ]
 
 /// Number of leading read-only sources before a table that can anchor a joined write.
 let internal tryLeadingReadOnlyWritableTarget (source: FromItem) (joins: Join list) =
