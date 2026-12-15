@@ -28,6 +28,20 @@ let private queryFixture statements =
         | _ -> ()
     run
 
+let private checkScalarAggregate session sql expectedRows expectedMetadata =
+    let shapes (columns: ColumnMetadata list) =
+        columns |> List.map (fun column -> column.TypeId, column.ColumnLength, column.Decimals, column.Flags)
+    let resultSession, result = handle session sql
+    match result with
+    | ResultSet(_, rows) -> Expect.equal rows expectedRows sql
+    | other -> failtestf "expected scalar aggregate rows, got %A" other
+    Expect.equal (shapes resultSession.LastResultColumnMetadata) expectedMetadata "text descriptors"
+    match prepareStatementForSession session sql with
+    | Ok(statement, parameterCount) ->
+        let _, columns = preparedMetadata session statement parameterCount
+        Expect.equal (columns |> List.map _.Metadata |> shapes) expectedMetadata "prepared descriptors"
+    | Error error -> failtestf "expected projected aggregate to prepare, got %A" error
+
 let private verifyHintCasesWith setup cases =
     for sql, expected in cases do
         let run = queryFixture setup
@@ -4736,6 +4750,43 @@ let tests =
                       "SELECT (SELECT AVG(c.n) FROM child c WHERE c.pid=p.id) AS pos,(SELECT AVG(-c.n) FROM child c WHERE c.pid=p.id) AS neg FROM parent p WHERE p.id=4"
               Expect.equal midpoint (ResultSet([ "pos"; "neg" ], [ [ Some "0.0313"; Some "-0.0313" ] ])) "exact half-way values round away from zero"
 
+          testCase "joined scalar aggregates keep their scale and type on empty and populated results"
+          <| fun _ ->
+              let session =
+                  [ "CREATE TABLE owners(id INT PRIMARY KEY)"
+                    "CREATE TABLE charges(owner_id INT,amount DECIMAL(10,2),units INT,sku INT)"
+                    "CREATE TABLE prices(sku INT,price INT)"
+                    "INSERT INTO owners VALUES(4),(6),(8)"
+                    "INSERT INTO charges VALUES(4,10.00,4,1),(4,-2.50,2,2),(8,6.25,6,4)"
+                    "INSERT INTO prices VALUES(1,5),(1,6),(2,4)" ]
+                  |> List.fold (fun session sql ->
+                      let next, result = handle session sql
+                      TestSupport.Sql.expectOk result sql
+                      next) (create 1 (Fsdb.Storage.create ()))
+              let types =
+                  [ TypeNewDecimal, 34u, 2uy, BinaryFlag
+                    TypeNewDecimal, 16u, 6uy, BinaryFlag
+                    TypeLong, 11u, 0uy, BinaryFlag
+                    TypeLong, 11u, 0uy, BinaryFlag
+                    TypeLongLong, 21u, 0uy, BinaryFlag
+                    TypeNewDecimal, 43u, 0uy, BinaryFlag ]
+              let matched = [ "17.50"; "5.833333"; "2"; "6"; "2"; "52" ] |> List.map Some
+              let missing = [ None; None; None; None; Some "0"; None ]
+              let padded = [ Some "6.25"; Some "6.250000"; Some "6"; None; Some "1"; None ]
+              for source, last in
+                  [ "charges c JOIN prices p ON c.sku=p.sku", missing
+                    "(charges c JOIN prices p ON c.sku=p.sku)", missing
+                    "(SELECT * FROM charges) c JOIN prices p USING(sku)", missing
+                    "charges c LEFT JOIN prices p ON c.sku=p.sku", padded ] do
+                  let projections =
+                      [ "SUM(c.amount)"; "AVG(c.amount)"; "MIN(c.units)"; "MAX(p.price)"
+                        "COUNT(DISTINCT c.units)"; "SUM(c.units*p.price)" ]
+                      |> List.mapi (fun i agg -> $"(SELECT {agg} FROM {source} WHERE c.owner_id=o.id) AS a{i}")
+                      |> String.concat ","
+                  let sql = $"SELECT {projections} FROM owners o"
+                  checkScalarAggregate session (sql + " ORDER BY o.id") [ matched; missing; last ] types
+                  checkScalarAggregate session (sql + " WHERE 0") [] types
+
           testCase "projected scalar aggregates declare numeric wire types before rows exist"
           <| fun _ ->
               let session = create 1 (Fsdb.Storage.create ())
@@ -4744,19 +4795,7 @@ let tests =
               let session, _ = handle session "CREATE TABLE projected(k BIGINT,parent_key INT,payload DOUBLE,amount DOUBLE)"
               let session, _ = handle session "INSERT INTO parent VALUES (1),(2)"
               let session, _ = handle session "INSERT INTO child VALUES (1,1,0,0.00),(2,1,1,0.01),(3,1,1,0.01)"
-              let shapes (columns: ColumnMetadata list) =
-                  columns |> List.map (fun column -> column.TypeId, column.ColumnLength, column.Decimals, column.Flags)
-              let check sql expectedRows expectedMetadata =
-                  let resultSession, result = handle session sql
-                  match result with
-                  | ResultSet(_, rows) -> Expect.equal rows expectedRows sql
-                  | other -> failtestf "expected scalar aggregate rows, got %A" other
-                  Expect.equal (shapes resultSession.LastResultColumnMetadata) expectedMetadata "text descriptors"
-                  match prepareStatementForSession session sql with
-                  | Ok(statement, parameterCount) ->
-                      let _, columns = preparedMetadata session statement parameterCount
-                      Expect.equal (columns |> List.map _.Metadata |> shapes) expectedMetadata "prepared descriptors"
-                  | Error error -> failtestf "expected projected aggregate to prepare, got %A" error
+              let check = checkScalarAggregate session
               let derived = "(SELECT id AS k,pid AS parent_key,n AS payload,d AS amount FROM child)"
               let withCte = "WITH projected(k,parent_key,payload,amount) AS (SELECT id,pid,n,d FROM child) "
               let expected =

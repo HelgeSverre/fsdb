@@ -9149,6 +9149,59 @@ and private metadataOfExpr (ctx: EvalContext) (expr: Expr) : ColumnMetadata opti
     finally
         if ownsCache then metadataInferenceCache.Value <- null
 
+and private scalarAggregateSource (ctx: EvalContext) source =
+    let describeSource () =
+        let merged =
+            match source with
+            | FromSubquery(PlainSelect body, _) -> not (selectRequiresMaterialization body)
+            | _ -> false
+        describeQueryColumnDescriptorsInScope ctx.Store ctx.Registry ctx.DbName (SourceBody source) (Some ctx) (fun _ -> Ok())
+        |> Result.toOption
+        |> Option.map (List.map (fun descriptor ->
+            descriptor.Column, if merged then descriptor.WireMetadata else None))
+    let sourceColumns =
+        match source with
+        | FromTable tableRef ->
+            let name = tableRef.Table.ToLowerInvariant()
+            let describedCtes = DynamicScope.valueOrDefault Map.empty describedCteScope
+            if tableRef.Database.IsNone
+               && (Map.containsKey name describedCtes || Map.containsKey name (currentCteScope ())) then
+                describeSource ()
+            else
+                let database = tableRef.Database |> Option.defaultValue ctx.DbName
+                if equalsIgnoreCase database "fsdb" && ctx.Store.VirtualTables.ContainsKey(name) then None
+                else
+                    InformationSchema.findTable ctx.Store.Catalog database tableRef.Table
+                    |> Result.toOption
+                    |> Option.map (fun table -> table.Columns |> List.map (fun column -> column, None))
+        | FromSubquery _ -> describeSource ()
+        | _ -> None
+
+    Option.map2 (fun qualifier columns -> qualifier, columns) (FromItem.tryQualifier source) sourceColumns
+    |> Option.map (fun (qualifier, columns) ->
+        // Stored integers use their type's precision. A merged
+        // expression retains the width of the expression itself.
+        let columns =
+            columns |> List.map (fun (column, expressionMetadata) ->
+                let width =
+                    match expressionMetadata with
+                    | Some metadata when isIntegerMetadata metadata && metadata.ColumnLength > 0u ->
+                        Some(int metadata.ColumnLength)
+                    | _ ->
+                        match column.Type with
+                        | TTinyInt unsigned -> Some(if unsigned then 3 else 4)
+                        | TSmallInt unsigned -> Some(if unsigned then 5 else 6)
+                        | TMediumInt unsigned -> Some(if unsigned then 8 else 9)
+                        | TInt unsigned -> Some(if unsigned then 10 else 11)
+                        | TBigInt _ -> Some 20
+                        | TBool -> Some 4
+                        | _ -> None
+                match width with
+                | Some width ->
+                    { column with NumericDisplay = Some { Width = Some width; Decimals = None; ZeroFill = false } }
+                | None -> column)
+        qualifier, columns)
+
 and private tryScalarNumericAggregateMetadata (ctx: EvalContext) (select: SelectStmt) =
     match select.From, select.Projections with
     | _, [ { Expression = FuncCall(name, _) } ]
@@ -9168,61 +9221,16 @@ and private tryScalarNumericAggregateMetadata (ctx: EvalContext) (select: Select
     | Some source, [ { Expression = FuncCall(name, [ _ ]) as projection } ]
         when (equalsIgnoreCase name "SUM" || equalsIgnoreCase name "AVG" || equalsIgnoreCase name "MIN" || equalsIgnoreCase name "MAX")
              && Functions.isUnmodifiedBuiltinAggregate name ctx.Registry
-             && select.Joins.IsEmpty
              && select.Ctes.IsEmpty ->
-        let describeSource () =
-            let merged =
-                match source with
-                | FromSubquery(PlainSelect body, _) -> not (selectRequiresMaterialization body)
-                | _ -> false
-            describeQueryColumnDescriptorsInScope ctx.Store ctx.Registry ctx.DbName (SourceBody source) (Some ctx) (fun _ -> Ok())
-            |> Result.toOption
-            |> Option.map (List.map (fun descriptor ->
-                descriptor.Column, if merged then descriptor.WireMetadata else None))
-        let sourceColumns =
-            match source with
-            | FromTable tableRef ->
-                let name = tableRef.Table.ToLowerInvariant()
-                let describedCtes = DynamicScope.valueOrDefault Map.empty describedCteScope
-                if tableRef.Database.IsNone
-                   && (Map.containsKey name describedCtes || Map.containsKey name (currentCteScope ())) then
-                    describeSource ()
-                else
-                    let database = tableRef.Database |> Option.defaultValue ctx.DbName
-                    if equalsIgnoreCase database "fsdb" && ctx.Store.VirtualTables.ContainsKey(name) then None
-                    else
-                        InformationSchema.findTable ctx.Store.Catalog database tableRef.Table
-                        |> Result.toOption
-                        |> Option.map (fun table -> table.Columns |> List.map (fun column -> column, None))
-            | FromSubquery _ -> describeSource ()
-            | _ -> None
-
-        Option.map2 (fun qualifier columns -> qualifier, columns) (FromItem.tryQualifier source) sourceColumns
-        |> Option.bind (fun (qualifier, columns) ->
-            // Stored integers use their type's precision. A merged
-            // expression retains the width of the expression itself.
-            let columns =
-                columns |> List.map (fun (column, expressionMetadata) ->
-                    let width =
-                        match expressionMetadata with
-                        | Some metadata when isIntegerMetadata metadata && metadata.ColumnLength > 0u ->
-                            Some(int metadata.ColumnLength)
-                        | _ ->
-                            match column.Type with
-                            | TTinyInt unsigned -> Some(if unsigned then 3 else 4)
-                            | TSmallInt unsigned -> Some(if unsigned then 5 else 6)
-                            | TMediumInt unsigned -> Some(if unsigned then 8 else 9)
-                            | TInt unsigned -> Some(if unsigned then 10 else 11)
-                            | TBigInt _ -> Some 20
-                            | TBool -> Some 4
-                            | _ -> None
-                    match width with
-                    | Some width ->
-                        { column with NumericDisplay = Some { Width = Some width; Decimals = None; ZeroFill = false } }
-                    | None -> column)
+        FromItem.leaves (FromJoinGroup(source, select.Joins))
+        |> List.map (scalarAggregateSource ctx)
+        |> tryAllSome
+        |> Option.bind (fun sources ->
+            let columns = List.collect snd sources
+            let qualifiers = qualifierRanges sources
             let inner =
-                contextFactory ctx.Store ctx.Registry ctx.DbName (columnIndexOf columns)
-                    (singleQualifier qualifier columns) (Some ctx) (probeRow columns)
+                contextFactory ctx.Store ctx.Registry ctx.DbName (columnIndexOf columns) qualifiers (Some ctx) (probeRow columns)
+                |> joinOutputScope qualifiers select.From select.Joins
             metadataOfExpr inner projection)
         |> Option.filter (fun metadata ->
             isIntegerMetadata metadata || metadata.TypeId = TypeNewDecimal
