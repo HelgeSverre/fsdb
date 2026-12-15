@@ -38,7 +38,10 @@ reversed rings, contact cycles, boundary-only vertices, antimeridian and polar
 configurations, and global shapes with seed 9176. It also rechecks the two
 recorded global component relations. The [rounded contact cases](../../findings/2026-12-15-geographic-rounded-contacts.md)
 vary the separation of the tips, the direction of a short edge, winding,
-and component order. For the overlay fixtures, MySQL generates the symmetric
+and component order. The [upper endpoint and short edge cases](../../findings/2026-12-15-geographic-upper-tips.md)
+also check bearings from below, exterior touches and whether a ring
+retains three edges when adjacent vertices compare equal by angle.
+For the overlay fixtures, MySQL generates the symmetric
 difference in both operand orders. Both engines read the same WKB and run
 `ST_IsValid`, so the comparison isolates the validators.
 

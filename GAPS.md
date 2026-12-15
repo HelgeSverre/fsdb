@@ -3734,8 +3734,12 @@ implementation effort:
    polar cases, and global inputs across WGS 84, GRS 1980, and Clarke 1866.
    [Rounded geographic contacts](torture/findings/2026-12-15-geographic-rounded-contacts.md)
    also account for the directions of the arcs at nearly coincident tips
-   and at shared vertices with one very short edge. Some contacts within
-   floating-point tolerance and some three-component results still differ.
+   and at shared vertices with one very short edge.
+   [Upper endpoints and short edges](torture/findings/2026-12-15-geographic-upper-tips.md)
+   now use the bearings of the remaining arcs and require three angularly
+   distinct edges in a ring. The maintained polygon probe matches across
+   all three SRIDs. Very thin rings, rounded contacts and some three-component
+   results still differ in the wider stress samples.
    [Global and antipodal containment counterexamples](torture/findings/2026-10-16-geographic-global-containment.md)
    now use Boost-shaped geographic winding and ring orientation; 3,600 random
    global point probes and 1,200 random, vertex, and antipodal probes matched

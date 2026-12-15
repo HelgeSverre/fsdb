@@ -97,5 +97,6 @@ their error rates do not estimate application-level compatibility.
 No previously matching comparison in these samples changed to a mismatch.
 The largest remaining group is near-coincident tips with ambiguous sides.
 The separate 375-case sample of very short rings stayed at 166 differences
-on all three platforms. The changes affect validity only. The geometry
+on all three platforms. The [follow-up on upper tips and short edges](2026-12-15-geographic-upper-tips.md)
+reduced that count to 71. The changes affect validity only. The geometry
 type, area, and ring selection of `ST_SymDifference` remain separate gaps.
