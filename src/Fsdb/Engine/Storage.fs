@@ -9516,18 +9516,23 @@ let private indexSamples = ConditionalWeakTable<Map<string, int64>, IndexSample 
 let private rowsPerKey rows distinct =
     max 1.0 (float rows / float (max 1 distinct))
 
+let private sampleIndexes (table: Table) =
+    table.SecondaryIndex
+    |> Map.map (fun _ buckets -> rowsPerKey table.RowsArray.Count buckets.Count)
+    |> RowsPerKey
+
 let internal observeTableOpen connection (table: Table) =
     if not table.SecondaryIndex.IsEmpty then
-        let sample () =
-            table.SecondaryIndex
-            |> Map.map (fun _ buckets -> rowsPerKey table.RowsArray.Count buckets.Count)
-            |> RowsPerKey
-        let initial _ =
-            if table.RowsArray.Count = 0 then ref (OpenedBy connection) else ref (sample ())
-        let slot = indexSamples.GetValue(table.ReadIndexRevisions, initial)
+        let slot =
+            match indexSamples.TryGetValue table.ReadIndexRevisions with
+            | true, slot -> slot
+            | _ ->
+                indexSamples.GetValue(table.ReadIndexRevisions, fun _ ->
+                    if table.RowsArray.Count = 0 then ref (OpenedBy connection)
+                    else ref (sampleIndexes table))
         match Volatile.Read(&slot.contents) with
         | OpenedBy first as previous when first <> connection ->
-            Interlocked.CompareExchange(&slot.contents, sample (), previous) |> ignore
+            Interlocked.CompareExchange(&slot.contents, sampleIndexes table, previous) |> ignore
         | _ -> ()
 
 let internal estimatedRowsPerProbe (table: Table) (index: EqualityIndexMatch) =
@@ -9554,7 +9559,11 @@ let analyzeTable (store: Store) (dbName: string) (tableName: string) : Result<un
         if not revisions.IsEmpty then
             let estimates =
                 statistics.IndexCardinality
-                |> Map.map (fun _ counts -> List.tryHead counts |> Option.map (rowsPerKey statistics.RowEstimate) |> Option.defaultValue 1.0)
+                |> Map.map (fun _ counts ->
+                    counts
+                    |> List.tryHead
+                    |> Option.map (rowsPerKey statistics.RowEstimate)
+                    |> Option.defaultValue 1.0)
             indexSamples.AddOrUpdate(revisions, ref (RowsPerKey estimates)))
 
 let private flushTableFullText flushPostings table =

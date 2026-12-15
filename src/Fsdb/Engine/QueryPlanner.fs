@@ -103,18 +103,19 @@ let chooseJoin leftRows rightRows distinctRightKeys =
 
 /// MySQL costs the written IN predicate before attaching it to the
 /// driving key. Keep fractional estimates through the sort comparison.
-type private JoinInput =
-    { Rows: float
-      Filtered: float
-      RowsPerProbe: float option }
+type internal NumericJoinInput =
+    private
+        { Rows: float
+          Filtered: float
+          RowsPerProbe: float option }
 
-let private numericJoinInput (rowCount, candidates, rowsPerProbe) =
+let internal numericJoinInput rowCount candidates rowsPerProbe =
     let rows = float rowCount
     let filtered =
         match candidates with
         | None -> rows
         | Some count ->
-            // Each constant selects at least one row or 10%, capped at half the table.
+            // MySQL caps IN selectivity at half the table, with a one-row floor.
             let estimate = float count * max 1.0 (0.1 * rows)
             min rows (max 1.0 (min (0.5 * rows) estimate))
     { Rows = rows; Filtered = filtered; RowsPerProbe = rowsPerProbe }
@@ -130,13 +131,14 @@ let private numericJoinCost ordered first second =
         | None -> page + evaluation * (second.Rows - second.Filtered), first.Filtered * second.Filtered
     let scan = page + evaluation * first.Rows
     let sort = if ordered then output else 0.0
-    scan + access + evaluation * output + sort, second.RowsPerProbe.IsNone, second.RowsPerProbe, first.Filtered
+    let cost = scan + access + evaluation * output + sort
+    // Break ties in favor of a selective probe, then the smaller driving input.
+    cost, second.RowsPerProbe.IsNone, second.RowsPerProbe, first.Filtered, first.Rows
 
 let internal preferRightNumericJoin ordered left right =
-    let left = numericJoinInput left
-    let right = numericJoinInput right
     // MySQL explores an unindexed source first, then the smaller scan.
-    // A cheaper prefix that yields at most one whole row can prune its rival.
+    // A cheaper prefix can prune its rival when the driving index would
+    // otherwise be unused or the estimate rounds down to a single row.
     let priority input = input.RowsPerProbe.IsSome, input.Rows
     let dominates first second =
         first.Rows <= second.Rows && first.Filtered <= second.Filtered

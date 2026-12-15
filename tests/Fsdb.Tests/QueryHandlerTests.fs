@@ -1881,7 +1881,8 @@ let tests =
               let run = queryFixture numericJoinTables
               let check expected sql = run sql |> expectIds expected sql
               let execute sql = TestSupport.Sql.expectOk (run sql) sql
-              let sources = [ "names d JOIN labels o"; "labels o JOIN names d" ]
+              let namesFirst = "names d JOIN labels o"
+              let sources = [ namesFirst; "labels o JOIN names d" ]
 
               for source in sources do
                   let sql = numericJoinSql source "d"
@@ -1890,7 +1891,7 @@ let tests =
                   check [ 2; 1 ] (sql + " ORDER BY d.id DESC")
 
               execute "ANALYZE TABLE labels"
-              check [ 1; 2 ] (numericJoinSql sources.Head "d" + " ORDER BY d.id")
+              check [ 1; 2 ] (numericJoinSql namesFirst "d" + " ORDER BY d.id")
               execute "ANALYZE TABLE names"
               for source in sources do
                   check [ 2 ] (numericJoinSql source "d" + " ORDER BY d.id")
