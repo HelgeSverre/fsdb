@@ -17,6 +17,19 @@ let private setup () =
     expectOk (run store "INSERT INTO receipts VALUES (1, 1, 42.50, 0.97), (2, 2, 8.40, 0.94)") "seed receipts"
     store
 
+let private joinedKeyFixture definition =
+    let store = Fsdb.Storage.create ()
+    for sql in
+        [ "CREATE TABLE a(id INT PRIMARY KEY, x INT)"
+          "CREATE TABLE b(id INT PRIMARY KEY, y INT)"
+          "CREATE TABLE steps(k INT PRIMARY KEY, delta INT)"
+          "INSERT INTO a VALUES (1,10),(2,20),(3,30)"
+          "INSERT INTO b VALUES (1,100),(2,200),(4,400)"
+          "INSERT INTO steps VALUES (1,1),(2,2),(3,3),(4,4),(5,5)"
+          $"CREATE VIEW pairs AS {definition}" ] do
+        expectOk (run store sql) sql
+    store
+
 let tests =
     testList
         "views"
@@ -2303,6 +2316,32 @@ let tests =
                   (rows store "SELECT id,n FROM join_form_left ORDER BY id")
                   [ [ Some "1"; Some "13" ]; [ Some "2"; Some "20" ] ]
                   "each join form writes the left table"
+
+          testCase "merged view keys in SELECT * expose one writable inner join column"
+          <| fun _ ->
+              let store = joinedKeyFixture "SELECT * FROM a JOIN b USING(id)"
+              Expect.equal (run store "UPDATE pairs SET id=id+10") (Affected 2UL) "both matched rows"
+              Expect.equal (rows store "SELECT id FROM a ORDER BY id")
+                  [ [ Some "3" ]; [ Some "11" ]; [ Some "12" ] ] "the left operand owns the merged key"
+              Expect.equal (rows store "SELECT id FROM b ORDER BY id")
+                  [ [ Some "1" ]; [ Some "2" ]; [ Some "4" ] ] "the other key stays put"
+
+          testCase "merged view keys never redirect a write from a derived source to a physical partner"
+          <| fun _ ->
+              let store = joinedKeyFixture "SELECT id,x,y,x+y AS total FROM (SELECT id,x FROM a) s JOIN b USING(id)"
+              for sql in
+                  [ "UPDATE pairs SET id=id+10"
+                    "UPDATE pairs d JOIN steps ON d.id=k SET d.id=d.id+10"
+                    "UPDATE steps JOIN pairs d ON d.id=k SET d.x=0"
+                    "UPDATE pairs d JOIN steps ON d.id=k SET id=9 WHERE d.id=1" ] do
+                  TestSupport.Sql.expectError 1288 (run store sql) sql
+              for sql in
+                  [ "UPDATE pairs d JOIN steps ON d.id=k SET d.total=0"
+                    "UPDATE steps JOIN pairs d ON d.id=k SET total=0" ] do
+                  TestSupport.Sql.expectError 1348 (run store sql) sql
+              Expect.equal (rows store "SELECT id FROM b ORDER BY id")
+                  [ [ Some "1" ]; [ Some "2" ]; [ Some "4" ] ] "a matching name does not grant a write target"
+              Expect.equal (run store "UPDATE pairs SET y=y+10") (Affected 2UL) "physical column"
 
           testCase "subquery views follow MySQL updateability boundaries"
           <| fun _ ->

@@ -3016,74 +3016,54 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                 if sources.Length <> sourceItems.Length || unsafeNestedShadow || unsupportedJoinedSourcePosition then
                     None
                 else
-                    let coalescedNames =
-                        (sources |> List.tail, select.Joins)
-                        ||> List.zip
-                        |> List.fold
-                            (fun (seen, merged) (source, join) ->
-                                let sourceNames = source.Columns |> List.map _.ToLowerInvariant() |> Set.ofList
-                                let shared =
-                                    if join.Kind = NaturalJoin then Set.intersect seen sourceNames
-                                    else join.Using |> List.map _.ToLowerInvariant() |> Set.ofList
-                                Set.union seen sourceNames, Set.union merged shared)
-                            (sources.Head.Columns |> List.map _.ToLowerInvariant() |> Set.ofList, Set.empty)
-                        |> snd
+                    let sourceFor qualifier =
+                        sources |> List.tryFind (fun source -> equalsIgnoreCase source.Qualifier qualifier)
 
-                    let directTarget =
-                        function
-                        | QualifiedCol(qualifier, column) ->
-                            sources
-                            |> List.tryFind (fun source -> source.Qualifier.Equals(qualifier, System.StringComparison.OrdinalIgnoreCase))
-                            |> Option.bind (fun source -> source.Targets |> Map.tryFind (column.ToLowerInvariant()))
-                        | Col column ->
-                            let targets =
-                                sources
-                                |> List.choose (fun source -> source.Targets |> Map.tryFind (column.ToLowerInvariant()))
+                    let columnsOf qualifier =
+                        sourceFor qualifier |> Option.map _.Columns |> Option.defaultValue []
 
-                            match targets with
-                            | [ target ] -> Some target
-                            | target :: _ when Set.contains (column.ToLowerInvariant()) coalescedNames -> Some target
-                            | _ -> None
+                    // USING and NATURAL choose the owner before we check writability.
+                    // A read-only key must never fall through to its join partner.
+                    let logicalColumns =
+                        FromItem.logicalSelectColumns columnsOf select |> Result.defaultValue []
+
+                    let resolveColumn = function
+                        | Col name ->
+                            logicalColumns
+                            |> List.filter (fun column -> equalsIgnoreCase column.Name name)
+                            |> List.tryExactlyOne
+                            |> Option.map _.Expression
+                        | QualifiedCol _ as column -> Some column
                         | _ -> None
 
-                    let expandedProjections =
-                        select.Projections
-                        |> List.collect (fun ({ Expression = expression } as projection) ->
-                            match expression with
-                            | Star None ->
-                                sources
-                                |> List.collect (fun source ->
-                                    source.Columns |> List.map (fun column -> Projection.create (QualifiedCol(source.Qualifier, column)) None))
-                            | Star(Some qualifier) ->
-                                sources
-                                |> List.tryFind (fun source -> source.Qualifier.Equals(qualifier, System.StringComparison.OrdinalIgnoreCase))
-                                |> Option.map (fun source ->
-                                    source.Columns |> List.map (fun column -> Projection.create (QualifiedCol(source.Qualifier, column)) None))
-                                |> Option.defaultValue [ projection ]
-                            | _ -> [ projection ])
+                    let lookup field reference =
+                        match resolveColumn reference with
+                        | Some(QualifiedCol(qualifier, column)) ->
+                            sourceFor qualifier
+                            |> Option.bind (field >> Map.tryFind (column.ToLowerInvariant()))
+                        | _ -> None
 
-                    let rewriteOuterReference =
-                        function
-                        | QualifiedCol(sourceName, column) ->
-                            sources
-                            |> List.tryFind (fun source -> equalsIgnoreCase source.Qualifier sourceName)
-                            |> Option.bind (fun source -> source.Expressions |> Map.tryFind (column.ToLowerInvariant()))
+                    let directTarget = lookup _.Targets
+                    let rewriteColumn = lookup _.Expressions
+                    let rewriteOuterReference = function
+                        | QualifiedCol _ as column -> rewriteColumn column
                         | _ -> None
 
                     let rewriteSources expression =
                         expression
                         |> Expression.rewriteSubqueryOuterReferences rewriteOuterReference
-                        |> Expression.rewrite (function
-                            | Col column ->
-                                let expressions =
-                                    sources
-                                    |> List.choose (fun source -> source.Expressions |> Map.tryFind (column.ToLowerInvariant()))
+                        |> Expression.rewrite rewriteColumn
 
-                                match expressions with
-                                | [ expression ] -> Some expression
-                                | expression :: _ when Set.contains (column.ToLowerInvariant()) coalescedNames -> Some expression
-                                | _ -> None
-                            | reference -> rewriteOuterReference reference)
+                    let expandedProjections =
+                        select.Projections
+                        |> List.collect (fun projection ->
+                            match projection.Expression with
+                            | Star None ->
+                                logicalColumns |> List.map (fun column -> Projection.create column.Expression None)
+                            | Star(Some qualifier) ->
+                                columnsOf qualifier
+                                |> List.map (fun column -> Projection.create (QualifiedCol(qualifier, column)) None)
+                            | _ -> [ projection ])
 
                     let rewriteJoinedTable =
                         let rewriteSelect = Expression.rewriteSelectExpressions rewriteOuterReference
@@ -3159,11 +3139,6 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                 (List.tail sources)
 
                         let joinsAfterExpandedFirstSource (original: TableRef) =
-                            let columnsOf qualifier =
-                                sources
-                                |> List.tryFind (fun source -> equalsIgnoreCase source.Qualifier qualifier)
-                                |> Option.map _.Columns
-                                |> Option.defaultValue []
                             let initial = FromItem.logicalColumns columnsOf (FromTable original)
                             let expanded, _ =
                                 List.zip3 select.Joins (List.tail sources) rewrittenJoins
@@ -3237,11 +3212,6 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
                                     | FromTable physical ->
                                         let nestedJoins = sources.[leadingCount].JoinedSources
                                         let leadingDerived = sources |> List.take leadingCount
-                                        let columnsOf qualifier =
-                                            sources
-                                            |> List.tryFind (fun source -> source.Qualifier.Equals(qualifier, System.StringComparison.OrdinalIgnoreCase))
-                                            |> Option.map _.Columns
-                                            |> Option.defaultValue []
                                         let movedJoins = select.Joins |> List.take leadingCount
                                         let leftColumns =
                                             movedJoins
@@ -30395,6 +30365,14 @@ let private rewriteViewExpression (view: UpdatableView) (expression: Expr) =
             | None -> Some(QualifiedCol("__fsdb_view", name))
         | _ -> None) expression
 
+let private assignsViewColumn (assignments: Assignment list) (source: TableRef) (view: UpdatableView) =
+    let qualifier = source.Alias |> Option.defaultValue source.Table
+    assignments
+    |> List.exists (fun assignment ->
+        match assignment.Table with
+        | Some owner -> equalsIgnoreCase owner qualifier
+        | None -> Map.containsKey (assignment.Column.ToLowerInvariant()) view.Expressions)
+
 let private writableViewFirst (store: Store) (defaultDatabase: string) (update: UpdateStmt) =
     // The mutation wrapper removes declarations after materializing them.
     // Later view rewrites must still recognize names in that active scope.
@@ -30443,13 +30421,7 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
     let conjunction = function
         | [] -> Lit(VInt 1L)
         | first :: rest -> rest |> List.fold (fun soFar next -> BinOp(And, soFar, next)) first
-    let writesView (source: TableRef) (view: UpdatableView) =
-        let qualifier = source.Alias |> Option.defaultValue source.Table
-        update.Assignments
-        |> List.exists (fun assignment ->
-            match assignment.Table with
-            | Some owner -> equalsIgnoreCase owner qualifier
-            | None -> Map.containsKey (assignment.Column.ToLowerInvariant()) view.Targets)
+    let writesView = assignsViewColumn update.Assignments
     let precedingSource prior =
         match prior with
         | [] -> FromTable update.From
@@ -30744,12 +30716,7 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
         let qualifier = update.From.Alias |> Option.defaultValue update.From.Table
         let firstViewIsUnassigned =
             match tryJoinedUpdateView store database update.From.Table with
-            | Some view ->
-                update.Assignments
-                |> List.forall (fun assignment ->
-                    match assignment.Table with
-                    | Some owner -> not (equalsIgnoreCase owner qualifier)
-                    | None -> not (Map.containsKey (assignment.Column.ToLowerInvariant()) view.Targets))
+            | Some view -> not (writesView update.From view)
             | None ->
                 tryStoredViewDefinition store database update.From.Table
                 |> Option.exists (fun _ ->
@@ -30762,15 +30729,9 @@ let private writableViewFirst (store: Store) (defaultDatabase: string) (update: 
 let private targetsFirstJoinedView (store: Store) (defaultDatabase: string) (update: UpdateStmt) =
     let update = writableViewFirst store defaultDatabase update
     let database = update.From.Database |> Option.defaultValue defaultDatabase
-    let qualifier = update.From.Alias |> Option.defaultValue update.From.Table
 
     tryJoinedUpdateView store database update.From.Table
-    |> Option.exists (fun view ->
-        update.Assignments
-        |> List.exists (fun assignment ->
-            match assignment.Table with
-            | Some owner -> equalsIgnoreCase owner qualifier
-            | None -> Map.containsKey (assignment.Column.ToLowerInvariant()) view.Targets))
+    |> Option.exists (assignsViewColumn update.Assignments update.From)
 
 /// View-local aliases must stay distinct when a joined UPDATE flattens
 /// multiple view definitions into one mutation source list.
@@ -30961,6 +30922,19 @@ let private rewriteStandaloneViewDelete (view: UpdatableView) delete =
             else delete.OrderBy |> List.map (fun (expression, direction) -> rewrite expression, direction)
         Limit = delete.Limit |> Option.map rewrite }
 
+let private viewUpdateTarget (view: UpdatableView) qualifier (column: string) =
+    let name = column.ToLowerInvariant()
+    let isDerived owner (join: Join) =
+        match join.Table with
+        | FromSubquery(_, alias) | FromLateral(_, alias) | FromJsonTable(_, _, _, alias) -> equalsIgnoreCase alias owner
+        | _ -> false
+    match Map.tryFind name view.Targets, Map.tryFind name view.Expressions with
+    | Some target, _ -> Ok target
+    | None, None -> Error(1054, $"Unknown column '{column}' in field list")
+    | None, Some(QualifiedCol(owner, _)) when view.UpdateJoins |> List.exists (isDerived owner) ->
+        Error(nonUpdatableTarget "UPDATE" qualifier)
+    | None, Some _ -> Error(1348, $"Column '{column}' is not updatable")
+
 let private rewriteStandaloneViewUpdate (view: UpdatableView) (update: UpdateStmt) : Result<UpdateStmt * ViewColumnTarget, EvalError> =
     if not view.UpdateJoins.IsEmpty && (not view.OrderBy.IsEmpty || not update.OrderBy.IsEmpty) then
         Error(1221, "Incorrect usage of UPDATE and ORDER BY")
@@ -30969,23 +30943,8 @@ let private rewriteStandaloneViewUpdate (view: UpdatableView) (update: UpdateStm
     else
         let rewrite = rewriteViewExpression view
         let assign (assignment: Assignment) =
-            match Map.tryFind (assignment.Column.ToLowerInvariant()) view.Targets with
-            | Some target -> Ok(assignment, target)
-            | None when view.OrderedColumns |> List.exists (equalsIgnoreCase assignment.Column) ->
-                let belongsToDerived =
-                    match Map.tryFind (assignment.Column.ToLowerInvariant()) view.Expressions with
-                    | Some(QualifiedCol(qualifier, _)) ->
-                        view.UpdateJoins
-                        |> List.exists (fun join ->
-                            match join.Table with
-                            | FromSubquery(_, name)
-                            | FromJsonTable(_, _, _, name) -> equalsIgnoreCase qualifier name
-                            | _ -> false)
-                    | _ -> false
-
-                if belongsToDerived then Error(nonUpdatableTarget "UPDATE" update.From.Table)
-                else Error(1348, sprintf "Column '%s' is not updatable" assignment.Column)
-            | None -> Error(1054, sprintf "Unknown column '%s' in field list" assignment.Column)
+            let qualifier = update.From.Alias |> Option.defaultValue update.From.Table
+            viewUpdateTarget view qualifier assignment.Column |> Result.map (fun target -> assignment, target)
 
         update.Assignments
         |> traverse assign
@@ -39119,9 +39078,8 @@ let rec private executeAsWithViewSources
                         | [] -> Error(1054, sprintf "Unknown column '%s' in field list" assignment.Column)
                         | _ -> Error(1052, sprintf "Column '%s' in field list is ambiguous" assignment.Column)
                     else
-                        match Map.tryFind (assignment.Column.ToLowerInvariant()) view.Targets with
-                        | Some target -> Ok(assignment, Some target)
-                        | None -> Error(1054, sprintf "Unknown column '%s' in field list" assignment.Column))
+                        viewUpdateTarget view viewQualifier assignment.Column
+                        |> Result.map (fun target -> assignment, Some target))
             with
             | Error(code, message) -> ids, Err(code, message)
             | Ok assignments ->
