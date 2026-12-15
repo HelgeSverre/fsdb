@@ -28084,6 +28084,40 @@ and private fullTextMutationSources
                   Rewrite = substituteExprs replacements
                   ViewScores = viewScores }))
 
+/// Substitute outer keys only in the index probe. The original WHERE still
+/// filters scored rows. In a positive AND/OR tree a comparison with NULL
+/// cannot admit a row, so only that alternative can be discarded.
+and private bindFullTextProbe (source: FullTextPhysicalSource) context predicate =
+    let columns = source.Table.Columns
+    let scope = correlatedProbeSource source.Qualifier columns
+    let tryBound indexed bound =
+        match indexed, bound with
+        | Col name, _ when (tryRoutineVariable name).IsSome -> None
+        | _, (Col _ | QualifiedCol _) ->
+            tryCorrelatedInnerColumn scope indexed
+            |> Option.bind (fun name -> columns |> List.tryFind (fun column -> equalsIgnoreCase column.Name name))
+            |> Option.filter (fun column ->
+                (isExactNumericIndexType column.Type || isTextColumn (Some column))
+                && tryColumnDefForExpr context bound |> Option.exists (compatibleEqualityColumns column))
+            |> Option.bind (fun _ -> tryCorrelatedOuterValue scope context bound)
+        | _ -> None
+
+    let rec bind = function
+        | BinOp(And, left, right) ->
+            Option.map2 (fun a b -> BinOp(And, a, b)) (bind left) (bind right)
+        | BinOp(Or, left, right) ->
+            match bind left, bind right with
+            | Some a, Some b -> Some(BinOp(Or, a, b))
+            | remaining, None | None, remaining -> remaining
+        | BinOp((Eq | Lt | Lte | Gt | Gte as op), left, right) as comparison ->
+            match tryBound left right, tryBound right left with
+            | Some VNull, _ | _, Some VNull -> None
+            | Some value, _ -> Some(BinOp(op, left, Lit value))
+            | _, Some value -> Some(BinOp(op, Lit value, right))
+            | _ -> Some comparison
+        | term -> Some term
+    bind predicate
+
 /// The fulltext pre-pass: like `runWindowedSelect`, each distinct
 /// `MATCH ... AGAINST` becomes a synthetic score column computed over its
 /// owning physical table ahead of WHERE. The augmented sources then enter
@@ -28207,7 +28241,13 @@ and private runFullTextSelect
 
                             match source.Item, candidatePredicate with
                             | FromTable tableRef, Some predicate when select.Locking.IsEmpty ->
-                                tryPhysicalReadCandidatesInTable store registry source.Table tableRef (Some predicate)
+                                let lookup = tryPhysicalReadCandidatesInTable store registry source.Table tableRef
+                                match outer with
+                                | Some context when select.Joins.IsEmpty ->
+                                    match bindFullTextProbe source context predicate with
+                                    | None -> Some(source.Table.Columns, [])
+                                    | Some bound -> lookup (Some bound)
+                                | _ -> lookup (Some predicate)
                             | _ -> None
 
                         let candidateIds =

@@ -238,6 +238,34 @@ let private correlatedCounts =
             let sql = query "*" $"d.owner_id=r.id AND MATCH({column}) AGAINST('生日')"
             TestSupport.Sql.expectError code (execute sql) sql
 
+let private correlatedBounds =
+    testCase "ngram probes bind each outer key without shadowing local columns" <| fun _ ->
+        let mutable calls = 0
+        let execute = observeVirtualRows (fun () -> calls <- calls + 1)
+        seedObservedCjkDocuments execute
+        for sql in
+            [ "CREATE TABLE probes(pos INT PRIMARY KEY,id INT,high_id INT,ref INT,str_id VARCHAR(14))"
+              "INSERT INTO probes VALUES (1,42,44,42,'042'),(2,43,45,43,'43'),(3,45,47,45,'045'),(4,999,1001,999,'999'),(5,NULL,NULL,NULL,NULL)" ] do
+            TestSupport.Sql.expectOk (execute sql) sql
+
+        let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
+        let verify key expected =
+            let sql = $"SELECT (SELECT COUNT(*) FROM cjk_docs d WHERE {key} AND {score}) FROM probes r ORDER BY r.pos"
+            calls <- 0
+            Expect.equal (ids (execute sql)) (List.map string expected) sql
+        let check key expected =
+            verify key expected
+            Expect.isLessThan calls 100 key
+
+        let counts = [ 10; 10; 0; 0; 0 ]
+        for key in [ "d.owner_id=r.id"; "r.id=d.owner_id"; "owner_id=ref" ] do
+            check key counts
+        check "(d.owner_id=r.id OR d.id=43)" [ 11; 10; 1; 1; 1 ]
+        check "d.id>=r.id AND d.id<=r.high_id" [ 3; 2; 2; 1; 0 ]
+        verify "owner_id=id" [ 80; 80; 80; 80; 80 ]
+        verify "d.owner_id=r.str_id" counts
+        verify "(d.owner_id=r.id OR d.id+0=43)" [ 11; 10; 1; 1; 1 ]
+
 let private outerJoinBounds =
     testCase "ngram bounds follow only the required matches of a join graph" <| fun _ ->
         let mutable calls = 0
@@ -309,6 +337,7 @@ let tests =
         [ outerScoreTests
           outerJoinBounds
           correlatedCounts
+          correlatedBounds
 
           testCase "equality join bounds restrict fulltext row preparation"
           <| fun _ ->
