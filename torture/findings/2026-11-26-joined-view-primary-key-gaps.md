@@ -367,7 +367,7 @@ taking an exclusive lock on that row.
 An expanded comparison covered 40 scans and matched 620 result,
 record-lock, and gap checks. It included SERIALIZABLE reads and
 explicit locks under REPEATABLE READ. MySQL and both Fsdb modes passed
-all 635 maintained schedule checks. Queries with competing access
+the 635 schedule checks then in the suite. Queries with competing access
 paths can visit different records. [MySQL LIMIT optimization](https://dev.mysql.com/doc/refman/8.4/en/limit-optimization.html).
 
 ### Reverse ordered limits
@@ -614,6 +614,12 @@ gate. Ordinary reads and explicit read locks can still proceed. Once
 the writer has passed that gate and queued for its table, a later global
 read-lock request waits behind it.
 
+The [commit schedules](2026-12-15-global-read-commit.md) also cover a
+global lock granted after a joined-view update finishes. The next
+`COMMIT`, `BEGIN` or `SET autocommit=1` waits to publish the update.
+After a timeout the ordinary write is discarded. A prepared XA branch
+remains available for another session to complete.
+
 `FOR UPDATE OF` marks the named source with write-intent metadata and
 leaves `FOR SHARE OF` sources in read mode. A joined `UPDATE` opens the
 audited physical source with write intent even when that source supplies
@@ -649,7 +655,10 @@ acquired before the blocked name. A second DDL request waits behind
 an existing reservation.
 [MySQL metadata lock victim selection](https://github.com/mysql/mysql-server/blob/mysql-8.4.11/sql/mdl.cc#L1689-L1727).
 
-MySQL and both Fsdb storage modes matched all 414 maintained checks.
+The original 414 checks matched in all three runs. The December 15
+expansion adds 19 commit checks, bringing the total to 654. Both Fsdb
+storage modes passed all 654. The [MySQL reruns](2026-12-15-global-read-commit.md#verification)
+also passed all 654 after four initial differences in reverse scans.
 
 Run the live schedules against disposable servers. Use `--data-dir`
 to run Fsdb with WAL. Omit `FSDB_PORT` for the MySQL reference alone.

@@ -113,8 +113,9 @@ The separate two-session checks cover lock waits and final rows.
 
 An additional 51 scalar checks with zero, one and two source rows match
 MySQL in both storage modes. The separate [joined-view schedule
-oracle](../scripts/joined-view-primary-gap-oracle.py) passes all 635 checks
-on MySQL and in both Fsdb modes.
+oracle](../scripts/joined-view-primary-gap-oracle.py) passed the 635 checks
+at the time on MySQL and in both Fsdb modes. The [later commit
+checks](2026-12-15-global-read-commit.md) bring that suite to 654.
 
 These measurements cover the selected precision boundary. Wider DECIMAL
 values, other optimizer choices and arbitrary materialized subqueries

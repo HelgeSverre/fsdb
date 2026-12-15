@@ -1,5 +1,10 @@
 # Calendar-part functional indexes on date columns
 
+The [December 15 recovery checks](2026-12-15-replace-key-order.md#durable-functional-keys)
+cover all eight direct calendar and date keys through WAL and snapshots.
+The initial implementation could use these keys in memory but failed
+when logging the table definition.
+
 Native MySQL 8.4.11 accepts `KEY ix_year ((YEAR(d)))` for a `DATE` column.
 For a selective `WHERE YEAR(d)=2024` lookup it reports `ref` access with a
 two-byte key, and returns both matching leap-day and year-end dates. The

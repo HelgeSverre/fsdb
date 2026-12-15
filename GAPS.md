@@ -90,6 +90,11 @@ sources, `JSON_TABLE`, expression subqueries, set operations, windows, rollups,
 and ordinary or recursive query-scoped CTEs. CTEs can lead UPDATE or DELETE and
 appear within set-operation branches.
 
+An [identical REPLACE](torture/findings/2026-12-15-replace-key-order.md#affected-rows)
+can report one affected row when the conflict is on the last unique key.
+Earlier unique keys, incoming foreign keys and DELETE triggers require
+the delete path. An AFTER INSERT trigger still runs in either case.
+
 The SELECT modifier pins the complete join order; table-level `STRAIGHT_JOIN`
 preserves its left-prefix dependencies while allowing independent inner joins
 to move earlier. The table form accepts ON, USING, or no condition and works in reads,
@@ -963,6 +968,12 @@ equal-cost cycles choose the newest participant.
 blocks [mixed temporary/permanent writes](torture/findings/2026-10-17-temporary-global-read-lock.md)
 until `UNLOCK TABLES`, including permanent writes whose SELECT source is
 temporary. The lock owner receives 1223 for the same mixed write.
+
+The [global read lock also delays publication](torture/findings/2026-12-15-global-read-commit.md)
+of earlier permanent writes, including joined-view updates. Ordinary commit
+timeouts discard those writes. A timed-out prepared XA completion remains
+recoverable. These waits use `lock_wait_timeout`. A queued global reader
+allows transactions to finish so an active writer can obtain its row lock.
 
 XA branches use the same private snapshots and conflict validation. Prepared
 branches detach from their sessions, survive WAL recovery, and remain invisible
@@ -2586,11 +2597,16 @@ and live limit reporting. `SHOW STATUS` exposes the `Com_*` registry and updates
 each implemented command family, including prepared statements, XA, HANDLER,
 routines, events, and administrative probes.
 
+`SHOW CREATE TABLE` and `SHOW INDEX` share [MySQL key ordering](torture/findings/2026-12-15-replace-key-order.md).
+The primary key leads, followed by unique, ordinary and full-text keys.
+Within unique keys the ordering accounts for nullability, prefixes and
+functional parts. Adding a unique key after a generated foreign-key index
+places the unique key first. The storage order of the catalog stays intact.
+
 | Gap | MySQL 8.4 | fsdb | Impact | Class |
 |---|---|---|---|---|
 | INFORMATION_SCHEMA breadth | INNODB_*, KEYWORDS, PLUGINS, spatial-reference catalogs, and usage views | MySQL 8.4's catalog names are present. `INNODB_TRX` projects active transaction identity, lifecycle, isolation, checks, logical write weight, and held row stripes; fields that require InnoDB's lock-memory and scheduling internals remain zero or NULL. Other InnoDB dictionary views project live table, column, index, statistics, and virtual-column metadata; physical diagnostics return truthful empty rowsets where fsdb has no matching buffer-pool, tablespace, compression, or metrics subsystem. `ST_SPATIAL_REFERENCE_SYSTEMS` exposes SRID 0 and fsdb's audited EPSG subset rather than MySQL's full registry | low | divergence |
 | Table statistics | estimates refreshed by ANALYZE TABLE | [Cached row and index-prefix estimates, session expiry, ANALYZE refresh, and recovery](torture/findings/2026-10-10-table-statistics.md) match the audited lifecycle; zero-expiry index reads can differ because InnoDB samples from state fsdb does not model. [Table-size metadata](torture/findings/2026-10-11-table-size-metadata.md) now shares a bounded-sample, page-rounded payload estimate across `INFORMATION_SCHEMA.TABLES` and `SHOW TABLE STATUS`, including the empty-table page and row-estimate-based average; it does not model InnoDB page splits or retained allocations, and exact row counts can differ from InnoDB samples. TablePlus shows a blank secondary-index size for the [audited table](torture/findings/2026-11-26-tableplus-compatibility.md#index-size-in-the-table-inspector) | low | divergence |
-| Index listing order | `SHOW CREATE TABLE` and `SHOW INDEX` list keys by class: `PRIMARY`, `NOT NULL` unique keys, nullable unique keys, ordinary keys, then `FULLTEXT`, each in creation order | both list keys in declaration order, so a key added before a unique key (such as a foreign-key index that Laravel-style DDL creates before a later `ADD UNIQUE`) precedes it, and a `FULLTEXT` key can precede ordinary keys; definitions and generated-index lifecycle match | low | divergence |
 | Optimizer cost overrides | `mysql.server_cost` and `mysql.engine_cost` values feed plan costs after `FLUSH OPTIMIZER_COSTS` | both tables expose MySQL's bootstrap rows, generated defaults, and mutable override columns; fsdb's shape-driven planner does not consume their overrides | low | divergence |
 | SHOW STATUS counters | Com_*, Innodb_*, Slow_queries, … | `Com_*` names have distinct session/global values and supported commands are live; [`Slow_queries` and fractional `long_query_time`](torture/findings/2026-10-10-slow-query-status.md) track completed text, prepared, and load statements including upload/file-read time and failed local uploads, and the global count appears in `COM_STATISTICS`, which counts itself as a question; [`Threads_running`](torture/findings/2026-10-10-running-thread-status.md) reflects active connections and the enabled scheduler; [global wire-byte totals](torture/findings/2026-10-11-global-wire-byte-status.md) include every connection while session totals remain local and `FLUSH STATUS` resets all active sessions' byte counts. [Connection attempts, aborted connection setup and established clients, the concurrent-connection high-water mark, and uptime since the last status flush](torture/findings/2026-10-11-connection-status-counters.md) now report live process values in both scopes. Wider engine/latency families remain absent ([`InformationSchema.fs`](src/Fsdb/Engine/InformationSchema.fs)) | low | divergence |
 | Logging | general log, slow log, error-log file | With `log_output=TABLE`, `mysql.general_log` records text queries, SQL/binary preparation and execution, successful wire Connect/Init DB/Quit events, `Field List` requests including failed lookups, and `Statistics`/`Debug` requests independently of the issuing transaction. `mysql.slow_log` now records completed text and binary prepared statements over `long_query_time`, including failures; scalar reads, single-table scans, `INSERT … SELECT` source reads, single-table UPDATE/DELETE, audited single-table FULLTEXT posting, explicit-sort, grouped SUM/GROUP BY, and index-only COUNT(*) and non-null literal/column reads, and audited two-source full-text-to-indexed-owner joins, including Boolean first-match and selective unbounded reversed-source planning, and audited inner/outer indexed and scan-shaped joins (including simple scan-shaped left equi-joins with early LIMIT, audited indexed right-side ON filters, and indexed two-table left joins with null-rejecting WHERE filters and audited OR/IN/BETWEEN/negated-range/integer-inequality bounds) count examined candidates, while other join shapes, broader full-text joins (including complex reversed predicates and multi-source cost choices) and broader full-text aggregate expressions, and other mutations need broader accounting and lock time is currently zero. `NONE` suppresses output. FILE logging is explicitly refused when enabled; other wire commands and an error-log file remain open. Diagnostics go to credential-redacted stderr ([`Log.fs`](src/Fsdb/Foundation/Log.fs), [general-log oracle](torture/findings/2026-10-11-general-log-baseline.md), [slow-log oracle](torture/findings/2026-10-11-slow-log-baseline.md)) | low | partial/refusal |
@@ -3581,6 +3597,8 @@ implementation effort:
    A [current-head 8/64/8 replay](benchmarks/results/2026-11-06-current-multidb-write-check.md)
    verified all 412 commits per database and measured 9.05/10.18/9.65 seconds;
    the wide-account phase remains within the earlier baseline variation.
+   The [global commit access comparison](benchmarks/results/2026-12-15-global-commit-access.md)
+   repeats that workload on both sides of the global read lock fix.
    The group-commit leader now drains successive batches iteratively. A
    continuously replenished queue previously grew one call frame per batch;
    the [focused regression and matched write check](benchmarks/results/2026-10-15-iterative-group-commit-drain.md)
