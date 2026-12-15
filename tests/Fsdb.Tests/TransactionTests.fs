@@ -32,6 +32,13 @@ let private runConcurrentInserts store writerCount insertSql =
     Expect.isTrue (completed.Wait(TimeSpan.FromSeconds 10.)) "every writer completes"
     inserts |> Array.map _.Result
 
+/// Wait for the contending task to block or finish while the owner still
+/// holds its lock. Tests can distinguish a timeout from an immediate result.
+let private observeLockWait (store: Fsdb.Storage.Store) (pending: Threading.Tasks.Task) (seconds: float) =
+    let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
+    let observed = Threading.SpinWait.SpinUntil((fun () -> blocked () || pending.IsCompleted), TimeSpan.FromSeconds seconds)
+    observed, observed && blocked ()
+
 let private globalReadLockTests =
     let run session sql expected =
         let next, result = handle session sql
@@ -7239,9 +7246,7 @@ let tests =
                   let owner = run owner "INSERT INTO gate VALUES(9007199254740994,19)" 1UL
                   let writer = run (create 2 store) "BEGIN" 0UL
                   let pending = Threading.Tasks.Task.Run(fun () -> handle writer (update "a.id=9007199254740993.00004e0"))
-                  let waiting () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let observed = Threading.SpinWait.SpinUntil((fun () -> waiting () || pending.IsCompleted), TimeSpan.FromSeconds 3.)
-                  let waited = observed && waiting ()
+                  let _, waited = observeLockWait store pending 3.0
                   run owner finish 0UL |> ignore
                   Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 4.)) "the owner released the key"
                   let writer, result = pending.Result
@@ -8983,9 +8988,7 @@ let tests =
                   let reader = run reader $"SELECT n FROM t{hint}{locking}" (ResultSet([ "n" ], rows))
                   let writer = create 2 store
                   let pending = Threading.Tasks.Task.Run(fun () -> handle writer "INSERT INTO t VALUES(80,3,33)")
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let observed = Threading.SpinWait.SpinUntil((fun () -> blocked () || pending.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasBlocked = blocked ()
+                  let observed, wasBlocked = observeLockWait store pending 3.0
                   run reader "ROLLBACK" (Affected 0UL) |> ignore
                   Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 4.0)) "the insert finishes after the reader ends"
                   Expect.isTrue observed "the insert either waits or finishes while the reader is open"
@@ -9019,9 +9022,7 @@ let tests =
                   | _ -> failtestf "unexpected result for %s in %s: %A" locking isolation result
                   let writer = create 3 store
                   let pending = Threading.Tasks.Task.Run(fun () -> handle writer "INSERT INTO t VALUES(26,6,260)")
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let observed = Threading.SpinWait.SpinUntil((fun () -> blocked () || pending.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasBlocked = blocked ()
+                  let observed, wasBlocked = observeLockWait store pending 3.0
                   run reader "ROLLBACK" (Affected 0UL) |> ignore
                   run holder "ROLLBACK" (Affected 0UL) |> ignore
                   Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 4.0)) "the insert finishes after the locks are released"
@@ -9058,9 +9059,7 @@ let tests =
                   let writer =
                       if expectedWait then writer else run writer "ROLLBACK" (Affected 0UL)
                   let pending = Threading.Tasks.Task.Run(fun () -> handle writer "INSERT INTO t VALUES(80,3,33)")
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let observed = Threading.SpinWait.SpinUntil((fun () -> blocked () || pending.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasBlocked = blocked ()
+                  let observed, wasBlocked = observeLockWait store pending 3.0
                   run reader "ROLLBACK" (Affected 0UL) |> ignore
                   Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 4.0)) predicate
                   Expect.isTrue observed predicate
@@ -9192,10 +9191,7 @@ let tests =
                       Threading.Tasks.Task.Run(fun () ->
                           handle writer
                               "INSERT INTO jobs SELECT 40,8,0,0 ON DUPLICATE KEY UPDATE k=7,stamp=5,payload=(@evaluations:=@evaluations+1)")
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let entered =
-                      Threading.SpinWait.SpinUntil((fun () -> blocked () || waiting.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasWaiting = entered && blocked ()
+                  let _, wasWaiting = observeLockWait store waiting 3.0
                   run holder ending (Affected 0UL) |> ignore
                   Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) "the upsert finishes after the gap is released"
                   Expect.isTrue wasWaiting "the upsert waits on the destination gap"
@@ -9252,10 +9248,7 @@ let tests =
                   let waiting =
                       Threading.Tasks.Task.Run(fun () ->
                           handle writer $"{insert} INTO jobs VALUES(40,4) ON DUPLICATE KEY UPDATE u=7")
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let entered =
-                      Threading.SpinWait.SpinUntil((fun () -> blocked () || waiting.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasWaiting = entered && blocked ()
+                  let _, wasWaiting = observeLockWait store waiting 3.0
                   let _, holderResult = handle holder ending
                   Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) "the upsert finishes after the holder ends"
                   Expect.isTrue wasWaiting "the upsert waits for the destination owner"
@@ -9330,10 +9323,7 @@ let tests =
                   let sql =
                       "INSERT IGNORE INTO jobs VALUES(50,5,0),(40,4,0),(60,4,0) ON DUPLICATE KEY UPDATE u=7,p=(@calls:=@calls+1)"
                   let waiting = Threading.Tasks.Task.Run(fun () -> handle writer sql)
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let entered =
-                      Threading.SpinWait.SpinUntil((fun () -> blocked () || waiting.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasWaiting = entered && blocked ()
+                  let _, wasWaiting = observeLockWait store waiting 3.0
                   if ending <> "TIMEOUT" then run holder ending (Affected 0UL) |> ignore
                   Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 6.0)) "the upsert finishes"
                   if ending = "TIMEOUT" then run holder "ROLLBACK" (Affected 0UL) |> ignore
@@ -9393,10 +9383,7 @@ let tests =
                   let owner = run owner "UPDATE jobs SET u=7 WHERE id=30" (Affected 1UL)
                   let owner = run owner "UPDATE feed SET p=100 WHERE id=99" (Affected 1UL)
                   let pending = Threading.Tasks.Task.Run(fun () -> handle writer sql)
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let entered =
-                      Threading.SpinWait.SpinUntil((fun () -> blocked () || pending.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasWaiting = entered && blocked ()
+                  let _, wasWaiting = observeLockWait store pending 3.0
                   if ending <> "TIMEOUT" then run owner ending (Affected 0UL) |> ignore
                   Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 6.0)) "the temporary-source batch finishes"
                   if ending = "TIMEOUT" then run owner "ROLLBACK" (Affected 0UL) |> ignore
@@ -9471,10 +9458,7 @@ let tests =
                   let waiting =
                       Threading.Tasks.Task.Run(fun () ->
                           handle writer $"INSERT INTO jobs VALUES{values} ON DUPLICATE KEY UPDATE u=VALUES(p)")
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let entered =
-                      Threading.SpinWait.SpinUntil((fun () -> blocked () || waiting.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasWaiting = entered && blocked ()
+                  let _, wasWaiting = observeLockWait store waiting 3.0
                   run setup "UPDATE jobs SET p=1 WHERE id=10" (Affected 1UL) |> ignore
                   run holder "ROLLBACK" (Affected 0UL) |> ignore
                   Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) "the upsert resumes"
@@ -9544,9 +9528,7 @@ let tests =
                   let reader = run reader "BEGIN" 0UL
                   let waiting = Threading.Tasks.Task.Run(fun () ->
                       handle reader "SELECT id FROM jobs FORCE INDEX(ix) WHERE k=7 ORDER BY stamp,id LIMIT 1 FOR UPDATE")
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let entered = Threading.SpinWait.SpinUntil((fun () -> blocked () || waiting.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasWaiting = entered && blocked ()
+                  let _, wasWaiting = observeLockWait store waiting 3.0
                   run holder ending 0UL |> ignore
                   Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) "the read finishes after the write resolves"
                   let reader, result = waiting.Result
@@ -9577,9 +9559,7 @@ let tests =
                       let writer = run (create 2 store) $"SET TRANSACTION ISOLATION LEVEL {isolation}" (Affected 0UL)
                       let writer = run writer "SET innodb_lock_wait_timeout=5" (Affected 0UL)
                       let waiting = Threading.Tasks.Task.Run(fun () -> handle writer "INSERT INTO jobs VALUES(60,3,0)")
-                      let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                      let entered = Threading.SpinWait.SpinUntil((fun () -> blocked () || waiting.IsCompleted), TimeSpan.FromSeconds 3.0)
-                      let wasWaiting = blocked ()
+                      let entered, wasWaiting = observeLockWait store waiting 3.0
                       run holder ending (Affected 0UL) |> ignore
                       Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) "the insert finishes after the delete resolves"
                       let scenario = $"{isolation}, {ending}"
@@ -9723,9 +9703,7 @@ let tests =
               let writer = run writer "SET @calls=0" (Affected 0UL)
               let waiting = Threading.Tasks.Task.Run(fun () ->
                   handle writer "UPDATE IGNORE jobs SET p=(@calls:=@calls+1),u=CASE id WHEN 50 THEN 3 ELSE u END WHERE id>=50 ORDER BY id")
-              let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-              let entered = Threading.SpinWait.SpinUntil((fun () -> blocked () || waiting.IsCompleted), TimeSpan.FromSeconds 2.0)
-              let wasWaiting = blocked ()
+              let entered, wasWaiting = observeLockWait store waiting 2.0
               run holder "COMMIT" (Affected 0UL) |> ignore
               Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 4.0)) "the update finishes after the holder commits"
               Expect.isTrue (entered && wasWaiting) "the first candidate waits for its secondary key"
@@ -9757,9 +9735,7 @@ let tests =
                   let reader = run reader "BEGIN" 0UL
                   let waiting = Threading.Tasks.Task.Run(fun () ->
                       handle reader "SELECT id FROM jobs FORCE INDEX(ix) WHERE k=7 ORDER BY stamp,id LIMIT 1 OFFSET 1 FOR UPDATE")
-                  let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
-                  let entered = Threading.SpinWait.SpinUntil((fun () -> blocked () || waiting.IsCompleted), TimeSpan.FromSeconds 3.0)
-                  let wasWaiting = entered && blocked ()
+                  let _, wasWaiting = observeLockWait store waiting 3.0
                   run holder "ROLLBACK" 0UL |> ignore
                   Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) "the read finishes after rollback"
                   let reader, result = waiting.Result
