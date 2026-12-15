@@ -1181,6 +1181,119 @@ let private geographicSharedSegmentEndpoints referenceSystem ((a, b) as first) (
         geographicPointOnLineSegment referenceSystem point first
         && geographicPointOnLineSegment referenceSystem point second)
 
+[<Struct>]
+type private GeographicBounds =
+    { West: float
+      East: float
+      South: float
+      North: float }
+
+let private encloseGeographicBounds largerGap mergeIntervalEnd first rest =
+    let half = Math.PI
+    let period = 2.0 * half
+    let intervals box =
+        let width = box.East - box.West
+        let west =
+            if box.West < -half || box.West > half then normalizedLongitudeRadians box.West
+            else box.West
+        let east = if west = box.West then box.East else west + width
+        if width >= period then [ -half, half ]
+        elif east > half then [ west, half; -half, east - period ]
+        else [ west, east ]
+
+    let combined =
+        rest |> List.fold (fun bounds next ->
+            { West = min bounds.West next.West
+              East = max bounds.East next.East
+              South = min bounds.South next.South
+              North = max bounds.North next.North }) first
+
+    // The enclosing arc excludes the largest uncovered longitude gap.
+    let west, east =
+        let west, east = combined.West, combined.East
+        if -half <= west && east <= half && east - west <= half then west, east
+        else
+            match first :: rest |> List.collect intervals |> List.sortBy fst with
+            | [] -> west, east
+            | (west, firstEast) :: rest ->
+                let east, gap, left, right =
+                    rest |> List.fold (fun (east, gap, left, right) (start, finish) ->
+                        let nextEast = mergeIntervalEnd east finish
+                        if largerGap (start - east) gap then nextEast, start - east, east, start
+                        else nextEast, gap, left, right) (firstEast, 0.0, west, west)
+                let wrapGap = period + west - east
+                if gap > wrapGap && not (boostGeoEqual gap wrapGap) then right, left + period
+                else west, east
+    { combined with West = west; East = east }
+
+let private mergeGeographicBounds first second =
+    encloseGeographicBounds (>) max first [ second ]
+
+let private geographicEdgeBounds flattening (first, second) =
+    let half = Math.PI
+    let quarter = half / 2.0
+    let period = 2.0 * half
+    let first = geographicPointRadians first
+    let second = geographicPointRadians second
+    let (latitude1, west), (latitude2, east) =
+        if snd first <= snd second then first, second else second, first
+    let (latitude1, west), (latitude2, east) =
+        if east - west > half then (latitude2, east), (latitude1, west + period)
+        else (latitude1, west), (latitude2, east)
+
+    let south, north = min latitude1 latitude2, max latitude1 latitude2
+    let south, north =
+        if west = east then south, north
+        else
+            let firstAzimuth, lastAzimuth =
+                geographicSegmentAzimuthsRadians flattening (latitude1, west) (latitude2, east)
+            if min firstAzimuth lastAzimuth < quarter && quarter < max firstAzimuth lastAzimuth then
+                // Clairaut's relation gives the latitude of the geodesic vertex.
+                let azimuth = if latitude1 <= latitude2 then firstAzimuth else lastAzimuth
+                let axisRatio = 1.0 - flattening
+                let reducedLatitude = atan (axisRatio * tan south)
+                let reducedVertex = acos (min 1.0 (abs (cos reducedLatitude * sin azimuth)))
+                let vertex = atan (tan reducedVertex / axisRatio)
+                if south + north < 0.0 then min south (-vertex), north
+                else south, max north vertex
+            else south, north
+    { West = west; East = east; South = south; North = north }
+
+let private geographicSectionBounds flattening edges =
+    let bounds = edges |> List.map (geographicEdgeBounds flattening) |> List.reduce mergeGeographicBounds
+    let margin value = 1000.0 * (Math.BitIncrement 1.0 - 1.0) * max 1.0 (abs value)
+    { West = bounds.West - margin bounds.West
+      East = bounds.East + margin bounds.East
+      South = bounds.South - margin bounds.South
+      North = bounds.North + margin bounds.North }
+
+let private normalizeSpheroidalLongitude longitude =
+    let halfTurn = Math.PI
+    let period = 2.0 * halfTurn
+    // Box strategies normalize the signed difference around the antimeridian
+    // before translating it. The evaluation order affects rounded edge ties.
+    if boostGeoEqual (abs longitude) halfTurn then halfTurn
+    elif longitude > halfTurn then
+        let normalized = (longitude + halfTurn) % period - halfTurn
+        if boostGeoEqual normalized (-halfTurn) then halfTurn else normalized
+    elif longitude < -halfTurn then (longitude - halfTurn) % period + halfTurn
+    else longitude
+
+let private geographicBoundsLongitudeOffset first second =
+    let period = 2.0 * Math.PI
+    let signed = normalizeSpheroidalLongitude (second - first)
+    if signed < 0.0 then signed + period else signed
+
+let private geographicBoundsIntersect a b =
+    let period = 2.0 * Math.PI
+    let width = a.East - a.West
+    let otherWidth = b.East - b.West
+    let shifted = a.West + geographicBoundsLongitudeOffset a.West b.West
+    let wrappedEnd = shifted - period + otherWidth
+    let westEnd = if abs (wrappedEnd - b.East) < Math.PI then b.East else wrappedEnd
+    b.South <= a.North && a.South <= b.North
+    && (width >= period || otherWidth >= period || shifted <= a.East || a.West <= westEnd)
+
 let private geographicRingWithoutRepeatedNeighbors ring =
     ring
     |> List.fold (fun points point ->
@@ -1242,8 +1355,8 @@ let private tryPrepareGeographicParts prepare parts =
 /// Bearings from the contact toward the preceding and following CCW neighbors.
 let private geographicRingDirections referenceSystem point ring =
     let flattening = 1.0 / referenceSystem.InverseFlattening.Value
-    let radians (latitude, longitude) = mysqlRadians latitude, mysqlRadians longitude
-    let bearing other = geographicSegmentAzimuthsRadians flattening (radians point) (radians other) |> fst
+    let origin = geographicPointRadians point
+    let bearing other = geographicSegmentAzimuthsRadians flattening origin (geographicPointRadians other) |> fst
     let segments = List.pairwise ring
     let incoming = segments |> List.tryPick (fun (a, b) -> if b = point && a <> point then Some(bearing a) else None)
     let outgoing = segments |> List.tryPick (fun (a, b) -> if a = point && b <> point then Some(bearing b) else None)
@@ -2919,120 +3032,7 @@ let private geographicOverlaySections segments =
     | [] -> []
     | first :: rest -> collect (direction first) 10 [ first ] [] rest
 
-[<Struct>]
-type private GeographicBounds =
-    { West: float
-      East: float
-      South: float
-      North: float }
-
-let private encloseGeographicBounds largerGap mergeIntervalEnd first rest =
-    let half = Math.PI
-    let period = 2.0 * half
-    let intervals box =
-        let width = box.East - box.West
-        let west =
-            if box.West < -half || box.West > half then normalizedLongitudeRadians box.West
-            else box.West
-        let east = if west = box.West then box.East else west + width
-        if width >= period then [ -half, half ]
-        elif east > half then [ west, half; -half, east - period ]
-        else [ west, east ]
-
-    let combined =
-        rest |> List.fold (fun bounds next ->
-            { West = min bounds.West next.West
-              East = max bounds.East next.East
-              South = min bounds.South next.South
-              North = max bounds.North next.North }) first
-
-    // The enclosing arc excludes the largest uncovered longitude gap.
-    let west, east =
-        let west, east = combined.West, combined.East
-        if -half <= west && east <= half && east - west <= half then west, east
-        else
-            match first :: rest |> List.collect intervals |> List.sortBy fst with
-            | [] -> west, east
-            | (west, firstEast) :: rest ->
-                let east, gap, left, right =
-                    rest |> List.fold (fun (east, gap, left, right) (start, finish) ->
-                        let nextEast = mergeIntervalEnd east finish
-                        if largerGap (start - east) gap then nextEast, start - east, east, start
-                        else nextEast, gap, left, right) (firstEast, 0.0, west, west)
-                let wrapGap = period + west - east
-                if gap > wrapGap && not (boostGeoEqual gap wrapGap) then right, left + period
-                else west, east
-    { combined with West = west; East = east }
-
-let private mergeGeographicBounds first second =
-    encloseGeographicBounds (>) max first [ second ]
-
-let private geographicEdgeBounds flattening (first, second) =
-    let half = Math.PI
-    let quarter = half / 2.0
-    let period = 2.0 * half
-    let first = geographicPointRadians first
-    let second = geographicPointRadians second
-    let (latitude1, west), (latitude2, east) =
-        if snd first <= snd second then first, second else second, first
-    let (latitude1, west), (latitude2, east) =
-        if east - west > half then (latitude2, east), (latitude1, west + period)
-        else (latitude1, west), (latitude2, east)
-
-    let south, north = min latitude1 latitude2, max latitude1 latitude2
-    let south, north =
-        if west = east then south, north
-        else
-            let firstAzimuth, lastAzimuth =
-                geographicSegmentAzimuthsRadians flattening (latitude1, west) (latitude2, east)
-            if min firstAzimuth lastAzimuth < quarter && quarter < max firstAzimuth lastAzimuth then
-                // Clairaut's relation gives the latitude of the geodesic vertex.
-                let azimuth = if latitude1 <= latitude2 then firstAzimuth else lastAzimuth
-                let axisRatio = 1.0 - flattening
-                let reducedLatitude = atan (axisRatio * tan south)
-                let reducedVertex = acos (min 1.0 (abs (cos reducedLatitude * sin azimuth)))
-                let vertex = atan (tan reducedVertex / axisRatio)
-                if south + north < 0.0 then min south (-vertex), north
-                else south, max north vertex
-            else south, north
-    { West = west; East = east; South = south; North = north }
-
-let private geographicSectionBounds flattening edges =
-    let bounds = edges |> List.map (geographicEdgeBounds flattening) |> List.reduce mergeGeographicBounds
-    let margin value = 1000.0 * (Math.BitIncrement 1.0 - 1.0) * max 1.0 (abs value)
-    { West = bounds.West - margin bounds.West
-      East = bounds.East + margin bounds.East
-      South = bounds.South - margin bounds.South
-      North = bounds.North + margin bounds.North }
-
 let private geographicPartitionThreshold = 16
-
-let private normalizeSpheroidalLongitude longitude =
-    let halfTurn = Math.PI
-    let period = 2.0 * halfTurn
-    // Box strategies normalize the signed difference around the antimeridian
-    // before translating it. The evaluation order affects rounded edge ties.
-    if boostGeoEqual (abs longitude) halfTurn then halfTurn
-    elif longitude > halfTurn then
-        let normalized = (longitude + halfTurn) % period - halfTurn
-        if boostGeoEqual normalized (-halfTurn) then halfTurn else normalized
-    elif longitude < -halfTurn then (longitude - halfTurn) % period + halfTurn
-    else longitude
-
-let private geographicBoundsLongitudeOffset first second =
-    let period = 2.0 * Math.PI
-    let signed = normalizeSpheroidalLongitude (second - first)
-    if signed < 0.0 then signed + period else signed
-
-let private geographicBoundsIntersect a b =
-    let period = 2.0 * Math.PI
-    let width = a.East - a.West
-    let otherWidth = b.East - b.West
-    let shifted = a.West + geographicBoundsLongitudeOffset a.West b.West
-    let wrappedEnd = shifted - period + otherWidth
-    let westEnd = if abs (wrappedEnd - b.East) < Math.PI then b.East else wrappedEnd
-    b.South <= a.North && a.South <= b.North
-    && (width >= period || otherWidth >= period || shifted <= a.East || a.West <= westEnd)
 
 let private visitGeographicSectionPairs visit first second =
     let bounds sections = sections |> List.map snd |> List.reduce mergeGeographicBounds
