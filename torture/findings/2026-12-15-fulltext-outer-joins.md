@@ -94,6 +94,8 @@ projects `p.id AS team`, only story 11 changes. Story 44 has no person,
 and person 3 has no story to update. The corresponding right joins agree.
 This exception does not extend to deleting from a join view or updating
 multiple components of the same view.
+See [merged view keys](2026-12-15-joined-outer-view-keys.md) for
+`USING`, `NATURAL`, derived inputs and nested views.
 
 ## Waiting for an indexed row
 

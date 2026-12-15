@@ -220,7 +220,10 @@ The contracts cover comment and precedence boundaries, parser errors, every
 MySQL 8.4 column family over text and prepared results, prepared DML and handle
 invalidation across DDL, implicit DDL commit behavior, SQLSTATE-sensitive
 semantic errors, geographic point construction and distance, independent
-writers, and contended update/delete/insert lock schedules.
+writers, and contended update/delete/insert lock schedules. The
+[joined outer view case](findings/2026-12-15-joined-outer-view-keys.md)
+checks column ownership, prepared metadata and the value read after a
+concurrent writer commits.
 
 Function descriptors generate isolated literal and bound-parameter calls,
 NULL inputs, result-type observations, and exact wrong-arity errors. Coverage is

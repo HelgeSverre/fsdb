@@ -978,6 +978,12 @@ timeouts discard those writes. A timed-out prepared XA completion remains
 recoverable. These waits use `lock_wait_timeout`. A queued global reader
 allows transactions to finish so an active writer can obtain its row lock.
 
+For a [joined update through an outer view](torture/findings/2026-12-15-joined-outer-view-keys.md#which-rows-wait),
+an equality on the preserved primary key can narrow the optional lookup.
+The update waits for a writer moving a row into that key and reads the
+committed value when it resumes. This covers matching single-column signed
+integer primary keys. Materialized inputs can require a wider read.
+
 XA branches use the same private snapshots and conflict validation. Prepared
 branches detach from their sessions, survive WAL recovery, and remain invisible
 until completion. Preparing a branch with no changes releases its row locks
@@ -1441,8 +1447,14 @@ UPDATE behavior.
 Multi-component writes, standalone outer-join view writes, and join-view
 DELETE/REPLACE are refused with MySQL-compatible errors for the audited
 shapes. A [joined UPDATE can still change one component](torture/findings/2026-12-15-fulltext-outer-joins.md#updating-an-outer-join-view)
-of a view over two physical tables connected by a LEFT or RIGHT JOIN with
-an explicit ON condition. The view continues to report IS_UPDATABLE=NO.
+of a LEFT or RIGHT JOIN view that reports `IS_UPDATABLE=NO`. This covers
+`ON`, `USING` and `NATURAL` joins. The [merged key belongs to the preserved
+input](torture/findings/2026-12-15-joined-outer-view-keys.md#which-column-is-writable),
+including through a renamed projection. A read-only key stays read-only.
+An inner join to another table can make the enclosing view updatable.
+An enclosing outer join retains unmatched rows when the nested view filters
+its own input.
+
 An UPDATE that targets a single-table updatable view as its
 first joined mutation source rewrites to its base table and waits on the physical
 row under contention; renamed exposed columns and CHECK OPTION match the
@@ -1570,7 +1582,7 @@ trigger is created.
 
 | Gap | MySQL 8.4 | fsdb | Impact | Class |
 |---|---|---|---|---|
-| Updatable-view breadth | nested write targets with distinct definer/security contexts and additional expression shapes where MySQL deems individual columns writable | joined UPDATE and explicit-column INSERT/INSERT SELECT reach a mergeable component with a distinct definer and verify its grant chain; `INSERT ... SET`, `IGNORE`, ODKU, and audited component CHECK OPTION cases work; audited three-layer outer views and renamed column grants work; single-table views, inherited or overriding `ORDER BY`, same-identity nested joins, [a checked single-source layer above a joined view](torture/findings/2026-10-17-checked-layered-join-view.md), and [audited joined layers over a joined writable source](torture/findings/2026-10-17-nested-joined-view-source.md), including private inner aliases reused by outer joins, qualified inner `JSON_TABLE` joins and inner `LATERAL` joins with qualified references or unambiguous bare local or known preceding-source columns, including LATERAL outputs, a nested target after multiple read-only derived sources, and [a window CTE joined before or after a nested checked target with NATURAL or successive USING keys](torture/findings/2026-11-08-window-cte-nested-view-write.md), compose writable targets; aggregate/UNION/`JSON_TABLE` read-only join components and audited independent and [recursive/dependent CTE](torture/findings/2026-10-16-recursive-cte-joined-view.md) read sources also precede a joined UPDATE target; an aggregate-derived source outer joined to the target is non-updatable in both engines; additional layered source orders, security combinations, CTE compositions, and expression shapes stay open | medium | subset |
+| Updatable-view breadth | MySQL decides which projected columns remain writable through nested views and checks each definer's permissions | Joined updates and explicit-column inserts can reach one mergeable component. Audited cases include `INSERT ... SELECT`, `INSERT ... SET`, `IGNORE`, ODKU, `CHECK OPTION`, renamed grants and inherited or overridden `ORDER BY`. See [checked layers](torture/findings/2026-10-17-checked-layered-join-view.md), [joined sources](torture/findings/2026-10-17-nested-joined-view-source.md), [window CTEs with merged keys](torture/findings/2026-11-08-window-cte-nested-view-write.md), [recursive and dependent CTEs](torture/findings/2026-10-16-recursive-cte-joined-view.md) and [outer joins](torture/findings/2026-12-15-joined-outer-view-keys.md). Read-only inputs can include aggregates, unions, `JSON_TABLE` and `LATERAL`. Additional source orders, security contexts, CTE combinations and expression shapes remain open | medium | subset |
 | View algorithm strategy | MERGE and TEMPTABLE select distinct execution strategies | declarations and ALTER retain the effective algorithm, incompatible MERGE shapes become UNDEFINED with warning 1354, and TEMPTABLE views are non-updatable; audited [writes that assign user variables](torture/findings/2026-11-26-view-merge-variable-assignments.md) honor the statement-local merge decision and reject materialized targets before taking base-row locks in ordinary transactions; general read-time planning and per-occurrence hints for repeated view references stay open | low | divergence |
 
 [DISTINCT and windowed derived read sources](torture/findings/2026-11-06-distinct-window-joined-view.md)
@@ -2615,6 +2627,11 @@ The primary key leads, followed by unique, ordinary and full-text keys.
 Within unique keys the ordering accounts for nullability, prefixes and
 functional parts. Adding a unique key after a generated foreign-key index
 places the unique key first. The storage order of the catalog stays intact.
+
+[System view column labels](torture/findings/2026-12-15-joined-outer-view-keys.md#metadata-visible-to-clients)
+follow MySQL's casing rules per table. Explicit aliases win.
+`INFORMATION_SCHEMA.VIEWS` exposes `IS_UPDATABLE` and `CHECK_OPTION` as
+enumerations in the catalog.
 
 | Gap | MySQL 8.4 | fsdb | Impact | Class |
 |---|---|---|---|---|
