@@ -12541,8 +12541,12 @@ let private reservedUpsertPreparation mode store dbName tableName columns input 
                           Reservation = reservation
                           SetCursor = setCursor }))
 
-let private replaceConflicts store dbName tableName (table: Table) candidate =
-    let conflicts =
+type internal ReplacementPlan =
+    | UnchangedReplacement of RowId * Value[]
+    | DisplaceRows of (RowId * Value[]) list
+
+let private replacementPlan store dbName tableName (table: Table) candidate canKeep =
+    let matches =
         uniqueKeyGroups table
         |> List.choose (fun group ->
             encodeUniqueKey table.Columns group candidate
@@ -12550,16 +12554,29 @@ let private replaceConflicts store dbName tableName (table: Table) candidate =
                 Map.tryFind group.Name table.UniqueIndex
                 |> Option.bind (Map.tryFind key)
                 |> Option.map (fun rowId -> rowId, group.Name)))
-        |> List.distinctBy fst
+    let conflicts = matches |> List.distinctBy fst
     let unavailable = lazy (duplicateReadIsUnavailable store dbName tableName table)
     if conflicts |> List.exists (fun (_, name) -> unavailable.Value name) then Error duplicateReadError
-    else Ok(conflicts |> List.map (fun (rowId, _) -> rowId, table.RowsArray.[rowId]))
+    else
+        let lastUnique name =
+            indexesInKeyOrder table
+            |> List.tryFindBack _.Unique
+            |> Option.exists (fun key -> key.Name = name)
+        // Earlier unique keys still require a delete, even if several keys
+        // conflict with the very same row.
+        match matches with
+        | [ rowId, name ] when table.RowsArray.[rowId] = candidate && lastUnique name && canKeep () ->
+            Ok(UnchangedReplacement(rowId, table.RowsArray.[rowId]))
+        | _ ->
+            conflicts |> List.map (fun (rowId, _) -> rowId, table.RowsArray.[rowId]) |> DisplaceRows |> Ok
 
-/// Finds every live row a prepared REPLACE candidate displaces.
-let internal replaceConflictRows store dbName tableName candidate =
+let internal preparedReplacementPlan store dbName tableName candidate hasDeleteTriggers =
     match tableAt store dbName tableName with
     | None -> Error(NoSuchTable(dbName, tableName))
-    | Some table -> replaceConflicts store dbName tableName table candidate
+    | Some table ->
+        let canKeep () =
+            not hasDeleteTriggers && (referencingForeignKeys store.Catalog (tableAddress dbName tableName)).IsEmpty
+        replacementPlan store dbName tableName table candidate canKeep
 
 /// The result of an insert-family statement, including rows needed by WAL
 /// events and AFTER INSERT triggers. MySQL's OK packet reports the first
@@ -13868,17 +13885,15 @@ let private replaceRowsCore
 
                                         (if candidateChanged then finish rowNumber candidate else Ok candidate)
                                         |> Result.bind (fun candidate ->
-                                            replaceConflicts store dbName tableName table candidate
-                                            |> Result.bind (fun conflicts ->
-                                                let optimizedConflict =
-                                                    match conflicts with
-                                                    | [ rowId, existing ] when (referencingForeignKeys catalog address).IsEmpty -> Some(rowId, existing)
-                                                    | _ -> None
-
-                                                let deletedMatches =
-                                                    match optimizedConflict with
-                                                    | Some _ -> []
-                                                    | None -> conflicts
+                                            let canKeep () = (referencingForeignKeys catalog address).IsEmpty
+                                            replacementPlan store dbName tableName table candidate canKeep
+                                            |> Result.bind (fun plan ->
+                                                let optimizedConflict, deletedMatches =
+                                                    match plan with
+                                                    | UnchangedReplacement(rowId, existing) -> Some(rowId, existing), []
+                                                    | DisplaceRows [ rowId, existing ] when existing <> candidate && canKeep () ->
+                                                        Some(rowId, existing), []
+                                                    | DisplaceRows conflicts -> None, conflicts
 
                                                 let deletedConflicts = deletedMatches |> List.map snd
 

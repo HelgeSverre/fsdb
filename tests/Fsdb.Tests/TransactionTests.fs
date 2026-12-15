@@ -81,6 +81,13 @@ let private globalReadLockTests =
             Expect.equal (flush ()) (Ok ()) "the commit reservation is released"
             Fsdb.TableLocks.releaseGlobalRead store 1
 
+        testCase "an identical REPLACE counts once and still waits before committing" <| fun _ ->
+            let holder, writer, observer = setup ()
+            let writer = command writer "BEGIN"
+            let writer = run writer "REPLACE INTO gate VALUES(1,10)" (Affected 1UL)
+            afterUnlock holder writer observer "COMMIT" |> ignore
+            run observer read (value "10") |> ignore
+
         testCase "explicit and implicit commits keep changes private until unlock" <| fun _ ->
             for ending in [ "COMMIT"; "COMMIT AND CHAIN"; "BEGIN"; "SET autocommit=1"; "CREATE TABLE created(id INT)" ] do
                 let holder, writer, observer = setup ()

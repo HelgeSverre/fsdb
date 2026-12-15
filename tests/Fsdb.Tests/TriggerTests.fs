@@ -892,7 +892,7 @@ let tests =
 
               Expect.equal (runDefault store "REPLACE INTO t VALUES (1, 10)") (Affected 1UL) "insert path"
               Expect.equal (runDefault store "REPLACE INTO t VALUES (1, 20)") (Affected 2UL) "replacement path"
-              Expect.equal (runDefault store "REPLACE INTO t VALUES (1, 20)") (Affected 2UL) "triggered unchanged path"
+              Expect.equal (runDefault store "REPLACE INTO t VALUES (1, 20)") (Affected 1UL) "the unchanged row still fires AFTER INSERT"
 
               Expect.equal
                   (rows store "SELECT n FROM log ORDER BY id")

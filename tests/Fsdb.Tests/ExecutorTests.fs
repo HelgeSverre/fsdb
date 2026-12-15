@@ -3601,6 +3601,24 @@ let tests =
                     | ResultSet(_, [ [ Some "1"; Some "20" ] ]) -> ()
                     | other -> failtestf "expected one replacement row, got %A" other
 
+                testCase "only the last unique key permits an unchanged REPLACE in place"
+                <| fun _ ->
+                    let store = newStore ()
+                    let execute sql = TestSupport.Sql.expectOk (runDefault store sql) sql
+                    execute "CREATE TABLE t(id INT PRIMARY KEY, u INT UNIQUE)"
+                    execute "INSERT INTO t VALUES(1,10),(2,NULL)"
+                    let replace sql count =
+                        Expect.equal (runDefault store ("REPLACE INTO " + sql)) (Affected count) sql
+                    replace "t VALUES(1,10)" 2UL
+                    replace "t VALUES(2,NULL)" 2UL
+                    execute "CREATE TABLE pairs(a INT UNIQUE, b INT UNIQUE)"
+                    execute "INSERT INTO pairs VALUES(1,NULL),(NULL,2)"
+                    replace "pairs VALUES(1,NULL)" 2UL
+                    replace "pairs VALUES(NULL,2)" 1UL
+                    execute "CREATE TABLE reordered(a INT UNIQUE, b INT NOT NULL UNIQUE)"
+                    execute "INSERT INTO reordered VALUES(NULL,2)"
+                    replace "reordered VALUES(NULL,2)" 2UL
+
                 testCase "retains one row identity when primary and unique keys identify it"
                 <| fun _ ->
                     let store = newStore ()

@@ -36451,12 +36451,13 @@ let rec private executeAsWithViewSources
         let afterInsert = afterInsertTriggers insertStore db table
         let beforeDelete = triggersFor insertStore db table "BEFORE" "DELETE"
         let afterDelete = triggersFor insertStore db table "AFTER" "DELETE"
-        let hasTriggers =
-            not (beforeInsert.IsEmpty && afterInsert.IsEmpty && beforeDelete.IsEmpty && afterDelete.IsEmpty)
+        let hasDeleteTriggers = not (beforeDelete.IsEmpty && afterDelete.IsEmpty)
+        let needsPreparedRows =
+            hasDeleteTriggers || not (beforeInsert.IsEmpty && afterInsert.IsEmpty)
             || viewCheckScope.Value.IsSome
             || Storage.dynamicWriteRebaseActive insertStore
 
-        match hasTriggers, scan insertStore db table with
+        match needsPreparedRows, scan insertStore db table with
         | _, Error error -> ids, storageErr error
         | false, Ok(tableColumns, _) ->
             finishInsert db table rowsValues (fun targetStore ->
@@ -36482,15 +36483,33 @@ let rec private executeAsWithViewSources
                     | Some error -> Error error
                     | None -> Ok()
 
-            let deleteConflict result ((rowId, oldRow) as conflict) =
+            let checkVisible oldRow =
+                validateReplaceConflict snapshot db table tableColumns oldRow |> Result.mapError storageErr
+
+            let deleteConflict result ((_, oldRow) as conflict) =
                 result
-                |> Result.bind (fun () -> validateReplaceConflict snapshot db table tableColumns oldRow |> Result.mapError storageErr)
+                |> Result.bind (fun () -> checkVisible oldRow)
                 |> Result.bind (fun () -> fire Before TriggerDelete beforeDelete [ Some oldRow, None ])
                 |> Result.bind (fun () ->
                     deleteRowsCandidates snapshot db table [ conflict ] (fun _ -> Ok true)
                     |> Result.map ignore
                     |> Result.mapError storageErr)
                 |> Result.bind (fun () -> fire After TriggerDelete afterDelete [ Some oldRow, None ])
+
+            let replace (prepared: Storage.PreparedInsertCandidate) =
+                Storage.acquirePreparedReplaceWriteTargets snapshot db table [ prepared.Values ]
+                preparedReplacementPlan snapshot db table prepared.Values hasDeleteTriggers
+                |> Result.mapError storageErr
+                |> Result.bind (function
+                    | UnchangedReplacement(_, row) -> checkVisible row |> Result.map (fun () -> 1)
+                    | DisplaceRows conflicts ->
+                        conflicts
+                        |> List.fold deleteConflict (Ok())
+                        |> Result.bind (fun () -> insertPreparedCandidate snapshot db table prepared |> Result.mapError storageErr)
+                        |> Result.map (fun _ -> conflicts.Length + 1))
+                |> Result.bind (fun count ->
+                    fire After TriggerInsert afterInsert [ None, Some prepared.Values ]
+                    |> Result.map (fun () -> count))
 
             let step result (rowNumber, values) =
                 Diagnostics.withRowNumber (rowNumber + 1) (fun () ->
@@ -36508,34 +36527,17 @@ let rec private executeAsWithViewSources
                             (finish rowNumber)
                         |> Result.mapError storageErr
                         |> Result.bind (fun prepared ->
-                            Storage.acquirePreparedReplaceWriteTargets snapshot db table [ prepared.Values ]
-
-                            replaceConflictRows snapshot db table prepared.Values
-                            |> Result.mapError storageErr
-                            |> Result.bind (fun conflicts ->
-                                conflicts
-                                |> List.fold deleteConflict (Ok())
-                                |> Result.bind (fun () ->
-                                    insertPreparedCandidate snapshot db table prepared
-                                    |> Result.mapError storageErr)
-                                |> Result.bind (fun _ ->
-                                    fire After TriggerInsert afterInsert [ None, Some prepared.Values ])
-                                |> Result.map (fun () ->
-                                    let firstAuto, lastExplicit =
-                                        Storage.trackAutoIncrementAssignment
-                                            prepared.AssignedAutoId
-                                            firstAuto
-                                            lastExplicit
-
-                                    firstAuto,
-                                    lastExplicit,
-                                    affected + conflicts.Length + 1,
-                                    prepared.Values :: inserted)))))
+                            replace prepared
+                            |> Result.map (fun count ->
+                                let firstAuto, lastExplicit =
+                                    Storage.trackAutoIncrementAssignment prepared.AssignedAutoId firstAuto lastExplicit
+                                firstAuto, lastExplicit, affected + count, prepared.Values :: inserted))))
 
             match rowsValues |> List.indexed |> List.fold step (Ok(None, None, 0, [])) with
             | Error error -> ids, error
             | Ok(firstAuto, lastExplicit, affected, inserted) ->
                 publishMutationSnapshot insertStore baseCatalog snapshot
+                if not inserted.IsEmpty then Storage.registerTransactionWrite insertStore db table
 
                 let outcome =
                     { LastInsertId = Option.defaultValue 0L (Option.orElse lastExplicit firstAuto)
