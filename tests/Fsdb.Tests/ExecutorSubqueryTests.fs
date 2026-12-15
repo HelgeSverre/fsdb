@@ -11,6 +11,13 @@ let private run = TestSupport.Sql.execute
 let private runDefault = TestSupport.Sql.executeDefault
 let private newStore () = create ()
 
+let private decimalPrices () =
+    let store = newStore ()
+    let execute sql = TestSupport.Sql.expectOk (runDefault store sql) sql
+    execute "CREATE TABLE prices(k DECIMAL(23,5) PRIMARY KEY,n INT)"
+    execute "INSERT INTO prices VALUES(9007199254740993.00004,1),(9007199254740994,2),(9007199254740994.00001,3)"
+    store, execute, "9007199254740993.00004e0"
+
 let private seedOrderedTenantEvents store =
     for sql in
         [ "CREATE TABLE digit(d INT PRIMARY KEY)"
@@ -3117,15 +3124,9 @@ let tests =
 
           testCase "DECIMAL filters distinguish DOUBLE literals from row and expression bounds"
           <| fun _ ->
-              let store = newStore ()
-              for sql in
-                  [ "CREATE TABLE prices(k DECIMAL(23,5) PRIMARY KEY,n INT)"
-                    "INSERT INTO prices VALUES(9007199254740993.00004,1),(9007199254740994,2),(9007199254740994.00001,3)"
-                    "CREATE TABLE bounds(k DOUBLE)"
-                    "INSERT INTO bounds VALUES(9007199254740993.00004e0)" ] do
-                  TestSupport.Sql.expectOk (runDefault store sql) sql
-
-              let bound = "9007199254740993.00004e0"
+              let store, execute, bound = decimalPrices ()
+              execute "CREATE TABLE bounds(k DOUBLE)"
+              execute $"INSERT INTO bounds VALUES({bound})"
               let check sql expected =
                   Expect.equal (TestSupport.Sql.rows store sql) (expected |> List.map (fun value -> [ Some value ])) sql
               let all = [ "1"; "2"; "3" ]
@@ -3151,8 +3152,30 @@ let tests =
               check "SELECT (SELECT COUNT(*) FROM prices p WHERE p.k=(SELECT o.k)) FROM bounds o" [ "1" ]
               check "SELECT (SELECT COUNT(*) FROM prices p IGNORE INDEX(PRIMARY) WHERE p.k=o.k) FROM bounds o" [ "3" ]
               check "SELECT (SELECT COUNT(*) FROM prices p IGNORE INDEX(PRIMARY) WHERE p.k=(SELECT o.k)) FROM bounds o" [ "3" ]
-              TestSupport.Sql.expectOk (runDefault store "UPDATE prices SET k=-k") "negate keys"
+              execute "UPDATE prices SET k=-k"
               check $"SELECT n FROM prices WHERE -{bound}=k" [ "2" ]
+
+          testCase "DECIMAL probes retain the scalar subquery's cardinality and index hints"
+          <| fun _ ->
+              let store, execute, bound = decimalPrices ()
+              execute "CREATE TABLE gate(k DOUBLE)"
+              let check predicate expected =
+                  let sql = $"SELECT n FROM prices WHERE {predicate} ORDER BY n"
+                  Expect.equal (TestSupport.Sql.rows store sql) expected sql
+              let lookup = $"k=(SELECT {bound} FROM gate LIMIT 1)"
+              check lookup []
+              execute $"INSERT INTO gate VALUES({bound})"
+              let one = [ [ Some "2" ] ]
+              check lookup one
+              check $"(SELECT {bound} FROM gate LIMIT 1)=k" one
+              check "k=(SELECT k FROM gate)" one
+              let scan = $"SELECT n FROM prices IGNORE INDEX(PRIMARY) WHERE {lookup} ORDER BY n"
+              Expect.equal (TestSupport.Sql.rows store scan) [ [ Some "1" ]; [ Some "2" ]; [ Some "3" ] ] scan
+              execute $"INSERT INTO gate VALUES({bound})"
+              check lookup one
+              check "k=(SELECT k FROM gate LIMIT 0)" []
+              TestSupport.Sql.expectError 1242 (runDefault store "SELECT n FROM prices WHERE k=(SELECT k FROM gate)") "multiple rows"
+              TestSupport.Sql.expectError 1146 (runDefault store $"SELECT n FROM prices WHERE k=(SELECT {bound} FROM absent LIMIT 1)") "missing source"
 
           testCase "DECIMAL range folding loses the sign of a bound truncated to zero"
           <| fun _ ->

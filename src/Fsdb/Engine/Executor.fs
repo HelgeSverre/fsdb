@@ -17962,7 +17962,8 @@ and private runUnlockedSelectStmt
                         let physicalCandidates =
                             physicalTable
                             |> Option.map (fun table ->
-                                physicalAccessCandidatesInTableWith CostedRead store registry table tref select.Where
+                                let predicate = scalarLookupPredicate store registry dbName table tref select.Where
+                                physicalAccessCandidatesInTableWith CostedRead store registry table tref predicate
                                 |> filterSnapshotIndexCandidates table tref select)
                             |> Option.defaultValue []
 
@@ -18085,6 +18086,53 @@ and private runUnlockedSelectStmt
                     match resolveFromItemWithOuter store registry dbName outer fromItem with
                     | Error e -> e, [], []
                     | Ok(columns, rows) -> runArbitrary columns rows None select
+
+and private simpleProjectionShape (select: SelectStmt) =
+    select.Ctes.IsEmpty
+    && not (SelectStmt.hasDestination select)
+    && select.Joins.IsEmpty
+    && select.GroupBy.IsEmpty
+    && not select.Rollup
+    && select.Windows.IsEmpty
+    && select.Having.IsNone
+    && select.OrderBy.IsEmpty
+    && select.Offset.IsNone
+    && select.Locking.IsEmpty
+    && not select.Distinct
+    && not select.CalculateFoundRows
+
+// Bind a stable scalar read only for candidate selection. The residual
+// predicate still sees the original subquery and its statement memo.
+and private scalarLookupPredicate store registry dbName (table: Table) tref predicate =
+    match predicate with
+    | Some(BinOp(Eq, column, Subquery query))
+    | Some(BinOp(Eq, Subquery query, column)) ->
+        let indexedDecimal name =
+            let allowed = indexHintsFor IndexJoin tref |> indexAllowedBy
+            (table.Columns |> List.exists (fun c -> equalsIgnoreCase c.Name name && isDecimalType c.Type))
+            && (Storage.equalityIndexesForTransform table name None |> List.exists (fun index -> allowed index.Name))
+        let singleRow source =
+            physicalFastPathTable store dbName source
+            |> Option.exists (fun input ->
+                match query.Limit with
+                | Some(LiteralValue(VInt 1L)) -> true
+                | None | Some(LiteralValue(VInt _)) -> input.RowsArray.Count <= 1
+                | _ -> false)
+        match query.From, query.Projections with
+        | Some(FromTable source), [ { Expression = (SignedDoubleLiteral _ | Col _ | QualifiedCol _) } ]
+            when simpleProjectionShape query && query.Where.IsNone
+                 && not (planningProbe.Value || metadataProbe.Value || readingInsertSource.Value || hasReadViewRestrictions store)
+                 && (rangeColumnNameFor BareOrQualifiedColumn tref column |> Option.exists indexedDecimal)
+                 && singleRow source && isStatementStableSelect store registry dbName emptySubqueryScope query ->
+            let ctx = contextFactory store registry dbName Map.empty Map.empty None [||]
+            match evalExpr ctx (Subquery query) with
+            | Ok(VDouble number) ->
+                match tryDecimalBound number with
+                | Some bound -> Some(BinOp(Eq, column, Lit bound))
+                | None -> predicate
+            | _ -> predicate
+        | _ -> predicate
+    | _ -> predicate
 
 /// Literal equalities eligible for a single-table index candidate path.
 and private literalPointLookupEqualities (registry: Registry) (tref: TableRef) terms : PointEquality list =
@@ -19693,21 +19741,6 @@ and private tryPhysicalProjectionUncached
     (resolveInput: FromItem -> PhysicalProjection option)
     (source: FromItem)
     : PhysicalProjection option =
-    let simpleSelect (select: SelectStmt) =
-        select.Ctes.IsEmpty
-        && not (SelectStmt.hasDestination select)
-        && select.Joins.IsEmpty
-        && select.GroupBy.IsEmpty
-        && not select.Rollup
-        && select.Windows.IsEmpty
-        && select.Having.IsNone
-        && select.OrderBy.IsEmpty
-        && select.Limit.IsNone
-        && select.Offset.IsNone
-        && select.Locking.IsEmpty
-        && not select.Distinct
-        && not select.CalculateFoundRows
-
     let physicalTable (tableRef: TableRef) =
         tryPhysicalTableRef store dbName tableRef
         |> Result.toOption
@@ -19746,7 +19779,7 @@ and private tryPhysicalProjectionUncached
 
     match source with
     | FromTable tableRef -> tableProjection tableRef
-    | FromSubquery(PlainSelect select, _) when simpleSelect select && not (derivedIsMaterialized source) ->
+    | FromSubquery(PlainSelect select, _) when simpleProjectionShape select && select.Limit.IsNone && not (derivedIsMaterialized source) ->
         match select.From with
         | Some(FromItem.Qualified sourceQualifier as innerSource) ->
             resolveInput innerSource
