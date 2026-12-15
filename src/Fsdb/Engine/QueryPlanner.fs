@@ -108,8 +108,8 @@ type private JoinInput =
       Filtered: float
       RowsPerProbe: float option }
 
-let private numericJoinInput (table: Storage.Table, column, candidates) =
-    let rows = float table.RowsArray.Count
+let private numericJoinInput (rowCount, candidates, rowsPerProbe) =
+    let rows = float rowCount
     let filtered =
         match candidates with
         | None -> rows
@@ -117,9 +117,6 @@ let private numericJoinInput (table: Storage.Table, column, candidates) =
             // Each constant selects at least one row or 10%, capped at half the table.
             let estimate = float count * max 1.0 (0.1 * rows)
             min rows (max 1.0 (min (0.5 * rows) estimate))
-    let rowsPerProbe =
-        Storage.tryEqualityIndexCoveredByColumns table [ column ]
-        |> Option.map (Storage.estimatedRowsPerProbe table)
     { Rows = rows; Filtered = filtered; RowsPerProbe = rowsPerProbe }
 
 let private numericJoinCost ordered first second =

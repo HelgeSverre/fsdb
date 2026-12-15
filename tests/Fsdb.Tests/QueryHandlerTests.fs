@@ -1935,6 +1935,26 @@ let tests =
               TestSupport.Sql.expectOk (run "ANALYZE TABLE names") "refresh index statistics"
               check [ 2 ] [ "①"; "other" ]
 
+          testCase "multi-value numeric IN emits warnings in covering and ordered scan order"
+          <| fun _ ->
+              for key, expected in [ "k", [ "a"; "z" ]; "k DESC", [ "z"; "a" ] ] do
+                  let run =
+                      queryFixture
+                          [ "CREATE TABLE names(id INT PRIMARY KEY,k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,KEY(k))"
+                            $"CREATE TABLE labels(k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,extra INT,KEY({key}))"
+                            "INSERT INTO names VALUES(1,'①'),(2,'1'),(3,'z'),(4,'a')"
+                            "INSERT INTO labels VALUES('1',1),('z',2),('a',3)" ]
+                  let check sql warnings =
+                      TestSupport.Sql.expectOk (run sql) sql
+                      Expect.equal (run "SHOW WARNINGS") (doubleWarnings warnings) sql
+                  let sql = numericJoinSql "names d JOIN labels o"
+                  check (sql "o" + " ORDER BY d.id") expected
+                  check "SELECT d.id,o.extra FROM names d JOIN labels o ON o.k=d.k WHERE o.k IN (1,NULL) ORDER BY d.id" [ "z"; "a" ]
+                  check (sql "d") [ "①"; "a"; "z" ]
+                  check (sql "d" + " ORDER BY d.id") [ "①"; "z"; "a" ]
+                  check (sql "d" + " ORDER BY d.id DESC") [ "a"; "z"; "①" ]
+                  check (sql "d" + " ORDER BY d.k DESC") [ "z"; "a"; "①" ]
+
           testCase "multi-value numeric IN converts text only when a numeric candidate is reached"
           <| fun _ ->
               let run =

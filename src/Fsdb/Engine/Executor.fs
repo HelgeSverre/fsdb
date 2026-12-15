@@ -7292,6 +7292,10 @@ let private canReorderNumericJoin (select: SelectStmt) (left: TableRef) (right: 
     && List.forall simpleProjection select.Projections
     && List.forall (function QualifiedCol _, _ -> true | _ -> false) select.OrderBy
 
+type private NumericJoinScan =
+    { DrivingIndex: string option
+      ProbesPartner: bool }
+
 let private singleMatchOwner predicate =
     collectMatchAgainst predicate
     |> List.collect (function
@@ -7309,7 +7313,7 @@ let private planNumericJoinIn (physical: TableRef -> Table option) (select: Sele
         when join.Using.IsEmpty && (join.Kind = InnerJoin || join.Kind = StraightJoin) ->
         let owner (reference: TableRef) = (defaultArg reference.Alias reference.Table).ToLowerInvariant()
         let terms = conjuncts predicate
-        let plan left right ((leftOwner, leftName) as leftKey) ((rightOwner, rightName) as rightKey) =
+        let plan left right ((leftOwner, _) as leftKey) ((rightOwner, _) as rightKey) =
             let matches (owner, name) (target, column) =
                 owner = target && equalsIgnoreCase name column
             let isKey key = matches key leftKey || matches key rightKey
@@ -7319,33 +7323,38 @@ let private planNumericJoinIn (physical: TableRef -> Table option) (select: Sele
                     | term -> term
                 { select with Where = terms |> List.map rewrite |> combineConjuncts }
 
+            let forced = select.StraightJoin || join.Kind = StraightJoin
             match predicate with
-            | _ when select.StraightJoin || join.Kind = StraightJoin -> transfer leftKey
             | NumericJoinIn(key, candidates) when isKey key && canReorderNumericJoin select leftRef rightRef ->
-                let filter target = if matches key target then Some candidates.Length else None
-                let driveRight =
-                    QueryPlanner.preferRightNumericJoin
-                        (not select.OrderBy.IsEmpty)
-                        (left, leftName, filter leftKey)
-                        (right, rightName, filter rightKey)
-                if driveRight then
-                    { (transfer rightKey) with From = Some join.Table; Joins = [ { join with Table = source } ] }
-                else transfer leftKey
+                let input table ((_, name) as target) =
+                    let index = Storage.tryEqualityIndexCoveredByColumns table [ name ]
+                    let density = index |> Option.map (Storage.estimatedRowsPerProbe table)
+                    let filter = if matches key target then Some candidates.Length else None
+                    (table.RowsArray.Count, filter, density), index |> Option.map _.Name
+                let leftInput, leftIndex = input left leftKey
+                let rightInput, rightIndex = input right rightKey
+                let scan index partner =
+                    Some { DrivingIndex = index; ProbesPartner = Option.isSome partner }
+                if not forced && QueryPlanner.preferRightNumericJoin (not select.OrderBy.IsEmpty) leftInput rightInput then
+                    let swapped = { (transfer rightKey) with From = Some join.Table; Joins = [ { join with Table = source } ] }
+                    swapped, scan rightIndex leftIndex
+                else transfer leftKey, scan leftIndex rightIndex
+            | _ when forced -> transfer leftKey, None
             | _ ->
                 match singleMatchOwner predicate with
-                | Some owner when owner = leftOwner -> transfer leftKey
-                | Some owner when owner = rightOwner -> transfer rightKey
-                | _ -> select
+                | Some owner when owner = leftOwner -> transfer leftKey, None
+                | Some owner when owner = rightOwner -> transfer rightKey, None
+                | _ -> select, None
 
-        if not (terms |> List.exists (function NumericJoinIn _ -> true | _ -> false)) then select
+        if not (terms |> List.exists (function NumericJoinIn _ -> true | _ -> false)) then select, None
         else
             match physical leftRef, physical rightRef with
             | Some left, Some right ->
                 match tryTextJoinKeys (owner leftRef) left (owner rightRef) right join.On with
                 | Some(leftKey, rightKey) -> plan left right leftKey rightKey
-                | None -> select
-            | _ -> select
-    | _ -> select
+                | None -> select, None
+            | _ -> select, None
+    | _ -> select, None
 
 let private referencesColumn expression =
     Expression.exists (function Col _ | QualifiedCol _ -> true | _ -> false) expression
@@ -17932,7 +17941,7 @@ and private snapshotIndexReadError store registry dbName (table: Table) tref (se
         if impossible || impossibleIndexRange then None
         else Some(readDefinitionOrBindingError store registry dbName select outer)
 
-and private snapshotIndexCovers (table: Table) (select: SelectStmt) name =
+and private indexCoversSource (table: Table) (select: SelectStmt) qualifier name =
     let indexed =
         table.Indexes |> List.tryFind (fun index -> equalsIgnoreCase index.Name name)
         |> Option.map (fun index -> index.KeyColumns |> List.choose (fun part ->
@@ -17942,12 +17951,40 @@ and private snapshotIndexCovers (table: Table) (select: SelectStmt) name =
     let expressions =
         (select.Projections |> List.map _.Expression) @ Option.toList select.Where
         @ (select.OrderBy |> List.map fst) @ select.GroupBy @ Option.toList select.Having
+        @ (select.Joins |> List.map _.On)
     expressions |> List.forall (function
         | NamedFunction "COUNT" [ Star None ] -> true
         | expression -> not (Expression.exists (function
+            | QualifiedCol(owner, _) when qualifier |> Option.exists (equalsIgnoreCase owner >> not) -> false
             | Col name | QualifiedCol(_, name) -> not (Set.contains (name.ToLowerInvariant()) covered)
             | Star _ -> table.Columns |> List.exists (fun column -> not (Set.contains (column.Name.ToLowerInvariant()) covered))
             | _ -> false) expression))
+
+and private snapshotIndexCovers table select name = indexCoversSource table select None name
+
+/// Warning order follows the driving scan. A probe join preserves the
+/// requested index order while a hash join sorts after filtering.
+and private numericJoinScanRows store registry select (source: TableRef) table scan =
+    let qualifier = defaultArg source.Alias source.Table
+    let covering name =
+        scan.DrivingIndex |> Option.exists (equalsIgnoreCase name)
+        && indexCoversSource table select (Some qualifier) name
+    let available name = not (Storage.readIndexUnavailable table name)
+    let rows allowed terms =
+        Storage.tryOrderedIndexRangeInTableWith allowed store table (storageOrderTerms terms) None None
+        |> Option.map _.OrderedRows
+    let ordered =
+        if scan.ProbesPartner && not select.OrderBy.IsEmpty then
+            indexOrderTerms registry source select
+            |> Option.bind (rows (fun name -> available name && (equalsIgnoreCase name "PRIMARY" || covering name)))
+        else None
+    ordered |> Option.orElseWith (fun () ->
+        scan.DrivingIndex
+        |> Option.filter (fun name -> available name && covering name)
+        |> Option.bind (fun name ->
+            orderedIndexCandidates table
+            |> List.tryFind (fun index -> equalsIgnoreCase name index.Name)
+            |> Option.bind (fun index -> rows (equalsIgnoreCase name) index.Terms)))
 
 and private isForcedIndex scope (tref: TableRef) name =
     indexHintsFor scope tref |> List.exists (fun hint ->
@@ -17979,8 +18016,8 @@ and private runUnlockedSelectStmt
     (select: SelectStmt)
     (outer: EvalContext option)
     : QueryResult * ColumnMetadata list * Value[] list =
-    let select =
-        if select.Joins.IsEmpty then select
+    let select, numericScan =
+        if select.Joins.IsEmpty then select, None
         else planNumericJoinIn (physicalFastPathTable store dbName) select
     let select, preferredBaseRows = reorderNullRejectedLeftJoin store registry dbName select
     let matchNodes = selectMatchNodes select
@@ -18093,6 +18130,8 @@ and private runUnlockedSelectStmt
                         let rows =
                             preferredBaseRows
                             |> Option.map (fun rows -> rows :> Value[] seq)
+                            |> Option.orElseWith (fun () ->
+                                numericScan |> Option.bind (numericJoinScanRows store registry select tableRef table))
                             |> Option.defaultValue (table.RowsArray :> Value[] seq)
                         Ok(table.Columns, rows, Some table)
                     | None ->
