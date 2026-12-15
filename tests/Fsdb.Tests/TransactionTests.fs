@@ -171,6 +171,65 @@ let private globalReadLockTests =
                 | _ -> run next "XA ROLLBACK 'g'" (Err(1397, "XAER_NOTA: Unknown XID")) |> ignore
     ]
 
+let private fullTextWriteWaits =
+    let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
+    let joined = "visible d JOIN owners o ON o.id=d.id"
+    let run session sql =
+        let next, result = handle session sql
+        TestSupport.Sql.expectOk result sql
+        next
+
+    let fixture () =
+        let store = Fsdb.Storage.create ()
+        let admin = create 1 store
+        for sql in
+            [ "CREATE TABLE docs(id INT PRIMARY KEY,body TEXT,title TEXT,n INT,FULLTEXT KEY ft(body,title) WITH PARSER ngram)"
+              "INSERT INTO docs VALUES(1,'生日快乐','祝福',0),(2,'日本語','旅行',0)"
+              "CREATE TABLE owners(id INT PRIMARY KEY)"
+              "INSERT INTO owners VALUES(1),(2)"
+              "CREATE VIEW visible AS SELECT d.id,d.body,d.title,d.n FROM docs d LEFT JOIN owners o ON o.id=d.id" ] do
+            run admin sql |> ignore
+
+        let contend change finish source predicate shouldWait affected =
+            let owner = run (create 2 store) "BEGIN"
+            let owner = run owner ("UPDATE docs SET " + change)
+            let sql = $"UPDATE {source} SET d.n=d.n+1 WHERE {predicate}"
+            let writer = Threading.Tasks.Task.Run(fun () -> handle (create 3 store) sql |> snd)
+            let observed, waited = observeLockWait store writer 3.0
+            run owner finish |> ignore
+            Expect.isTrue observed sql
+            Expect.equal waited shouldWait sql
+            Expect.isTrue (writer.Wait(TimeSpan.FromSeconds 5.)) "the writer resumes"
+            Expect.equal writer.Result (Affected affected) (sql + " after " + change)
+        admin, contend
+
+    testList "fulltext write waits" [
+        testCase "retain document identity when the row refreshes" <| fun _ ->
+            let admin, contend = fixture ()
+            for source in [ "docs d"; joined ] do
+                for change, finish, affected, marker in
+                    [ "n=7", "COMMIT", 1UL, "8"
+                      "title='busy'", "ROLLBACK", 1UL, "1"
+                      "title='busy'", "COMMIT", 0UL, "0" ] do
+                    run admin "UPDATE docs SET title='祝福',n=0 WHERE id=1" |> ignore
+                    contend (change + " WHERE id=1") finish source ("d.id=1 AND " + score) true affected
+                    Expect.equal (handle admin "SELECT n FROM docs WHERE id=1" |> snd)
+                        (ResultSet([ "n" ], [ [ Some marker ] ])) "only unchanged documents retain a score"
+
+        testCase "only a fulltext-driven joined update skips a locked nonmatch" <| fun _ ->
+            let _, contend = fixture ()
+            let direct = "docs d JOIN owners o ON o.id=d.id"
+            for source, predicate, wait, affected in
+                [ direct, score, false, 1UL
+                  joined, score, false, 1UL
+                  "owners o JOIN docs d ON o.id=d.id", score, false, 1UL
+                  "docs d LEFT JOIN owners o ON o.id=d.id", score, false, 1UL
+                  "owners o LEFT JOIN docs d ON o.id=d.id", score, true, 1UL
+                  direct, "d.id=2 AND " + score, true, 0UL
+                  "docs d", score, true, 1UL ] do
+                contend "body='生日快乐' WHERE id=2" "ROLLBACK" source predicate wait affected
+    ]
+
 let tests =
     testList
         "Transactions"
@@ -419,39 +478,7 @@ let tests =
                       | other -> failtestf "rows after MATCH mutation: %A" other
                       query "ROLLBACK" |> ignore
 
-          testCase "fulltext writes retain document identity across a row lock wait"
-          <| fun _ ->
-              let store = Fsdb.Storage.create ()
-              let admin = create 1 store
-              let run session sql =
-                  let next, result = handle session sql
-                  TestSupport.Sql.expectOk result sql
-                  next
-              for sql in
-                  [ "CREATE TABLE docs(id INT PRIMARY KEY,body TEXT,title TEXT,n INT,FULLTEXT KEY ft(body,title) WITH PARSER ngram)"
-                    "INSERT INTO docs VALUES(1,'生日快乐','祝福',0),(2,'日本語','旅行',0)"
-                    "CREATE TABLE owners(id INT PRIMARY KEY)"
-                    "INSERT INTO owners VALUES(1)"
-                    "CREATE VIEW visible AS SELECT d.id,d.body,d.title,d.n FROM docs d LEFT JOIN owners o ON o.id=d.id" ] do
-                  run admin sql |> ignore
-
-              for source in [ "docs d"; "visible d JOIN owners o ON o.id=d.id" ] do
-                  for change, finish, affected, marker in
-                      [ "n=7", "COMMIT", 1UL, "8"
-                        "title='busy'", "ROLLBACK", 1UL, "1"
-                        "title='busy'", "COMMIT", 0UL, "0" ] do
-                      run admin "UPDATE docs SET title='祝福',n=0 WHERE id=1" |> ignore
-                      let owner = run (create 2 store) "BEGIN"
-                      let owner = run owner $"UPDATE docs SET {change} WHERE id=1"
-                      let sql = $"UPDATE {source} SET d.n=d.n+1 WHERE d.id=1 AND MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
-                      let writer = Threading.Tasks.Task.Run(fun () -> handle (create 3 store) sql |> snd)
-                      let _, waited = observeLockWait store writer 3.0
-                      run owner finish |> ignore
-                      Expect.isTrue waited sql
-                      Expect.isTrue (writer.Wait(TimeSpan.FromSeconds 5.)) "the writer resumes"
-                      Expect.equal writer.Result (Affected affected) (sql + " after " + change)
-                      Expect.equal (handle admin "SELECT n FROM docs WHERE id=1" |> snd)
-                          (ResultSet([ "n" ], [ [ Some marker ] ])) "the write uses the current row with the original posting"
+          fullTextWriteWaits
 
           testCase "BEGIN defers the private catalog until the first database statement"
           <| fun _ ->

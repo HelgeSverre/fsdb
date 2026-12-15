@@ -41388,6 +41388,30 @@ let private transactionWriteTargetsIn
         primaryTarget bounds (tableQualifier source) source List.singleton
         |> Option.orElseWith (fun () -> targets source None)
 
+    // A positive MATCH can drive a joined UPDATE from the posting list.
+    // A nullable target is probed by its preserved partner instead. Keep the
+    // usual key/scan plan for compound predicates and explicit index hints.
+    let canDriveSearch (from: TableRef) joins (alias: string) =
+        from.IndexHints.IsEmpty
+        && not (Set.contains (alias.ToLowerInvariant()) (nullableJoinSources (FromTable from) joins))
+        && joins |> List.forall (function
+            | { Kind = InnerJoin | LeftJoin | RightJoin; Table = FromTable { IndexHints = [] }; Using = [] } -> true
+            | _ -> false)
+
+    let postingTargets (source: TableRef) search =
+        let database = source.Database |> Option.defaultValue dbName
+        committedStatement.Value
+        |> Option.bind _.SearchCatalog
+        |> Option.bind (fun catalog -> InformationSchema.findTable catalog database source.Table |> Result.toOption)
+        |> Option.bind (fun table -> fullTextScoresForTable database table None [ search ] |> Result.toOption)
+        |> Option.bind (function
+            | [ _, _, scores ] ->
+                Some(database, source.Table, { RowIds = fullTextScoreIds scores |> List.ofSeq; Keys = [] })
+            | _ -> None)
+
+    let searchOn alias (columns: MatchColumn list) =
+        columns |> List.forall (fun column -> column.Qualifier |> Option.exists (equalsIgnoreCase alias))
+
     let joinedUpdateTargets from joins names predicate =
         let bound = lazy (if cteNames.IsEmpty then boundUpdateJoinKeys store dbName from joins predicate else None)
         let resolve (source: TableRef) where =
@@ -41398,6 +41422,12 @@ let private transactionWriteTargetsIn
             |> Option.bind (fun bound ->
                 bound.PrimaryClaim
                 |> Option.map (fun claims -> source.Database |> Option.defaultValue dbName, source.Table, protectKeyMove bound.Table claims))
+            |> Option.orElseWith (fun () ->
+                match where with
+                | Some(MatchAgainst(columns, LiteralValue _, _) as search)
+                    when not (isCte source) && searchOn owner columns
+                         && canDriveSearch from joins owner -> postingTargets source search
+                | _ -> None)
             |> Option.orElseWith (fun () -> targets source where)
 
         joinedTargets resolve (FromTable from) joins names predicate
@@ -41541,20 +41571,32 @@ let private transactionWriteTargetsIn
                                     physicalEquality qualifier name literal
                                 | _ -> None)
 
-                        // A matching physical equality narrows the row claim.
-                        // Without one, claim the table before taking the snapshot.
+                        // Apply the same access choice after mapping direct
+                        // view fields to the physical table being modified.
                         let reference =
                             { Database = Some first.Database
                               Table = first.Table
                               Alias = Some first.Qualifier
                               Partitions = []
                               IndexHints = [] }
+                        let searchTarget () =
+                            let onTarget (column: MatchColumn) =
+                                Map.tryFind (column.Name.ToLowerInvariant()) view.Targets
+                                |> Option.exists (sameViewTarget first)
+                            match update.Where with
+                            | Some(MatchAgainst(columns, LiteralValue _, _) as search)
+                                when view.Predicate.IsNone && searchOn viewQualifier columns
+                                     && List.forall onTarget columns
+                                     && canDriveSearch update.From update.Joins viewQualifier
+                                     && canDriveSearch view.UpdateFrom view.UpdateJoins first.Qualifier ->
+                                postingTargets reference (rewriteViewExpression view search)
+                            | _ -> None
                         let target =
                             match temporaryCatalog with
                             | Some _ ->
                                 primaryViewTarget primaryBounds viewQualifier reference view (sameViewTarget first)
                                 |> Option.orElseWith (fun () -> targets reference None)
-                            | None -> targets reference physicalPredicate
+                            | None -> searchTarget () |> Option.orElseWith (fun () -> targets reference physicalPredicate)
                         target
                         |> Option.map (fun target -> view, target)
                     | _ -> None))
