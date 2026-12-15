@@ -27811,13 +27811,14 @@ and private fullTextScoreCount (scores: FullTextScores) =
     | OrderedScores scores -> scores.Count
     | HashedScores scores -> scores.Count
 
-and private tryFullTextScore rowId =
-    function
-    | OrderedScores scores -> Map.tryFind rowId scores
-    | HashedScores scores ->
-        match scores.TryGetValue rowId with
-        | true, score -> Some score
-        | false, _ -> None
+// MySQL exposes a single-precision rank as a SQL DOUBLE. Comparisons and
+// aggregates must see that rank before the result is formatted for the client.
+and private fullTextScore rowId scores =
+    let rank =
+        match scores with
+        | OrderedScores values -> Map.tryFind rowId values |> Option.defaultValue 0.0
+        | HashedScores values -> values.GetValueOrDefault(rowId, 0.0)
+    float (float32 rank)
 
 and private fullTextCandidates (computed: (Expr * MatchMode * FullTextScores) list) expression =
     let scoreMap node =
@@ -27879,7 +27880,7 @@ and private fullTextPredicatePlan
 
             Some
                 { Rows = rows
-                  PredicateFor = fun rowId -> rewrite (fun scores -> tryFullTextScore rowId scores |> Option.defaultValue 0.0)
+                  PredicateFor = fun rowId -> rewrite (fullTextScore rowId)
                   ProbePredicate = rewrite (fun _ -> 0.0) })
 
 and private fullTextRelations (storeForSource: FromItem -> Store) dbName sourceItems =
@@ -28014,7 +28015,7 @@ and private fullTextSyntheticColumns matchNodes nodes =
 
 and private fullTextScoreValues rowId computed =
     computed
-    |> List.map (fun (_, _, scores) -> VDouble(tryFullTextScore rowId scores |> Option.defaultValue 0.0))
+    |> List.map (fun (_, _, scores) -> VDouble(fullTextScore rowId scores))
     |> Array.ofList
 
 // A missing document has zero relevance, even when an outer join inside

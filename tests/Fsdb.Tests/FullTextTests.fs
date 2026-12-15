@@ -1412,7 +1412,21 @@ let tests =
               closeTo 0.0 s.[1] "doc 2"
               closeTo 0.22764469683170319 s.[2] "doc 3"
 
-          testCase "a term present in every document scores the epsilon floor, not zero"
+          testCase "ngram relevance distinguishes universal and nearly universal terms"
+          <| fun _ ->
+              let documents =
+                  [ for id in 1..12000 -> id, [ if id = 12000 then "東京" else "東京 生日" ] ]
+              let index = buildIndexWithStopwords StopwordPolicy.Disabled (Ngrams 2) defaultCollation documents
+              let first = Set.singleton 1
+              // The difference is smaller than the usual absolute score tolerance.
+              for scores in [ naturalScoresWithin first index; booleanScoresWithin first index ] do
+                  let check term expected =
+                      let actual = scores term |> Map.find 1 |> float32 |> float
+                      Expect.isTrue (actual = expected) (sprintf "%s scored %.17g, expected %.17g" term actual expected)
+                  check "東京" 1.885928302414186e-9
+                  check "生日" 1.3099126228155455e-9
+
+          testCase "a term present in every document scores a positive epsilon"
           <| fun _ ->
               // Real MySQL: WHERE MATCH ... AGAINST ('mysql') matches all six
               // rows with a tiny positive rank, doubled where TF = 2.

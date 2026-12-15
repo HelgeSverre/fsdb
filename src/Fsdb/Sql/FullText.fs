@@ -5,10 +5,8 @@
 ///
 /// Relevance follows InnoDB's documented formula, oracle-verified against
 /// MySQL 8.4.11: `rank = Σ_term TF × IDF²` with `IDF = log10(N / df)`.
-/// A term present in every document scores a tiny positive epsilon per
-/// occurrence instead of 0 (observed 1.885928e-9 = (4.3427e-5)² per TF on a
-/// live server), which is why `WHERE MATCH(...) AGAINST ('everywhere-word')`
-/// matches every row on real MySQL — modeled as an IDF floor.
+/// A term present in every document scores a positive epsilon per occurrence.
+/// A term missing from even one document can have a smaller nonzero rank.
 module Fsdb.FullText
 
 open System
@@ -93,10 +91,9 @@ let defaultStopwords =
 
 let private stopwords = Set.ofList defaultStopwords
 
-/// The observed IDF floor for a term every document contains — see the
-/// module doc. sqrt of the per-occurrence epsilon rank a live 8.4.11
-/// reports (1.885928302414186e-9).
-let private idfFloor = 4.3427276e-5
+/// Keep the full weight until term frequency has been applied. Rounding
+/// this constant early changes the rank at five occurrences.
+let private universalTermWeight = log10 1.0001
 
 let private isWordChar (c: char) =
     Char.IsLetter c
@@ -1022,12 +1019,11 @@ let buildCorpusWith (collation: Collation) (docs: string seq) : Corpus =
 let buildCorpus (docs: string seq) : Corpus =
     buildCorpusWith defaultCollation docs
 
-let private idf (view: ReadView<'id>) (df: int) : float =
-    if df = 0 then 0.0
-    else max (log10 (float view.DocumentCount / float df)) idfFloor
-
-let private wordFrequencyWeight (view: ReadView<'id>) frequency =
-    max (abs (log10 (float view.DocumentCount / frequency))) idfFloor
+let private idf (view: ReadView<'id>) frequency =
+    let documents = float view.DocumentCount
+    if frequency = 0.0 then 0.0
+    elif frequency = documents then universalTermWeight
+    else log10 (documents / frequency)
 
 let private indexedDocumentCount (view: ReadView<'id>) term liveCount =
     match Map.tryFind term view.Deleted.Words with
@@ -1035,8 +1031,7 @@ let private indexedDocumentCount (view: ReadView<'id>) term liveCount =
     | None -> int64 liveCount
 
 let private indexedWordWeight view term liveCount =
-    if view.Deleted.Words.IsEmpty then idf view liveCount
-    else wordFrequencyWeight view (float (indexedDocumentCount view term liveCount))
+    idf view (float (indexedDocumentCount view term liveCount))
 
 let private termScoresWithin weightFor (candidateIds: Set<'id> option) (view: ReadView<'id>) (term: string) : Map<'id, float> =
     match Map.tryFind term view.Postings with
@@ -1237,7 +1232,7 @@ let private scoreNaturalWordMatches (view: ReadView<'id>) matches =
     |> Map.fold (fun scores key ids ->
         let rows = view.Postings.[key]
         let frequency = float (indexedDocumentCount view key rows.Count) * float matches.Occurrences.[key]
-        let weight = wordFrequencyWeight view frequency
+        let weight = idf view frequency
         ids |> Set.fold (fun scores id ->
             let contribution = float rows.[id] * weight * weight
             Map.change id (fun current -> Some(contribution + Option.defaultValue 0.0 current)) scores) scores) Map.empty
@@ -1252,7 +1247,7 @@ let private naturalScoresForQueryText candidateIds (view: ReadView<'id>) query =
         let terms = naturalTerms view query
         // InnoDB removes deleted postings from the single-term natural rank.
         let weightFor =
-            if terms.Length = 1 then fun _ -> idf view
+            if terms.Length = 1 then fun _ count -> idf view (float count)
             else indexedWordWeight view
         sumTermScoresWithin weightFor candidateIds view terms
 
@@ -1277,7 +1272,7 @@ let internal tryNaturalSingleTermScoresDictionaryInView
         match Map.tryFind term view.Postings with
         | None -> Collections.Generic.Dictionary() |> Some
         | Some rows ->
-            let weight = idf view rows.Count
+            let weight = idf view (float rows.Count)
             let scale = weight * weight
             let capacity = candidateIds |> Option.map _.Count |> Option.defaultValue rows.Count |> min rows.Count
             let scores = Collections.Generic.Dictionary<'id, float>(capacity)
@@ -1671,10 +1666,6 @@ let private proximityMatches (doc: Token[]) (words: Token[]) distance =
 
         matched
 
-let private prefixIdf documentCount frequency =
-    let documents = float documentCount
-    if frequency = documents then idfFloor else log10 (documents / frequency)
-
 let private prefixWeight (view: ReadView<'id>) key (posting: PrefixPosting<'id>) =
     let retained =
         match Map.tryFind key view.Deleted.Prefixes with
@@ -1684,7 +1675,7 @@ let private prefixWeight (view: ReadView<'id>) key (posting: PrefixPosting<'id>)
             deleted |> Map.fold (fun count _ terms -> count + terms - 1L) 0L
         | None -> 0L
     let frequency = float (posting.TermDocumentCount + retained)
-    prefixIdf view.DocumentCount frequency
+    idf view frequency
 
 let private restrictScores (candidateIds: Set<'id> option) (scores: Map<'id, 'value>) =
     match candidateIds with
@@ -1787,7 +1778,7 @@ let private weightedPrefixRows candidateIds (term: Token) (view: ReadView<'id>) 
     if usesOrderedPrefixes view.Collation view.Rules.Tokenizer then
         let result = orderedPrefixPosting false false term view
         let frequency = float (result.Posting.TermDocumentCount + result.RetainedFrequency - result.DeletedDocumentCount)
-        Some(result.Posting.Rows, prefixIdf view.DocumentCount frequency)
+        Some(result.Posting.Rows, idf view frequency)
     else
         Map.tryFind term.Key view.PrefixPostings
         |> Option.map (fun posting -> prefixRowsWithCacheOrder candidateIds term.Key view posting.Rows, prefixWeight view term.Key posting)
@@ -1831,7 +1822,7 @@ let rec private evalTerm
         match booleanPostingRows view term with
         | None -> Map.empty
         | Some rows ->
-            let weight = idf view rows.Count
+            let weight = idf view (float rows.Count)
             rows
             |> restrictScores candidateIds
             |> Map.map (fun _ frequency -> float frequency * weight * weight)
@@ -1855,7 +1846,7 @@ let rec private evalTerm
             |> Array.choose (fun word ->
                 booleanPostingRows view word
                 |> Option.map (fun rows ->
-                    let weight = idf view rows.Count
+                    let weight = idf view (float rows.Count)
                     rows, weight * weight))
 
         candidates
@@ -1901,7 +1892,7 @@ and private evalNodes
     |> Map.ofSeq
 
 let private visibleBooleanScore score =
-    if score = 0.0 then idfFloor * idfFloor else score
+    if score = 0.0 then universalTermWeight * universalTermWeight else score
 
 let private tryRepeatedWordScores candidateIds (view: ReadView<'id>) nodes =
     let words =
@@ -2355,7 +2346,7 @@ let private tryPostingRanking candidateIds (view: ReadView<'id>) nodes =
                 let frequency = float documentCounts.[key]
                 let occurrences, weight =
                     if sharedKeys.Contains key || (orderedPrefixes && frequencies.ContainsKey(PrefixLookup key)) then
-                        sharedRowFrequencies.[key].[id], prefixIdf view.DocumentCount frequency
+                        sharedRowFrequencies.[key].[id], idf view frequency
                     elif frequencies.ContainsKey(PrefixLookup key) then
                         let rows =
                             match scoringPrefixes.TryGetValue key with
@@ -2364,9 +2355,9 @@ let private tryPostingRanking candidateIds (view: ReadView<'id>) nodes =
                                 let rows = prefixRowsWithCacheOrder candidateIds key view view.PrefixPostings.[key].Rows
                                 scoringPrefixes.Add(key, rows)
                                 rows
-                        rows.[id], prefixIdf view.DocumentCount frequency
+                        rows.[id], idf view frequency
                     else
-                        view.Postings.[key].[id], wordFrequencyWeight view frequency
+                        view.Postings.[key].[id], idf view frequency
 
                 float occurrences * weight * weight
 
@@ -2416,7 +2407,7 @@ let internal tryFlatBooleanScoresDictionaryInView
             if prefix then
                 weightedPrefixRows candidateIds term view
             elif isExactLookup view.Rules term then
-                booleanPostingRows view term |> Option.map (fun rows -> rows, idf view rows.Count)
+                booleanPostingRows view term |> Option.map (fun rows -> rows, idf view (float rows.Count))
             else None
 
         let postings =

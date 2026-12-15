@@ -212,6 +212,27 @@ let private seedCjkDocuments execute extraColumns =
 let private seedObservedCjkDocuments execute =
     seedCjkDocuments execute [ "observed INT AS (TOUCH(id)) VIRTUAL" ]
 
+let private relevanceCutoffs =
+    testCase "ngram reads and writes compare the same relevance as MySQL" <| fun _ ->
+        let execute = run (create ())
+        for sql in
+            [ "CREATE TABLE notes(id INT PRIMARY KEY,body TEXT,flag INT DEFAULT 0,FULLTEXT(body) WITH PARSER ngram)"
+              "INSERT INTO notes(id,body) VALUES(1,'生日 東京'),(2,'生日 東京'),(3,'生日 東京'),(4,'生日 東京'),(5,'東京 東京 東京 東京 東京')" ] do
+            TestSupport.Sql.expectOk (execute sql) sql
+
+        // Each cutoff separates the double-precision calculation from the
+        // rank MySQL exposes. Every document contains the second term.
+        let score = "MATCH(body) AGAINST('生日' IN BOOLEAN MODE)"
+        let birthday = score + " > 0.0093915508"
+        let tokyo = "MATCH(body) AGAINST('東京') > 0.0000000094296417"
+        let matching predicate = ids (execute $"SELECT id FROM notes WHERE {predicate} ORDER BY id")
+        Expect.equal (matching birthday) [ "1"; "2"; "3"; "4" ] birthday
+        Expect.equal (matching tokyo) [ "5" ] tokyo
+        Expect.equal (ids (execute $"SELECT ROUND(SUM({score})*1000000000) FROM notes")) [ "37566204" ] score
+        Expect.equal (execute $"UPDATE notes SET flag=1 WHERE {birthday}") (Affected 4UL) birthday
+        Expect.equal (execute $"DELETE FROM notes WHERE {tokyo}") (Affected 1UL) tokyo
+        Expect.equal (matching "flag=1") [ "1"; "2"; "3"; "4" ] "updated documents survive"
+
 let private correlatedCounts =
     testCase "correlated counts resolve ngram predicates before testing candidates" <| fun _ ->
         let execute = run (create ())
@@ -335,6 +356,7 @@ let tests =
     testList
         "fulltext executor"
         [ outerScoreTests
+          relevanceCutoffs
           outerJoinBounds
           correlatedCounts
           correlatedBounds
