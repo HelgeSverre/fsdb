@@ -64,6 +64,12 @@ def recorded_components():
 
 
 def rounded_components():
+    def orientations(name, first, second):
+        for reverse, swap in product([False, True], repeat=2):
+            rings = (second, first) if swap else (first, second)
+            polygons = [[ring[::-1] if reverse else ring] for ring in rings]
+            yield f"{name}_{int(reverse)}{int(swap)}", multi(polygons, precision=10)
+
     # At ten decimal places these tips remain distinct in WKT even when
     # the inverse geodesic calculation returns zero distance.
     offsets = [-1e-10, 0.0, 1e-10]
@@ -71,14 +77,12 @@ def rounded_components():
         north = [tip, (2, 1), (2, -1)]
         for width, depth in [(1, 2), (1, 1), (2, 1), (1.5, 2)]:
             south = [(0, 0), (-depth, -width), (-depth, width)]
-            for reverse, swap in product([False, True], repeat=2):
-                polygons = [[north], [south]]
-                if reverse:
-                    polygons = [[north[::-1]], [south[::-1]]]
-                if swap:
-                    polygons.reverse()
-                name = f"rounded_{i}_{width}_{depth}_{int(reverse)}{int(swap)}"
-                yield name, multi(polygons, precision=10)
+            yield from orientations(f"rounded_{i}_{width}_{depth}", north, south)
+
+    east = [(0, 0), (-1, 1), (1, 1)]
+    for i, tip in enumerate([(-1e-10, 0), (0, 1e-10), (0, 1e-6)]):
+        west = [(0, 0), (2, -1), (0, -3), (-2, -1), tip]
+        yield from orientations(f"shared_corner_{i}", west, east)
 
 
 def cases(seed=9176):

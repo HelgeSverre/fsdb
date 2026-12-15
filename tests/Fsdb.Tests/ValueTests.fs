@@ -2632,6 +2632,16 @@ let tests =
                     check 0L "(-0.0000000001 -0.0000000001,1 2,-1 2,-0.0000000001 -0.0000000001)" south
                     check 1L "(0.000000001 0,-0.00000001 -0.00000001,0 1,0.000000001 0)" south
 
+                    let west tip = $"(0 0,-1 2,-3 0,-1 -2,{tip},0 0)"
+                    let east = "(0 0,1 -1,1 1,0 0)"
+                    check 1L (west "0 -0.0000000001") east
+                    check 0L (west "0.0000000001 0") east
+                    check 0L (west "0.000001 0") east
+
+                    let shared = "98.35131744062943 -11.49819400405076"
+                    let close = "98.35131744058366 -11.498194004050555"
+                    check 1L $"(101 -12,{shared},{close},98 -10,99 -9,101 -12)" $"(99 -12,{shared},97 -12,99 -12)"
+
                 testCase "geometry validity rejects malformed in-memory component shapes"
                 <| fun _ ->
                     let geometry shape = { Srid = 0; Shape = shape }

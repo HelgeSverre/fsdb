@@ -1511,11 +1511,21 @@ type private GeographicRingRelation =
     | ExteriorTouch
     | Overlap
 
-let private geographicRoundedArrival referenceSystem =
-    let _, flattening = geographicIntersectionSpheroid referenceSystem
-    let azimuths = geographicAzimuthsFromRadiansWith separateMultiplyAdd separateSubtractProduct
-    let azimuth first last = geographicSegmentAzimuthsUsing azimuths flattening first last |> fst
-    let side first last point = geographicAzimuthSide (azimuth first point) (azimuth first last)
+// Andoyer's acos rounds distinct points to zero distance when the
+// uncontracted dot product reaches one.
+let private geographicInverseRoundsToZero (lat1, lon1) (lat2, lon2) =
+    sin lat1 * sin lat2 + cos lat1 * cos lat2 * cos (lon2 - lon1) >= 1.0
+
+let private geographicRoundedContact first second =
+    let hasDirections corner =
+        let collapsed = geographicInverseRoundsToZero corner.Vertex
+        not (collapsed corner.Previous || collapsed corner.Following)
+
+    geographicInverseRoundsToZero first.Vertex second.Vertex
+    && not (equalGeographicCoordinates first.Vertex second.Vertex)
+    && hasDirections first && hasDirections second
+
+let private geographicRoundedArrival flattening azimuth side =
     let bounds first last =
         // Boost applies the section expansion to longitude. Latitude
         // receives the default single epsilon on each side.
@@ -1545,22 +1555,43 @@ let private geographicRoundedArrival referenceSystem =
             else GeographicRingRelation.Overlap
         else GeographicRingRelation.CheckContainment
 
-let private geographicRoundedContact first second =
-    // Andoyer's acos rounds distinct points to zero distance when the
-    // uncontracted dot product reaches one. A collapsed incident edge
-    // has no direction and cannot establish a turn at its endpoint.
-    let zeroDistance (lat1, lon1) (lat2, lon2) =
-        sin lat1 * sin lat2 + cos lat1 * cos lat2 * cos (lon2 - lon1) >= 1.0
+let private geographicSharedCornerOverlaps side first second =
+    // The interior walk runs clockwise. A rounded exit has no reliable
+    // bearing at the vertex, but each incoming arc still has a direction.
+    let vertex = first.Vertex
+    let firstIn, firstOut = first.Following, first.Previous
+    let secondIn, secondOut = second.Following, second.Previous
+    let collapsed = geographicInverseRoundsToZero vertex
+    let singleRoundedExit =
+        collapsed firstOut <> collapsed secondOut
+        && not (collapsed firstIn || collapsed secondIn)
+        && not (equalGeographicCoordinates vertex firstOut || equalGeographicCoordinates vertex secondOut)
+    if not singleRoundedExit then false
+    else
+        let firstTurn = side firstIn vertex firstOut
+        let secondTurn = side secondIn vertex secondOut
+        // The intersection strategy measures the entry from the lower latitude.
+        let entrySide =
+            if fst firstIn <= fst vertex then side firstIn vertex secondIn
+            else -(side vertex firstIn secondIn)
+        let exitSide = side firstIn vertex secondOut
+        let oppositeExitSide = side secondIn vertex firstOut
 
-    let hasDirections corner =
-        not (zeroDistance corner.Previous corner.Vertex || zeroDistance corner.Vertex corner.Following)
-
-    zeroDistance first.Vertex second.Vertex
-    && not (equalGeographicCoordinates first.Vertex second.Vertex)
-    && hasDirections first && hasDirections second
+        // Only reject overlaps established by the incoming arcs. Comparing
+        // the two exits would treat a rounded azimuth as due north.
+        if List.contains 0 [ firstTurn; secondTurn; entrySide; exitSide; oppositeExitSide ] then false
+        elif entrySide = exitSide then
+            let outside = if firstTurn = entrySide then oppositeExitSide > 0 else entrySide > 0
+            not (secondTurn < 0 && outside)
+        else
+            not (firstTurn = entrySide && oppositeExitSide = exitSide && exitSide > 0)
 
 let private geographicRingRelation referenceSystem =
-    let arrival = geographicRoundedArrival referenceSystem
+    let _, flattening = geographicIntersectionSpheroid referenceSystem
+    let azimuths = geographicAzimuthsFromRadiansWith separateMultiplyAdd separateSubtractProduct
+    let azimuth first last = geographicSegmentAzimuthsUsing azimuths flattening first last |> fst
+    let side first last point = geographicAzimuthSide (azimuth first point) (azimuth first last)
+    let arrival = geographicRoundedArrival flattening azimuth side
     let combine first second =
         match first, second with
         | GeographicRingRelation.Overlap, _
@@ -1579,7 +1610,9 @@ let private geographicRingRelation referenceSystem =
                     Limits.checkQueryCancellation index
                     let a = left.[index]
                     for b in right do
-                        if geographicRoundedContact a b then
+                        if a.Vertex = b.Vertex then
+                            if geographicSharedCornerOverlaps side a b then yield GeographicRingRelation.Overlap
+                        elif geographicRoundedContact a b then
                             yield arrival a b
                             yield arrival b a
             }
