@@ -7249,11 +7249,14 @@ let private qualifiedColumnEqualities conditions =
             Some((leftOwner, leftColumn), (rightOwner, rightColumn))
         | _ -> None)
 
+let private isNumericInCandidate = function
+    | VInt _ | VUInt _ | VDecimal _ | VDouble _ -> true
+    | _ -> false
+
 let private (|NumericJoinIn|_|) = function
     | In(QualifiedCol(owner, name), (_ :: _ :: _ as candidates)) ->
-        let numeric = function VInt _ | VUInt _ | VDecimal _ | VDouble _ -> true | _ -> false
         match tryLiteralValues candidates with
-        | Some values when List.exists numeric values -> Some((owner.ToLowerInvariant(), name), candidates)
+        | Some values when List.exists isNumericInCandidate values -> Some((owner.ToLowerInvariant(), name), candidates)
         | _ -> None
     | _ -> None
 
@@ -7479,6 +7482,30 @@ let private comparisonResult
         | _ ->
             let compared = compareWithColumnDomain ctx leftExpr leftColumn comparedLeft rightExpr rightColumn comparedRight
             Ok(finish compared (compared = 0))
+
+/// A text match can precede the first numeric comparison. MySQL converts
+/// the field to DOUBLE only when needed and warns once for that row.
+let private compareInCandidates ctx expression value candidates =
+    let column = tryColumnDefForExpr ctx expression
+    let numeric =
+        lazy (
+            match value with
+            | VString text when isTextColumn column ->
+                let number, truncated = Value.coerceLeadingDouble text
+                if truncated then Diagnostics.numericConversion "DOUBLE" text
+                VDouble number
+            | _ -> value)
+    let rec compareUntilMatch sawNull = function
+        | [] -> Ok(if sawNull then VNull else VInt 0L)
+        | (candidateExpr, candidate) :: rest ->
+            let operand = if isNumericInCandidate candidate then numeric.Value else value
+            let other = tryColumnDefForExpr ctx candidateExpr
+            match comparisonResult ctx expression column operand candidateExpr other Eq candidate with
+            | Error error -> Error error
+            | Ok(VInt 1L) -> Ok(VInt 1L)
+            | Ok VNull -> compareUntilMatch true rest
+            | Ok _ -> compareUntilMatch sawNull rest
+    compareUntilMatch false candidates
 
 let private comparisonResultWithNulls
     (ctx: EvalContext)
@@ -8188,24 +8215,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                 | None ->
                     xs
                     |> traverse eval
-                    |> Result.bind (fun values ->
-                        let rec compareUntilMatch sawNull = function
-                            | [] -> Ok(if sawNull then VNull else VInt 0L)
-                            | (candidateExpr, candidate) :: rest ->
-                                match comparisonResult
-                                          ctx
-                                          e
-                                          (tryColumnDefForExpr ctx e)
-                                          ve
-                                          candidateExpr
-                                          (tryColumnDefForExpr ctx candidateExpr)
-                                          Eq
-                                          candidate with
-                                | Error error -> Error error
-                                | Ok(VInt 1L) -> Ok(VInt 1L)
-                                | Ok VNull -> compareUntilMatch true rest
-                                | Ok _ -> compareUntilMatch sawNull rest
-                        List.zip xs values |> compareUntilMatch false))
+                    |> Result.bind (List.zip xs >> compareInCandidates ctx e ve))
     | InSubquery((Row _ as e), select) ->
         evalRowOperand ctx e
         |> Result.bind (fun value ->

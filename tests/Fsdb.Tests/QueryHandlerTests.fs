@@ -35,6 +35,10 @@ let private expectIds expected sql result =
     let rows = expected |> List.map (fun id -> [ Some(string id) ])
     Expect.equal result (ResultSet([ "id" ], rows)) sql
 
+let private doubleWarnings values =
+    let warning value = [ Some "Warning"; Some "1292"; Some $"Truncated incorrect DOUBLE value: '{value}'" ]
+    ResultSet([ "Level"; "Code"; "Message" ], List.map warning values)
+
 let private checkScalarAggregate session sql expectedRows expectedMetadata =
     let shapes (columns: ColumnMetadata list) =
         columns |> List.map (fun column -> column.TypeId, column.ColumnLength, column.Decimals, column.Flags)
@@ -1920,6 +1924,44 @@ let tests =
               let owner = execute owner "DROP TABLE names,labels"
               check (List.fold execute owner numericJoinTables) [ 1; 2 ]
 
+          testCase "multi-value numeric IN warns on the driving key once per evaluated row"
+          <| fun _ ->
+              let run = queryFixture numericJoinTables
+              let sql = numericJoinSql "names d JOIN labels o" "d" + " ORDER BY d.id"
+              let check ids warnings =
+                  run sql |> expectIds ids sql
+                  Expect.equal (run "SHOW WARNINGS") (doubleWarnings warnings) sql
+              check [ 1; 2 ] [ "a"; "b" ]
+              TestSupport.Sql.expectOk (run "ANALYZE TABLE names") "refresh index statistics"
+              check [ 2 ] [ "①"; "other" ]
+
+          testCase "multi-value numeric IN converts text only when a numeric candidate is reached"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE vals(id INT PRIMARY KEY,k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,v INT)"
+                        "INSERT INTO vals VALUES (1,'1',0),(2,'①',0),(3,'bad',0),(4,NULL,0),(5,'1x',0),(6,'9007199254740993',0)" ]
+              let malformed = [ "①"; "bad"; "1x" ]
+              for candidates, ids, warnings in
+                  [ "1,2.0,3e0", [ 1; 5 ], malformed
+                    "'1',2", [ 1; 2 ], [ "bad"; "1x" ]
+                    "1,2e0,'1'", [ 1; 2; 5 ], malformed
+                    "9007199254740992,NULL", [ 6 ], malformed
+                    "0,NULL", [ 2; 3 ], malformed ] do
+                  let sql = $"SELECT id FROM vals WHERE k IN ({candidates}) ORDER BY id"
+                  run sql |> expectIds ids sql
+                  Expect.equal (run "SHOW WARNINGS") (doubleWarnings warnings) sql
+
+              let unchanged = run "SELECT id,v FROM vals ORDER BY id"
+              for sql in [ "UPDATE vals SET v=v+1 WHERE k IN (1,NULL)"; "DELETE FROM vals WHERE k IN (1,2)" ] do
+                  TestSupport.Sql.expectError 1292 (run sql) sql
+                  Expect.equal (run "SELECT id,v FROM vals ORDER BY id") unchanged "the earlier match remains untouched"
+
+              let update = "UPDATE IGNORE vals SET v=v+1 WHERE k IN (1,2)"
+              Expect.equal (run update) (Affected 2UL) update
+              Expect.equal (run "SHOW WARNINGS") (doubleWarnings malformed) update
+              run "SELECT id FROM vals WHERE v=1 ORDER BY id" |> expectIds [ 1; 5 ] update
+
           testCase "grouped full-text joins with LIMIT retain source scope"
           <| fun _ ->
               let session = create 1 (Fsdb.Storage.create ())
@@ -2333,8 +2375,7 @@ let tests =
                   let current, result = handle session ("SELECT " + expression + " AS value FROM aggregate_warnings" + order)
                   Expect.equal result (ResultSet([ "value" ], expected |> List.map List.singleton)) expression
                   let _, actualWarnings = handle current "SHOW WARNINGS"
-                  let expectedWarnings = warnings |> List.map (fun text -> [ Some "Warning"; Some "1292"; Some("Truncated incorrect DOUBLE value: '" + text + "'") ])
-                  Expect.equal actualWarnings (ResultSet([ "Level"; "Code"; "Message" ], expectedWarnings)) (expression + " warnings")
+                  Expect.equal actualWarnings (doubleWarnings warnings) (expression + " warnings")
 
           testCase "RANGE integer boundaries reject unsigned overflow"
           <| fun _ ->
@@ -2426,8 +2467,7 @@ let tests =
                   let current, actual = handle session sql
                   Expect.equal actual (ResultSet([ "value" ], List.map List.singleton values)) sql
                   let _, actualWarnings = handle current "SHOW WARNINGS"
-                  let expectedWarnings = warnings |> List.map (fun text -> [ Some "Warning"; Some "1292"; Some("Truncated incorrect DOUBLE value: '" + text + "'") ])
-                  Expect.equal actualWarnings (ResultSet([ "Level"; "Code"; "Message" ], expectedWarnings)) (sql + " warnings")
+                  Expect.equal actualWarnings (doubleWarnings warnings) (sql + " warnings")
 
           testCase "window aggregates materialize volatile arguments once per input"
           <| fun _ ->
@@ -2451,8 +2491,7 @@ let tests =
                   let current, actual = handle current sql
                   Expect.equal actual (ResultSet([ "value" ], List.map List.singleton expected)) sql
                   let current, actualWarnings = handle current "SHOW WARNINGS"
-                  let expectedWarnings = warnings |> List.map (fun value -> [ Some "Warning"; Some "1292"; Some("Truncated incorrect DOUBLE value: '" + value + "'") ])
-                  Expect.equal actualWarnings (ResultSet([ "Level"; "Code"; "Message" ], expectedWarnings)) (sql + " warnings")
+                  Expect.equal actualWarnings (doubleWarnings warnings) (sql + " warnings")
                   let _, calls = handle current "SELECT @n AS calls"
                   Expect.equal calls (ResultSet([ "calls" ], [ [ Some "3" ] ])) (sql + " evaluates every input once")
 
@@ -4896,12 +4935,6 @@ let tests =
                         "CREATE TABLE c(id INT PRIMARY KEY,owner INT,n MEDIUMINT,KEY ix(owner,id),KEY ix_n(n))"
                         "INSERT INTO p VALUES(1),(2),(3)"
                         "INSERT INTO c VALUES(1,1,2),(2,1,3),(3,2,2),(4,2,1)" ]
-              let expectedWarnings values =
-                  ResultSet(
-                      [ "Level"; "Code"; "Message" ],
-                      values |> List.map (fun value ->
-                          [ Some "Warning"; Some "1292"; Some $"Truncated incorrect DOUBLE value: '{value}'" ]))
-
               for predicate, rows, warnings in
                   [ "c.n='2x'", [ Some "2"; Some "2"; None ], [ "2x" ]
                     "'2x'=c.n", [ Some "2"; Some "2"; None ], [ "2x" ]
@@ -4913,18 +4946,18 @@ let tests =
                   let sql =
                       $"SELECT (SELECT MIN(c.n) FROM c WHERE c.owner=p.id AND c.id BETWEEN p.id AND p.id+20 AND ({predicate})) AS n FROM p ORDER BY p.id"
                   Expect.equal (run sql) (ResultSet([ "n" ], rows |> List.map List.singleton)) sql
-                  Expect.equal (run "SHOW WARNINGS") (expectedWarnings warnings) predicate
+                  Expect.equal (run "SHOW WARNINGS") (doubleWarnings warnings) predicate
 
               let count = "SELECT (SELECT COUNT(*) FROM c WHERE c.owner=p.id AND c.n='2x') AS n FROM p ORDER BY p.id"
               Expect.equal (run count) (ResultSet([ "n" ], [ [ Some "1" ]; [ Some "1" ]; [ Some "0" ] ])) count
-              Expect.equal (run "SHOW WARNINGS") (expectedWarnings [ "2x" ]) "indexed counts use the same diagnostics"
+              Expect.equal (run "SHOW WARNINGS") (doubleWarnings [ "2x" ]) "indexed counts use the same diagnostics"
 
               let zeroLimit = "SELECT (SELECT MIN(c.n) FROM c WHERE c.owner=p.id AND c.n='2x' LIMIT 0) AS n FROM p ORDER BY p.id"
               Expect.equal (run zeroLimit) (ResultSet([ "n" ], List.replicate 3 [ None ])) zeroLimit
-              Expect.equal (run "SHOW WARNINGS") (expectedWarnings []) "a zero-row LIMIT skips this comparison"
+              Expect.equal (run "SHOW WARNINGS") (doubleWarnings []) "a zero-row LIMIT skips this comparison"
               let noOuter = "SELECT (SELECT MIN(c.n) FROM c WHERE c.owner=p.id AND c.n='2x') AS n FROM p WHERE p.id=100"
               Expect.equal (run noOuter) (ResultSet([ "n" ], [])) noOuter
-              Expect.equal (run "SHOW WARNINGS") (expectedWarnings []) "a missing outer point read skips the comparison"
+              Expect.equal (run "SHOW WARNINGS") (doubleWarnings []) "a missing outer point read skips the comparison"
 
           testCase "COUNT keeps its BIGINT descriptor through scalar subqueries"
           <| fun _ ->
