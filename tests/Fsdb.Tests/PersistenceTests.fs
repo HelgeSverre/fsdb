@@ -3545,6 +3545,40 @@ let tests =
               Expect.equal altered (Affected 0UL) "visibility altered"
               assertOrder (load dir) true "WAL retains altered visibility"
 
+          testCase "every direct functional key survives WAL and snapshot recovery"
+          <| fun _ ->
+              let dir = tempDataDir ()
+              let text = mkCol "v" (TVarchar 20)
+              let builtins =
+                  Fsdb.Sql.FunctionalIndex.builtins
+                  |> List.distinctBy snd
+                  |> List.map (fun (name, transform) ->
+                      let column = if Fsdb.Sql.FunctionalIndex.supportsColumn transform text then "v" else "dt"
+                      name, transform, column)
+              let keys =
+                  builtins
+                  |> List.map (fun (name, _, column) -> sprintf "KEY ix_%s ((%s(%s)) DESC)" name name column)
+                  |> String.concat ", "
+              let sql = sprintf "CREATE TABLE transforms (v VARCHAR(20), dt DATETIME, %s)" keys
+              let statement =
+                  match Fsdb.Parser.parse sql with
+                  | Ok statement -> statement
+                  | Error error -> failtestf "functional keys: %A" error
+
+              let assertKeys source (store: Store) =
+                  let table = store.Catalog.[defaultDatabase].["transforms"]
+                  let parts = table.Indexes |> List.collect _.KeyColumns
+                  let actual = parts |> List.map (fun part -> part.Name, part.Transform, part.Direction)
+                  let expected = builtins |> List.map (fun (_, transform, column) -> column, Some transform, Desc)
+                  Expect.equal actual expected source
+
+              let record = encodeWalRecord (SchemaChanged(defaultDatabase, statement))
+              File.WriteAllBytes(walPath dir, record)
+              let recovered = load dir
+              assertKeys "WAL preserves each transform and direction" recovered
+              snapshotNow dir recovered
+              assertKeys "snapshot preserves each transform and direction" (load dir)
+
           testCase "index metadata tags cannot reinterpret crafted column names after recovery"
           <| fun _ ->
               let dir = tempDataDir ()
