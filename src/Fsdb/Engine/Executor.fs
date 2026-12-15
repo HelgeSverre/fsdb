@@ -7242,6 +7242,110 @@ let private isTextColumn column =
         | TChar _ | TVarchar _ | TTinyText | TText | TMediumText | TLongText -> true
         | _ -> false)
 
+let private qualifiedColumnEqualities conditions =
+    conditions
+    |> List.choose (function
+        | BinOp(Eq, QualifiedCol(leftOwner, leftColumn), QualifiedCol(rightOwner, rightColumn)) ->
+            Some((leftOwner, leftColumn), (rightOwner, rightColumn))
+        | _ -> None)
+
+let private (|NumericJoinIn|_|) = function
+    | In(QualifiedCol(owner, name), (_ :: _ :: _ as candidates)) ->
+        let numeric = function VInt _ | VUInt _ | VDecimal _ | VDouble _ -> true | _ -> false
+        match tryLiteralValues candidates with
+        | Some values when List.exists numeric values -> Some((owner.ToLowerInvariant(), name), candidates)
+        | _ -> None
+    | _ -> None
+
+let private tryTextJoinKeys leftOwner (left: Table) rightOwner (right: Table) on =
+    let orient ((a: string, x), (b: string, y)) =
+        match a.ToLowerInvariant(), b.ToLowerInvariant() with
+        | a, b when a = leftOwner && b = rightOwner -> Some(x, y)
+        | a, b when b = leftOwner && a = rightOwner -> Some(y, x)
+        | _ -> None
+
+    let column (table: Table) name =
+        table.Columns |> List.tryFind (fun column -> equalsIgnoreCase column.Name name)
+
+    conjuncts on
+    |> qualifiedColumnEqualities
+    |> List.choose orient
+    |> List.tryExactlyOne
+    |> Option.bind (fun (x, y) ->
+        match column left x, column right y with
+        | Some a, Some b when compatibleEqualityColumns a b && isTextColumn (Some a) ->
+            Some((leftOwner, a.Name), (rightOwner, b.Name))
+        | _ -> None)
+
+let private canReorderNumericJoin (select: SelectStmt) (left: TableRef) (right: TableRef) =
+    let simpleProjection (projection: Projection) =
+        match projection.Expression with
+        | QualifiedCol _ | LiteralValue _ -> true
+        | _ -> false
+
+    left.IndexHints.IsEmpty && right.IndexHints.IsEmpty
+    && select.Locking.IsEmpty && select.Limit.IsNone && select.Offset.IsNone
+    && select.GroupBy.IsEmpty && select.Having.IsNone && not select.Distinct
+    && List.forall simpleProjection select.Projections
+    && List.forall (function QualifiedCol _, _ -> true | _ -> false) select.OrderBy
+
+let private preferRightNumericJoin (left: Table) leftName (right: Table) rightName =
+    let indexed table name = Storage.tryEqualityIndexCoveredByColumns table [ name ] |> Option.isSome
+    let leftRows = left.RowsArray.Count
+    let rightRows = right.RowsArray.Count
+    indexed left leftName
+    && (if indexed right rightName then rightRows = 1 && leftRows > 1
+        else rightRows < leftRows || (rightRows = 1 && leftRows = 1))
+
+let private singleMatchOwner predicate =
+    collectMatchAgainst predicate
+    |> List.collect (function
+        | MatchAgainst(columns, _, _) -> columns |> List.choose _.Qualifier
+        | _ -> [])
+    |> List.map _.ToLowerInvariant()
+    |> List.distinct
+    |> List.tryExactlyOne
+
+/// MySQL evaluates numeric IN on the first equality key in the join.
+/// Collation-equivalent strings can convert to different numbers.
+let private planNumericJoinIn (physical: TableRef -> Table option) (select: SelectStmt) =
+    match select.From, select.Joins, select.Where with
+    | Some(FromTable leftRef as source), [ { Table = FromTable rightRef } as join ], Some predicate
+        when join.Using.IsEmpty && (join.Kind = InnerJoin || join.Kind = StraightJoin) ->
+        let owner (reference: TableRef) = (defaultArg reference.Alias reference.Table).ToLowerInvariant()
+        let terms = conjuncts predicate
+        let plan left right ((leftOwner, leftName) as leftKey) ((rightOwner, rightName) as rightKey) =
+            let matches (owner, name) (target, column) =
+                owner = target && equalsIgnoreCase name column
+            let isKey key = matches key leftKey || matches key rightKey
+            let transfer (target, name) =
+                let rewrite = function
+                    | NumericJoinIn(key, candidates) when isKey key -> In(QualifiedCol(target, name), candidates)
+                    | term -> term
+                { select with Where = terms |> List.map rewrite |> combineConjuncts }
+
+            match predicate with
+            | _ when select.StraightJoin || join.Kind = StraightJoin -> transfer leftKey
+            | NumericJoinIn(key, _) when isKey key && canReorderNumericJoin select leftRef rightRef ->
+                if preferRightNumericJoin left leftName right rightName then
+                    { (transfer rightKey) with From = Some join.Table; Joins = [ { join with Table = source } ] }
+                else select
+            | _ ->
+                match singleMatchOwner predicate with
+                | Some owner when owner = leftOwner -> transfer leftKey
+                | Some owner when owner = rightOwner -> transfer rightKey
+                | _ -> select
+
+        if not (terms |> List.exists (function NumericJoinIn _ -> true | _ -> false)) then select
+        else
+            match physical leftRef, physical rightRef with
+            | Some left, Some right ->
+                match tryTextJoinKeys (owner leftRef) left (owner rightRef) right join.On with
+                | Some(leftKey, rightKey) -> plan left right leftKey rightKey
+                | None -> select
+            | _ -> select
+    | _ -> select
+
 let private referencesColumn expression =
     Expression.exists (function Col _ | QualifiedCol _ -> true | _ -> false) expression
 
@@ -14350,10 +14454,7 @@ and private planJoinOrder (store: Store) (dbName: string) (select: SelectStmt) :
     let qualifier source = Map.find source sourceQualifiers
 
     let tableFor = function
-        | FromTable tableRef ->
-            tryPhysicalTableRef store dbName tableRef
-            |> Result.toOption
-            |> Option.flatten
+        | FromTable tableRef -> physicalFastPathTable store dbName tableRef
         | _ -> None
 
     let physicalSources =
@@ -17661,203 +17762,6 @@ and private reorderNullRejectedLeftJoin
         | _ -> select, None
     | _ -> select, None
 
-and private transferableNumericJoinCandidates (candidates: Expr list) =
-    let isNumericLiteral = function
-        | LiteralValue(VInt _ | VUInt _ | VDecimal _ | VDouble _) -> true
-        | _ -> false
-
-    candidates.Length > 1
-    && List.forall (function LiteralValue _ -> true | _ -> false) candidates
-    && List.exists isNumericLiteral candidates
-
-and private tryTextJoinEquality
-    (leftQualifier: string)
-    (leftTable: Table)
-    (rightQualifier: string)
-    (rightTable: Table)
-    (on: Expr)
-    =
-    let normalized (name: string) = name.ToLowerInvariant()
-    let leftQualifier = normalized leftQualifier
-    let rightQualifier = normalized rightQualifier
-
-    let columns =
-        on
-        |> conjuncts
-        |> List.choose (function
-            | BinOp(Eq, QualifiedCol(leftOwner, leftName), QualifiedCol(rightOwner, rightName)) ->
-                match normalized leftOwner, normalized rightOwner with
-                | left, right when left = leftQualifier && right = rightQualifier -> Some(leftName, rightName)
-                | left, right when left = rightQualifier && right = leftQualifier -> Some(rightName, leftName)
-                | _ -> None
-            | _ -> None)
-        |> function
-            | [ pair ] -> Some pair
-            | _ -> None
-
-    let textColumn (table: Table) name =
-        table.Columns
-        |> List.tryFind (fun column -> equalsIgnoreCase column.Name name)
-
-    columns
-    |> Option.bind (fun (leftName, rightName) ->
-        match textColumn leftTable leftName, textColumn rightTable rightName with
-        | Some left, Some right when compatibleEqualityColumns left right ->
-            match left.Type with
-            | TChar _ | TVarchar _ | TTinyText | TText | TMediumText | TLongText ->
-                Some(left.Name, right.Name)
-            | _ -> None
-        | _ -> None)
-
-/// For this audited numeric-IN shape, start at the smaller unindexed source
-/// when the other equality key has an index. The audited singleton cases
-/// also need the right-hand key to own the numeric filter. Simple
-/// projections keep source order invisible.
-and private chooseNumericJoinBase (store: Store) (dbName: string) (select: SelectStmt) =
-    let physical tableRef =
-        tryPhysicalTableRef store dbName tableRef
-        |> Result.toOption
-        |> Option.flatten
-
-    let simpleProjection (projection: Projection) =
-        match projection.Expression with
-        | QualifiedCol _ | LiteralValue _ -> true
-        | _ -> false
-
-    let simpleOrdering (expression, _) =
-        match expression with
-        | QualifiedCol _ -> true
-        | _ -> false
-
-    match select.From, select.Joins with
-    | Some(FromTable leftRef as leftSource), [ join ]
-        when join.Kind = InnerJoin
-             && not select.StraightJoin
-             && join.Using.IsEmpty
-             && select.Locking.IsEmpty
-             && select.Limit.IsNone
-             && select.Offset.IsNone
-             && select.GroupBy.IsEmpty
-             && select.Having.IsNone
-             && not select.Distinct
-             && (match select.Where with
-                 | Some(In(QualifiedCol _, candidates)) -> transferableNumericJoinCandidates candidates
-                 | _ -> false)
-             && leftRef.IndexHints.IsEmpty
-             && (select.Projections |> List.forall simpleProjection)
-             && (select.OrderBy |> List.forall simpleOrdering) ->
-        match join.Table, physical leftRef with
-        | FromTable rightRef, Some leftTable when rightRef.IndexHints.IsEmpty ->
-            match physical rightRef with
-            | Some rightTable ->
-                let leftQualifier = leftRef.Alias |> Option.defaultValue leftRef.Table
-                let rightQualifier = rightRef.Alias |> Option.defaultValue rightRef.Table
-                let equalityColumns =
-                    tryTextJoinEquality leftQualifier leftTable rightQualifier rightTable join.On
-
-                let indexed table column =
-                    Storage.tryEqualityIndexCoveredByColumns table [ column ] |> Option.isSome
-
-                let transferableKeys leftName rightName =
-                    match select.Where with
-                    | Some(In(QualifiedCol(owner, name), _)) ->
-                        (equalsIgnoreCase owner leftQualifier && equalsIgnoreCase name leftName)
-                        || (equalsIgnoreCase owner rightQualifier && equalsIgnoreCase name rightName)
-                    | _ -> false
-
-                let drivesFromRight rightName =
-                    let leftRows = leftTable.RowsArray.Count
-                    let rightRows = rightTable.RowsArray.Count
-                    if indexed rightTable rightName then
-                        rightRows = 1 && leftRows > 1
-                    else
-                        rightRows < leftRows || (rightRows = 1 && leftRows = 1)
-
-                match equalityColumns with
-                | Some(leftName, rightName)
-                    when transferableKeys leftName rightName
-                         && indexed leftTable leftName
-                         && drivesFromRight rightName ->
-                    { select with From = Some join.Table; Joins = [ { join with Table = leftSource } ] },
-                    Some(rightQualifier.ToLowerInvariant())
-                | _ -> select, None
-            | _ -> select, None
-        | _ -> select, None
-    | _ -> select, None
-
-/// MySQL attaches a multi-value IN condition on equal text keys to the first
-/// source chosen for the join. Numeric members expose that placement because
-/// collation-equal strings need not have equal numeric conversions.
-and private transferNumericJoinIn
-    (store: Store)
-    (dbName: string)
-    (costedFilterOwner: string option)
-    (select: SelectStmt)
-    =
-    let normalized (name: string) = name.ToLowerInvariant()
-
-    let physical tableRef =
-        tryPhysicalTableRef store dbName tableRef
-        |> Result.toOption
-        |> Option.flatten
-
-    match select.From, select.Joins with
-    | Some(FromTable baseRef), [ join ]
-        when join.Using.IsEmpty
-             && (join.Kind = InnerJoin || join.Kind = StraightJoin)
-             && (select.StraightJoin
-                 || join.Kind = StraightJoin
-                 || costedFilterOwner.IsSome
-                 || (select.Where |> Option.exists (collectMatchAgainst >> List.isEmpty >> not))) ->
-        match join.Table, physical baseRef with
-        | FromTable rightRef, Some baseTable ->
-            match physical rightRef with
-            | None -> select
-            | Some rightTable ->
-                let baseQualifier = normalized (baseRef.Alias |> Option.defaultValue baseRef.Table)
-                let rightQualifier = normalized (rightRef.Alias |> Option.defaultValue rightRef.Table)
-                let columns =
-                    tryTextJoinEquality baseQualifier baseTable rightQualifier rightTable join.On
-
-                let matchOwners =
-                    select.Where
-                    |> Option.toList
-                    |> List.collect collectMatchAgainst
-                    |> List.collect (function
-                        | MatchAgainst(columns, _, _) -> columns |> List.choose _.Qualifier
-                        | _ -> [])
-                    |> List.map normalized
-                    |> List.distinct
-
-                let filterOwner =
-                    if select.StraightJoin || join.Kind = StraightJoin then Some baseQualifier
-                    else
-                        costedFilterOwner
-                        |> Option.orElseWith (fun () ->
-                            match matchOwners with
-                            | [ owner ] when owner = baseQualifier || owner = rightQualifier -> Some owner
-                            | _ -> None)
-
-                match columns, filterOwner, select.Where with
-                | Some(baseName, rightName), Some filterOwner, Some where ->
-                    let rewritePredicate = function
-                        | In(QualifiedCol(owner, column), candidates) as predicate
-                            when transferableNumericJoinCandidates candidates ->
-                            let owner = normalized owner
-                            let isJoinKey =
-                                (owner = baseQualifier && equalsIgnoreCase column baseName)
-                                || (owner = rightQualifier && equalsIgnoreCase column rightName)
-                            if isJoinKey then
-                                let targetName = if filterOwner = baseQualifier then baseName else rightName
-                                In(QualifiedCol(filterOwner, targetName), candidates)
-                            else predicate
-                        | predicate -> predicate
-
-                    { select with Where = where |> conjuncts |> List.map rewritePredicate |> combineConjuncts }
-                | _ -> select
-        | _ -> select
-    | _ -> select
-
 and private preferRightJoinSortSource store registry dbName predicates (join: Join) (leftName, leftRef: TableRef) (rightName, rightRef: TableRef) =
     Diagnostics.suppress (fun () ->
         let lookup tableRef table column (bounds: RangeLookupBounds<string, Value>) =
@@ -18067,8 +17971,9 @@ and private runUnlockedSelectStmt
     (select: SelectStmt)
     (outer: EvalContext option)
     : QueryResult * ColumnMetadata list * Value[] list =
-    let select, costedFilterOwner = chooseNumericJoinBase store dbName select
-    let select = transferNumericJoinIn store dbName costedFilterOwner select
+    let select =
+        if select.Joins.IsEmpty then select
+        else planNumericJoinIn (physicalFastPathTable store dbName) select
     let select, preferredBaseRows = reorderNullRejectedLeftJoin store registry dbName select
     let matchNodes = selectMatchNodes select
 
@@ -20040,9 +19945,7 @@ and private tryPhysicalProjectionUncached
     (source: FromItem)
     : PhysicalProjection option =
     let physicalTable (tableRef: TableRef) =
-        tryPhysicalTableRef store dbName tableRef
-        |> Result.toOption
-        |> Option.flatten
+        physicalFastPathTable store dbName tableRef
         |> Option.map (fun table ->
             { OutputColumns = table.Columns
               PhysicalTableRef = tableRef
@@ -31065,13 +30968,6 @@ let private qualifiedLiteralEqualities conditions =
     |> List.choose (function
         | BinOp(Eq, QualifiedCol(owner, column), (LiteralValue _ as value))
         | BinOp(Eq, (LiteralValue _ as value), QualifiedCol(owner, column)) -> Some(owner, column, value)
-        | _ -> None)
-
-let private qualifiedColumnEqualities conditions =
-    conditions
-    |> List.choose (function
-        | BinOp(Eq, QualifiedCol(leftOwner, leftColumn), QualifiedCol(rightOwner, rightColumn)) ->
-            Some((leftOwner, leftColumn), (rightOwner, rightColumn))
         | _ -> None)
 
 let private mutationColumnKey (owner: string, column: string) = owner.ToLowerInvariant(), column.ToLowerInvariant()
