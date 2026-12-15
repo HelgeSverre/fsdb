@@ -240,6 +240,11 @@ type private CorrelatedEqualityPolicy =
     | IncludeTransientEquality
     | MaintainedEqualityOnly
 
+type private CorrelatedKeyInverse =
+    | AddToBound of decimal
+    | SubtractBoundFrom of decimal
+    | DivideBoundBy of decimal
+
 type private IndexAccessPolicy =
     | CostedRead
     | CandidateNarrowing
@@ -19042,21 +19047,14 @@ and private tryCorrelatedSignedIntegerColumn source (columns: ColumnDef list) ex
     tryCorrelatedInnerColumn source expression
     |> Option.bind (resolveColumn columns >> Result.toOption)
     |> Option.bind (fun index ->
-        match columns.[index].Type with
-        | TTinyInt false | TSmallInt false | TMediumInt false | TInt false ->
-            Some columns.[index].Name
+        let column = columns.[index]
+        // Wider arithmetic can overflow before the comparison. BOOL
+        // shares TINYINT's storage width but is outside this rewrite.
+        match integerTypeShape column.Type with
+        | Some(bits, false) when bits < 64 && column.Type <> TBool ->
+            let limit = 1L <<< (bits - 1)
+            Some(column.Name, (decimal (-limit), decimal (limit - 1L)))
         | _ -> None)
-
-and private correlatedSignedIntegerBounds (columns: ColumnDef list) name =
-    match resolveColumn columns name with
-    | Ok index ->
-        match columns.[index].Type with
-        | TTinyInt false -> Some(-128L, 127L)
-        | TSmallInt false -> Some(-32768L, 32767L)
-        | TMediumInt false -> Some(-8388608L, 8388607L)
-        | TInt false -> Some(-2147483648L, 2147483647L)
-        | _ -> None
-    | Error _ -> None
 
 and private correlatedSignedIntegerLiteral = function
     | LiteralValue(VInt value) when value >= -2147483647L && value <= 2147483647L ->
@@ -19065,146 +19063,91 @@ and private correlatedSignedIntegerLiteral = function
         Some(-value)
     | _ -> None
 
-and private correlatedSignedDecimalFactor = function
-    | LiteralValue(VInt value) when value >= -2147483647L && value <= 2147483647L -> Some(decimal value)
-    | LiteralValue(VDecimal value) when abs value <= 2147483647m && abs value >= 0.0000001m -> Some value
-    | Neg(LiteralValue(VInt value)) when value >= 0L && value <= 2147483647L -> Some(-decimal value)
-    | Neg(LiteralValue(VDecimal value)) when abs value <= 2147483647m && abs value >= 0.0000001m -> Some(-value)
-    | _ -> None
+and private tryCorrelatedProductInverse tryColumn left right =
+    let decimalFactor value =
+        let magnitude = abs value
+        if magnitude = 0m || (magnitude >= 0.0000001m && magnitude <= 2147483647m) then Some value
+        else None
+    let factor = function
+        | LiteralValue(VDecimal value) -> decimalFactor value
+        | Neg(LiteralValue(VDecimal value)) -> decimalFactor (-value)
+        | expression -> correlatedSignedIntegerLiteral expression |> Option.map decimal
+    let scaled column constant =
+        Option.map2 (fun column value -> column, DivideBoundBy value)
+            (tryColumn column) (factor constant)
+    scaled left right |> Option.orElseWith (fun () -> scaled right left)
 
-and private correlatedZeroFactor = function
-    | LiteralValue(VInt 0L | VDecimal 0m)
-    | Neg(LiteralValue(VInt 0L | VDecimal 0m)) -> true
-    | _ -> false
+and private tryCorrelatedIntegerKey (minimum, maximum) value =
+    if value < minimum || value > maximum || value <> System.Decimal.Truncate value then None
+    else Some(VInt(int64 value))
 
-and private correlatedExactNumericBound = function
-    | VInt value -> Some(decimal value)
-    | VDecimal value -> Some value
-    | _ -> None
+and private correlatedInverseEqualityProbes source columns context tryForm whereExpr =
+    let solve (name, bounds) inverse value =
+        // No probe leaves the predicate to the executor. A probe with no
+        // key proves that no stored integer can satisfy this equality.
+        let empty () = Some(name, bounds, None)
+        let key value = Some(name, bounds, Some value)
+        let numeric bound =
+            try
+                match inverse with
+                | AddToBound offset -> key (bound + offset)
+                | SubtractBoundFrom offset -> key (offset - bound)
+                | DivideBoundBy 0m -> if bound = 0m then None else empty ()
+                | DivideBoundBy factor -> key (bound / factor)
+            with :? System.OverflowException -> None
+        match value with
+        | VNull -> empty ()
+        | VInt integer -> numeric (decimal integer)
+        | VDecimal number -> numeric number
+        | _ -> None
 
-and private correlatedAbsoluteEqualityProbes source (columns: ColumnDef list) context (whereExpr: Expr option) =
-    let inverse indexed bound =
-        let absoluteColumn = function
-            | FuncCall(name, [ column ]) when equalsIgnoreCase name "ABS" -> Some column
-            | _ -> None
-        let scaled column factor =
-            Option.map2 (fun column factor -> column, factor)
-                (absoluteColumn column)
-                (if correlatedZeroFactor factor then Some 0m
-                 else correlatedSignedDecimalFactor factor |> Option.filter ((<>) 0m))
-        let form =
-            match indexed with
-            | FuncCall(name, [ column ]) when equalsIgnoreCase name "ABS" -> Some(column, 1m)
-            | BinOp(Mul, left, right) ->
-                scaled left right |> Option.orElseWith (fun () -> scaled right left)
-            | _ -> None
-        form
-        |> Option.bind (fun (column, factor) ->
+    let probe indexed bound =
+        tryForm indexed
+        |> Option.bind (fun (column, inverse) ->
             tryCorrelatedSignedIntegerColumn source columns column
-            |> Option.bind (fun columnName ->
+            |> Option.bind (fun target ->
                 tryCorrelatedProbeValue source context bound
-                |> Option.bind (function
-                    | VNull -> Some(columnName, [])
-                    | value ->
-                        correlatedExactNumericBound value
-                        |> Option.bind (fun bound ->
-                            if factor = 0m then
-                                if bound = 0m then None else Some(columnName, [])
-                            else
-                                (try Some(bound / factor) with :? System.OverflowException -> None)
-                                |> Option.map (fun magnitude ->
-                                    if magnitude <> System.Decimal.Truncate magnitude
-                                       || magnitude < 0m
-                                       || magnitude > 2147483648m then
-                                        columnName, []
-                                    else
-                                        correlatedSignedIntegerBounds columns columnName
-                                        |> Option.map (fun (minimum, maximum) ->
-                                            let magnitude = int64 magnitude
-                                            columnName,
-                                            [ magnitude; -magnitude ]
-                                            |> List.distinct
-                                            |> List.filter (fun key -> key >= minimum && key <= maximum)
-                                            |> List.map VInt)
-                                        |> Option.defaultValue (columnName, []))))))
+                |> Option.bind (solve target inverse)))
 
     whereExpr
     |> optionalConjuncts
     |> List.choose (function
-        | BinOp(Eq, left, right) ->
-            inverse left right |> Option.orElseWith (fun () -> inverse right left)
+        | BinOp(Eq, left, right) -> probe left right |> Option.orElseWith (fun () -> probe right left)
         | _ -> None)
 
-and private correlatedAffineEqualityProbes source (columns: ColumnDef list) context (whereExpr: Expr option) =
-    let literalFactor expression =
-        correlatedSignedDecimalFactor expression |> Option.filter ((<>) 0m)
-    let literalOffset = correlatedSignedIntegerLiteral >> Option.map decimal
+and private correlatedAbsoluteEqualityProbes source columns context whereExpr =
+    let absoluteColumn = function
+        | FuncCall(name, [ column ]) when equalsIgnoreCase name "ABS" -> Some column
+        | _ -> None
+    let form = function
+        | BinOp(Mul, left, right) -> tryCorrelatedProductInverse absoluteColumn left right
+        | expression -> absoluteColumn expression |> Option.map (fun column -> column, DivideBoundBy 1m)
 
-    let inverse indexed bound =
-        let zeroColumn column factor =
-            if correlatedZeroFactor factor then tryCorrelatedSignedIntegerColumn source columns column
-            else None
-        let zero =
-            match indexed with
-            | BinOp(Mul, left, right) ->
-                zeroColumn left right |> Option.orElseWith (fun () -> zeroColumn right left)
-            | _ -> None
-        let inverseForm literal column offset transform =
-            Option.map2 (fun name value -> name, transform value)
-                (tryCorrelatedSignedIntegerColumn source columns column) (literal offset)
+    correlatedInverseEqualityProbes source columns context form whereExpr
+    |> List.map (fun (name, bounds, magnitude) ->
+        let keys =
+            match magnitude with
+            | Some 0m -> [ VInt 0L ]
+            | Some value when value > 0m ->
+                // Only the negative key fits at the signed minimum.
+                [ value; -value ] |> List.choose (tryCorrelatedIntegerKey bounds)
+            | _ -> []
+        name, keys)
 
-        let form =
-            match indexed with
-            | BinOp(Add, column, offset) ->
-                inverseForm literalOffset column offset (fun value bound -> bound - value)
-                |> Option.orElseWith (fun () ->
-                    inverseForm literalOffset offset column (fun value bound -> bound - value))
-            | BinOp(Sub, column, offset) ->
-                inverseForm literalOffset column offset (fun value bound -> bound + value)
-                |> Option.orElseWith (fun () ->
-                    inverseForm literalOffset offset column (fun value bound -> value - bound))
-            | BinOp(Mul, column, factor) ->
-                inverseForm literalFactor column factor (fun value bound -> bound / value)
-                |> Option.orElseWith (fun () ->
-                    inverseForm literalFactor factor column (fun value bound -> bound / value))
-            | _ -> None
+and private correlatedAffineEqualityProbes source columns context whereExpr =
+    let offset inverse column constant =
+        correlatedSignedIntegerLiteral constant
+        |> Option.map (fun value -> column, inverse (decimal value))
+    let addition = offset (fun value -> AddToBound(-value))
+    let form = function
+        | BinOp(Add, left, right) -> addition left right |> Option.orElseWith (fun () -> addition right left)
+        | BinOp(Sub, left, right) ->
+            offset AddToBound left right |> Option.orElseWith (fun () -> offset SubtractBoundFrom right left)
+        | BinOp(Mul, left, right) -> tryCorrelatedProductInverse Some left right
+        | _ -> None
 
-        let zeroProbe =
-            zero
-            |> Option.bind (fun name ->
-                tryCorrelatedProbeValue source context bound
-                |> Option.bind (function
-                    | VNull -> Some(name, None)
-                    | value ->
-                        correlatedExactNumericBound value
-                        |> Option.bind (fun bound ->
-                            if bound = 0m then None else Some(name, None))))
-
-        zeroProbe
-        |> Option.orElseWith (fun () ->
-            form
-            |> Option.bind (fun (name, transform) ->
-                tryCorrelatedProbeValue source context bound
-                |> Option.bind (function
-                    | VNull -> Some(name, None)
-                    | value ->
-                        correlatedExactNumericBound value
-                        |> Option.bind (fun bound ->
-                            try Some(transform bound) with :? System.OverflowException -> None)
-                        |> Option.bind (fun key ->
-                            correlatedSignedIntegerBounds columns name
-                            |> Option.map (fun (minimum, maximum) ->
-                                if key <> System.Decimal.Truncate key || key < decimal minimum || key > decimal maximum then
-                                    name, None
-                                else
-                                    name, Some(VInt(int64 key)))))))
-
-    whereExpr
-    |> optionalConjuncts
-    |> List.choose (function
-        | BinOp(Eq, left, right) ->
-            inverse left right |> Option.orElseWith (fun () -> inverse right left)
-        | _ -> None)
+    correlatedInverseEqualityProbes source columns context form whereExpr
+    |> List.map (fun (name, bounds, value) -> name, Option.bind (tryCorrelatedIntegerKey bounds) value)
 
 and private correlatedRangeBounds
     (store: Store)
