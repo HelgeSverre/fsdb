@@ -162,6 +162,44 @@ let tests =
                   ()
               | other -> failtestf "expected charset-specific default collations, got %A" other
 
+          testCase "SHOW INDEX and SHOW CREATE TABLE share MySQL key order"
+          <| fun _ ->
+              let store = create ()
+              let execute sql = TestSupport.Sql.expectOk (run store sql) sql
+              let check table expected =
+                  let show query =
+                      match query store.Catalog defaultDatabase table with
+                      | Ok(_, rows) -> rows
+                      | Error error -> failtestf "%A" error
+                  let names =
+                      show Fsdb.InformationSchema.showIndex
+                      |> List.choose (List.item 2)
+                      |> List.distinct
+                  Expect.equal names expected table
+                  let ddl = show Fsdb.InformationSchema.showCreateTable |> List.head |> List.item 1 |> Option.get
+                  let locations =
+                      expected |> List.map (fun name ->
+                          let label = if name = "PRIMARY" then "PRIMARY KEY" else $"KEY `{name}`"
+                          let position = ddl.IndexOf(label, System.StringComparison.Ordinal)
+                          Expect.isGreaterThanOrEqual position 0 label
+                          position)
+                  Expect.equal locations (List.sort locations) ddl
+              execute """CREATE TABLE ordered_keys(
+                  id INT PRIMARY KEY, a VARCHAR(30), b VARCHAR(30) NOT NULL, txt TEXT,
+                  FULLTEXT KEY ft(txt), KEY plain(a), UNIQUE KEY part(b(5)), UNIQUE KEY ua(a),
+                  UNIQUE KEY prefix_a(a(5)), UNIQUE KEY ub(b), KEY another(b), UNIQUE KEY both_keys(a,b))"""
+              check "ordered_keys" [ "PRIMARY"; "ub"; "part"; "ua"; "both_keys"; "prefix_a"; "plain"; "another"; "ft" ]
+              execute "CREATE TABLE child(id INT PRIMARY KEY, parent_id INT, n INT, FOREIGN KEY(parent_id) REFERENCES ordered_keys(id))"
+              execute "ALTER TABLE child ADD UNIQUE KEY un(n)"
+              check "child" [ "PRIMARY"; "un"; "parent_id" ]
+              execute """CREATE TABLE terms(id INT PRIMARY KEY, s VARCHAR(16) NOT NULL, n INT NOT NULL, x INT,
+                  UNIQUE KEY lo((LOWER(s))), UNIQUE KEY abs_n((ABS(n))), UNIQUE KEY ux(x), UNIQUE KEY un(n), KEY part(s(5)))"""
+              check "terms" [ "PRIMARY"; "un"; "abs_n"; "ux"; "lo"; "part" ]
+              let expected = [ [ Some "abs_n"; Some "" ]; [ Some "lo"; Some "YES" ] ]
+              let sql = """SELECT INDEX_NAME, NULLABLE FROM information_schema.statistics
+                           WHERE TABLE_NAME='terms' AND EXPRESSION IS NOT NULL ORDER BY INDEX_NAME"""
+              Expect.equal (TestSupport.Sql.rows store sql) expected "nullability follows the expression result"
+
           testCase "SHOW CREATE TABLE renders per-column CHARACTER SET/COLLATE and table defaults"
           <| fun _ ->
               let store = setup ()

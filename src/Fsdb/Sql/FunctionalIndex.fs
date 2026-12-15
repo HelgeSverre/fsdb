@@ -433,6 +433,28 @@ let private transformFamily = function
     | IsNullResult -> NullIndicator
     | Expression _ -> ComposedExpression
 
+/// Nullability of the hidden column used for a functional key part.
+let internal resultNullable sourceNullable transform =
+    let apply nullable transform =
+        match transformFamily transform with
+        | NullIndicator -> false
+        | IntegerFromText | NumericGeneral -> nullable
+        | NumericDoubleResult when transform = Degrees || transform = Radians -> nullable
+        | _ -> true
+
+    match transform with
+    | Expression expression ->
+        match tryPhysicalExpression expression with
+        | None -> true
+        | Some physical ->
+            let nullable =
+                match physical.NullComparison, physical.NullFallback with
+                | Some _, _ -> true
+                | _, Some fallback when not (isConditionalFallback fallback.Function) -> false
+                | _ -> sourceNullable
+            physical.Calls |> List.fold (fun state (_, call) -> apply state call) nullable
+    | _ -> apply sourceNullable transform
+
 let rec hasTextResult = function
     | Expression expression ->
         tryPhysicalExpression expression

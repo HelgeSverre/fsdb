@@ -548,38 +548,6 @@ let private statisticsColumns =
       strCol "IS_VISIBLE"
       strCol "EXPRESSION" ]
 
-let private isPrimaryIndex (index: IndexDef) =
-    String.Equals(index.Name, "PRIMARY", StringComparison.OrdinalIgnoreCase)
-
-let private indexesIncludingPrimary (table: Table) =
-    if table.Indexes |> List.exists isPrimaryIndex then
-        table.Indexes
-    else
-        match Storage.primaryKeyColumns table with
-        | [] -> table.Indexes
-        | columns ->
-            { Name = "PRIMARY"
-              GeneratedForForeignKey = false
-              KeyColumns = indexColumns columns
-              Unique = true
-              Visible = true
-              Kind = BTree }
-            :: table.Indexes
-
-let private effectivePrefixLength (table: Table) (keyColumn: IndexColumn) =
-    match keyColumn.PrefixLength with
-    | None -> None
-    | Some prefix ->
-        table.Columns
-        |> List.tryFind (fun column -> column.Name.Equals(keyColumn.Name, StringComparison.OrdinalIgnoreCase))
-        |> Option.bind (fun column ->
-            match column.Type with
-            | TChar length
-            | TVarchar length
-            | TBinary length
-            | TVarBinary length when prefix >= length -> None
-            | _ -> Some prefix)
-
 let private indexExpression (keyColumn: IndexColumn) =
     match keyColumn.Transform with
     | Some(Expression expression) -> Some(exprToSql expression)
@@ -600,11 +568,8 @@ let private indexTypeText = function
     | FullTextIndex _ -> "FULLTEXT"
     | SpatialIndex -> "SPATIAL"
 
-let private indexColumnNullability (table: Table) (keyColumn: IndexColumn) =
-    table.Columns
-    |> List.tryFind (fun column -> String.Equals(column.Name, keyColumn.Name, StringComparison.OrdinalIgnoreCase))
-    |> Option.map (fun column -> if column.PrimaryKey || not column.Nullable then "" else "YES")
-    |> Option.defaultValue ""
+let private indexColumnNullability table part =
+    if nullableIndexPart table part then "YES" else ""
 
 let private indexCardinality (table: Table) (index: IndexDef) position =
     table.Statistics
@@ -616,7 +581,7 @@ let private indexCardinality (table: Table) (index: IndexDef) position =
 let private statisticsRows (catalog: Catalog) : Value[] list =
     allTables catalog
     |> List.collect (fun (dbName, t) ->
-        indexesIncludingPrimary t
+        indexesIncludingPrimaryKey t
         |> List.collect (fun ix ->
             ix.KeyColumns
             |> List.mapi (fun i keyColumn ->
@@ -4642,14 +4607,16 @@ let private showCreateTableDDL (temporary: bool) (catalog: Catalog) (dbName: str
             if column.Direction = Desc then key + " DESC" else key)
         |> String.concat ","
 
+    let indexes = indexesInKeyOrder t
+
     let pkLine =
-        indexesIncludingPrimary t
+        indexes
         |> List.tryFind isPrimaryIndex
         |> Option.map (fun index -> sprintf "PRIMARY KEY (%s)" (indexColumnsText index))
         |> Option.toList
 
     let indexLines =
-        t.Indexes
+        indexes
         |> List.filter (not << isPrimaryIndex)
         |> List.map (fun ix ->
             let prefix =
@@ -4824,7 +4791,7 @@ let showIndex (catalog: Catalog) (dbName: string) (tableName: string) : ShowResu
     findTable catalog dbName tableName
     |> Result.map (fun t ->
         let rows =
-            indexesIncludingPrimary t
+            indexesInKeyOrder t
             |> List.collect (fun ix ->
                 ix.KeyColumns
                 |> List.mapi (fun i keyColumn ->
@@ -4838,7 +4805,7 @@ let showIndex (catalog: Catalog) (dbName: string) (tableName: string) : ShowResu
                       Some(string (indexCardinality t ix i))
                       (effectivePrefixLength t keyColumn |> Option.map string)
                       None
-                      Some(if expression.IsSome then "YES" else indexColumnNullability t keyColumn)
+                      Some(indexColumnNullability t keyColumn)
                       Some(indexTypeText ix.Kind)
                       Some ""
                       Some ""

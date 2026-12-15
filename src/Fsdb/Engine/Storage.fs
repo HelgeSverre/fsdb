@@ -347,7 +347,7 @@ let internal newReadIndexRevisions (indexes: IndexDef list) =
 let internal readIndexUnavailable (table: Table) (name: string) =
     not table.UnavailableReadIndexes.IsEmpty && Set.contains (name.ToLowerInvariant()) table.UnavailableReadIndexes
 
-let private isPrimaryIndex (index: IndexDef) =
+let internal isPrimaryIndex (index: IndexDef) =
     String.Equals(index.Name, "PRIMARY", StringComparison.OrdinalIgnoreCase)
 
 let private primaryIndexDefinition columns : IndexDef =
@@ -11854,13 +11854,57 @@ let private resolveAlterForeignKeys (table: Table) actions =
         | action -> action)
     drops @ definitions @ additions, indexes
 
-let private indexesIncludingPrimaryKey (table: Table) =
+let internal indexesIncludingPrimaryKey (table: Table) =
     if table.Indexes |> List.exists isPrimaryIndex then table.Indexes
     else
         match primaryKeyColumns table with
         | [] -> table.Indexes
         | columns ->
             primaryIndexDefinition (indexColumns columns) :: table.Indexes
+
+let private keyColumnDefinition (table: Table) (part: IndexColumn) =
+    FunctionalIndex.tryKeyPart part
+    |> Option.bind (fun (name, _) ->
+        table.Columns |> List.tryFind (fun column -> column.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+
+let internal effectivePrefixLength table (part: IndexColumn) =
+    part.PrefixLength
+    |> Option.bind (fun length ->
+        keyColumnDefinition table part
+        |> Option.bind (fun column ->
+            match column.Type with
+            | TChar size | TVarchar size | TBinary size | TVarBinary size when length >= size -> None
+            | _ -> Some length))
+
+let internal nullableIndexPart table part =
+    let nullable =
+        keyColumnDefinition table part
+        |> Option.exists (fun column -> column.Nullable && not column.PrimaryKey)
+    match part.Transform with
+    | Some transform -> FunctionalIndex.resultNullable nullable transform
+    | None -> nullable
+
+[<RequireQualifiedAccess>]
+type private KeyOrder =
+    | Primary
+    | Unique of nullable: bool * prefix: bool * functional: bool
+    | Secondary of functional: bool
+    | FullText
+
+// MySQL uses the same key order for SHOW and the last unique key in
+// REPLACE. Stable sorting preserves creation order within each class.
+let internal indexesInKeyOrder table =
+    let rank (index: IndexDef) =
+        let functional = index.KeyColumns |> List.exists (fun part -> part.Transform.IsSome)
+        if isPrimaryIndex index then KeyOrder.Primary
+        elif index.Unique then
+            let nullable = List.exists (nullableIndexPart table) index.KeyColumns
+            let prefix = List.exists (effectivePrefixLength table >> Option.isSome) index.KeyColumns
+            KeyOrder.Unique(nullable, prefix, functional)
+        elif index.Kind.IsFullText then KeyOrder.FullText
+        else KeyOrder.Secondary functional
+
+    indexesIncludingPrimaryKey table |> List.sortBy rank
 
 let private validateDroppedForeignKeyIndexes catalog address (candidate: Table) droppedIndexes =
     match droppedIndexes with
