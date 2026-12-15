@@ -36,6 +36,16 @@ let private routineUpdateSetup functionSql =
       "INSERT INTO child VALUES(1,1),(2,1),(3,1)"
       functionSql ]
 
+let private joinedChargeSession () =
+    TestSupport.Sql.sessionWith
+        [ "SET SESSION sql_mode='STRICT_TRANS_TABLES'"
+          "CREATE TABLE owners(id INT PRIMARY KEY,total INT DEFAULT 99)"
+          "CREATE TABLE charges(owner_id INT,k INT)"
+          "CREATE TABLE prices(id INT)"
+          "INSERT INTO owners(id) VALUES(1),(2),(3)"
+          "INSERT INTO charges VALUES(1,2),(1,3),(2,NULL)"
+          "INSERT INTO prices VALUES(1),(1),(2)" ]
+
 let tests =
     testList
         "Diagnostics"
@@ -1725,11 +1735,12 @@ let tests =
 
           testCase "joined aggregate arguments bind before conversion even without outer rows"
           <| fun _ ->
-              let session = create 1 (Fsdb.Storage.create ())
-              let session, _ = handle session "CREATE TABLE outer_rows(id INT)"
-              let session, _ = handle session "CREATE TABLE inner_rows(owner_id INT,k DOUBLE,payload INT)"
-              let session, _ = handle session "INSERT INTO outer_rows VALUES(1),(1),(2)"
-              let session, _ = handle session "INSERT INTO inner_rows VALUES(1,12.5,7),(2,12.5,NULL)"
+              let session =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE outer_rows(id INT)"
+                        "CREATE TABLE inner_rows(owner_id INT,k DOUBLE,payload INT)"
+                        "INSERT INTO outer_rows VALUES(1),(1),(2)"
+                        "INSERT INTO inner_rows VALUES(1,12.5,7),(2,12.5,NULL)" ]
               let query aggregate suffix =
                   $"SELECT (SELECT {aggregate} FROM inner_rows i JOIN inner_rows j ON i.owner_id=j.owner_id WHERE i.owner_id=o.id AND i.k='12.5x') a FROM outer_rows o{suffix}"
               for suffix in [ ""; " WHERE o.id=9" ] do
@@ -1749,17 +1760,7 @@ let tests =
 
           testCase "computed correlated comparisons report each converted string bound once"
           <| fun _ ->
-              let session =
-                  [ "CREATE TABLE owners(id INT PRIMARY KEY)"
-                    "CREATE TABLE charges(owner_id INT,k INT)"
-                    "CREATE TABLE prices(id INT)"
-                    "INSERT INTO owners VALUES(1),(2),(3)"
-                    "INSERT INTO charges VALUES(1,2),(1,3),(2,NULL)"
-                    "INSERT INTO prices VALUES(1),(1),(2)" ]
-                  |> List.fold (fun session sql ->
-                      let next, result = handle session sql
-                      TestSupport.Sql.expectOk result sql
-                      next) (create 1 (Fsdb.Storage.create ()))
+              let session = joinedChargeSession ()
               let check predicate suffix expected warnings =
                   let sql =
                       $"SELECT (SELECT SUM(c.k) FROM charges c JOIN prices p ON c.owner_id=p.id WHERE c.owner_id=o.id AND ({predicate})) AS a FROM owners o{suffix} ORDER BY o.id"
@@ -1781,12 +1782,25 @@ let tests =
                   check comparison suffix expected []
                   check membership suffix expected inWarnings
 
+          testCase "strict updates reject a malformed correlated decimal bound before changing rows"
+          <| fun _ ->
+              let session = joinedChargeSession ()
+              let current, result =
+                  handle session
+                      "UPDATE owners o SET total=(SELECT SUM(c.k) FROM charges c JOIN prices p ON c.owner_id=p.id WHERE c.owner_id=o.id AND CAST(c.k AS DECIMAL(9,2)) < '3x') WHERE o.id IN (1,2)"
+              TestSupport.Sql.expectError 1292 result "strict decimal conversion"
+              Expect.equal (conditionTriples current) [ error 1292 "Truncated incorrect DECIMAL value: '3x'" ] "one conversion error"
+              let _, after = handle current "SELECT total FROM owners ORDER BY id"
+              Expect.equal after (ResultSet([ "total" ], List.replicate 3 [ Some "99" ])) "no partial update"
+
           testCase "computed correlated string bounds preserve decimal precision beyond 2^53"
           <| fun _ ->
-              let session, _ = handle (create 1 (Fsdb.Storage.create ())) "CREATE TABLE o(id INT PRIMARY KEY)"
-              let session, _ = handle session "INSERT INTO o VALUES(1)"
-              let session, _ = handle session "CREATE TABLE i(owner INT,k BIGINT,d DECIMAL(22,2))"
-              let session, _ = handle session "INSERT INTO i VALUES(1,9007199254740993,9007199254740993.00)"
+              let session =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE o(id INT PRIMARY KEY)"
+                        "INSERT INTO o VALUES(1)"
+                        "CREATE TABLE i(owner INT,k BIGINT,d DECIMAL(22,2))"
+                        "INSERT INTO i VALUES(1,9007199254740993,9007199254740993.00)" ]
               let check predicate expected warnings =
                   let sql = $"SELECT (SELECT SUM({predicate}) FROM i WHERE i.owner=o.id) AS a FROM o"
                   let current, result = handle session sql
@@ -1804,10 +1818,12 @@ let tests =
 
           testCase "correlated BIGINT and DECIMAL fields convert quoted bounds in different domains"
           <| fun _ ->
-              let session, _ = handle (create 1 (Fsdb.Storage.create ())) "CREATE TABLE o(id INT PRIMARY KEY)"
-              let session, _ = handle session "INSERT INTO o VALUES(1),(2),(3)"
-              let session, _ = handle session "CREATE TABLE i(owner INT,k BIGINT,d DECIMAL(23,3),u BIGINT UNSIGNED)"
-              let session, _ = handle session "INSERT INTO i VALUES(1,9007199254740993,9007199254740993,9007199254740993),(2,NULL,NULL,NULL)"
+              let session =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE o(id INT PRIMARY KEY)"
+                        "INSERT INTO o VALUES(1),(2),(3)"
+                        "CREATE TABLE i(owner INT,k BIGINT,d DECIMAL(23,3),u BIGINT UNSIGNED)"
+                        "INSERT INTO i VALUES(1,9007199254740993,9007199254740993,9007199254740993),(2,NULL,NULL,NULL)" ]
               let lower, exact = "9007199254740992x", "9007199254740993x"
               let check predicate count warnings emptyWarnings =
                   let sql = $"SELECT (SELECT COUNT(*) FROM i WHERE i.owner=o.id AND {predicate}) AS a FROM o"

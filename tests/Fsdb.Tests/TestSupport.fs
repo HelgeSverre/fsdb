@@ -67,6 +67,13 @@ module Sql =
         | Err(code, message) -> failtestf "%s failed (%d): %s" context code message
         | _ -> ()
 
+    let sessionWith statements =
+        let execute session sql =
+            let next, result = Fsdb.QueryHandler.handle session sql
+            expectOk result sql
+            next
+        List.fold execute (Fsdb.Session.create 1 (Fsdb.Storage.create ())) statements
+
     let expectError code (result: QueryResult) context =
         match result with
         | Err(actual, _) -> Expect.equal actual code context

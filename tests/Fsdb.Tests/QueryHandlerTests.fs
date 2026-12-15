@@ -16,17 +16,11 @@ let private (|ProcedureResult|_|) =
     | _ -> None
 
 let private queryFixture statements =
-    let mutable session = create 1 (Fsdb.Storage.create ())
-    let run sql =
+    let mutable session = TestSupport.Sql.sessionWith statements
+    fun sql ->
         let next, result = handle session sql
         session <- next
         result
-
-    for sql in statements do
-        match run sql with
-        | Err(code, message) -> failtestf "%d %s" code message
-        | _ -> ()
-    run
 
 let private checkScalarAggregate session sql expectedRows expectedMetadata =
     let shapes (columns: ColumnMetadata list) =
@@ -4752,10 +4746,12 @@ let tests =
 
           testCase "integer ABS widens to BIGINT in projections and joined scalar aggregates"
           <| fun _ ->
-              let session, _ = handle (create 1 (Fsdb.Storage.create ())) "CREATE TABLE vals(id INT,k INT(4),u SMALLINT UNSIGNED,b BIT(3),d DECIMAL(5,2))"
-              let session, _ = handle session "CREATE TABLE m(id INT)"
-              let session, _ = handle session "INSERT INTO vals VALUES(1,-2147483648,65535,5,-2.50)"
-              let session, _ = handle session "INSERT INTO m VALUES(1)"
+              let session =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE vals(id INT,k INT(4),u SMALLINT UNSIGNED,b BIT(3),d DECIMAL(5,2))"
+                        "CREATE TABLE m(id INT)"
+                        "INSERT INTO vals VALUES(1,-2147483648,65535,5,-2.50)"
+                        "INSERT INTO m VALUES(1)" ]
               for column, value, metadata in
                   [ "k", "2147483648", (TypeLongLong, 11u, 0uy, BinaryFlag)
                     "u", "65535", (TypeLongLong, 5u, 0uy, BinaryFlag ||| UnsignedFlag)
@@ -4774,10 +4770,7 @@ let tests =
                     "INSERT INTO owners VALUES(4),(6),(8)"
                     "INSERT INTO charges VALUES(4,10.00,4,1),(4,-2.50,2,2),(8,6.25,6,4)"
                     "INSERT INTO prices VALUES(1,5),(1,6),(2,4)" ]
-                  |> List.fold (fun session sql ->
-                      let next, result = handle session sql
-                      TestSupport.Sql.expectOk result sql
-                      next) (create 1 (Fsdb.Storage.create ()))
+                  |> TestSupport.Sql.sessionWith
               let types =
                   [ TypeNewDecimal, 34u, 2uy, BinaryFlag
                     TypeNewDecimal, 16u, 6uy, BinaryFlag
