@@ -11497,6 +11497,39 @@ module ContractCatalog =
           Cleanup = [| "DROP TABLE IF EXISTS join_labels"; "DROP TABLE IF EXISTS join_names" |]
           Coverage = [| "statement:select", [| "text-differential" |] |] }
 
+    let private numericJoinStatistics =
+        let sql = "SELECT d.id FROM probe_names d JOIN probe_labels o ON o.k=d.k WHERE d.k IN (1,NULL)"
+        let ordered = sql + " ORDER BY d.id"
+        let values = "SELECT id,v FROM probe_names ORDER BY id"
+        { Name = "numeric-join-statistics"
+          Setup =
+            [| "CREATE TABLE probe_names(id INT PRIMARY KEY,k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,v INT DEFAULT 0,KEY(k))"
+               "CREATE TABLE probe_labels(k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)"
+               "INSERT INTO probe_names(id,k) VALUES(1,'①'),(2,'1'),(3,'other')"
+               "INSERT INTO probe_labels VALUES('1'),('a'),('b')" |]
+          Steps =
+            [| Contract.query "unsorted" sql
+               Contract.query "sorted" ordered
+               Contract.query "label-warnings" "SHOW WARNINGS"
+               Contract.query "open-labels" "SELECT COUNT(*) FROM probe_labels" |> Contract.on "peer"
+               Contract.query "labels-open" ordered
+               Contract.query "open-names" "SELECT COUNT(*) FROM probe_names" |> Contract.on "peer"
+               Contract.query "names-open" ordered
+               Contract.query "name-warnings" "SHOW WARNINGS"
+               Contract.query "names-open-peer" ordered |> Contract.on "peer"
+               Contract.execute "analyze" "ANALYZE TABLE probe_names"
+               Contract.query "analyzed" ordered
+               Contract.execute "strict-update" "UPDATE probe_names SET v=1 WHERE k IN (1,NULL)"
+               |> Contract.fails 1292 "22007"
+               Contract.execute "strict-delete" "DELETE FROM probe_names WHERE k IN (1,2)"
+               |> Contract.fails 1292 "22007"
+               Contract.query "unchanged" values
+               Contract.execute "ignore" "UPDATE IGNORE probe_names SET v=1 WHERE k IN (1,2)"
+               Contract.query "ignore-warnings" "SHOW WARNINGS"
+               Contract.query "changed" values |]
+          Cleanup = [| "DROP TABLE IF EXISTS probe_names,probe_labels" |]
+          Coverage = [| "statement:select", [| "text-differential" |] |] }
+
     let private uniqueStepNames (case: ContractCase) =
         let occurrences = Dictionary<string, int>(StringComparer.Ordinal)
         let steps =
@@ -11554,6 +11587,7 @@ module ContractCatalog =
            missingTableDiagnostics
            regexpPosixClasses
            mixedTypeJoinIn
+           numericJoinStatistics
            yearColumnValues
            enumSetForeignKeyBytes
            bitBinaryForeignKeyBytes
