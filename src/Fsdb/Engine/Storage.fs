@@ -114,6 +114,15 @@ let private foreignKeyFailureDetails (database: string) (table: string) (foreign
         (objectName database) (objectName table) (SqlText.quoteIdentifier foreignKey.Name) (columns foreignKey.Columns)
         parent (columns foreignKey.RefColumns) (action "ON DELETE" foreignKey.OnDelete) (action "ON UPDATE" foreignKey.OnUpdate)
 
+let private columnRangeError column row =
+    1264, sprintf "Out of range value for column '%s' at row %d" column row
+
+// The row scope ends before the executor translates a storage error.
+let private outOfRangeForColumn column =
+    match Diagnostics.currentRowNumber () with
+    | 1 -> OutOfRangeForColumn column
+    | row -> ExpressionError(columnRangeError column row)
+
 /// MySQL error code + message for a `StorageError`, ready for the wire
 /// protocol's ERR packet.
 let toMySqlError (err: StorageError) : int * string =
@@ -133,7 +142,7 @@ let toMySqlError (err: StorageError) : int * string =
     | DataTruncatedForColumn column -> 1265, sprintf "Data truncated for column '%s' at row 1" column
     | FullTextParserNotDefined parser -> 1128, sprintf "Function '%s' is not defined" parser
     | FullTextColumnNotAllowed column -> 1283, sprintf "Column '%s' cannot be part of FULLTEXT index" column
-    | OutOfRangeForColumn column -> 1264, sprintf "Out of range value for column '%s' at row 1" column
+    | OutOfRangeForColumn column -> columnRangeError column 1
     | ExpressionError(code, message) -> code, message
     | StoredProgramFailure error -> error.Code, error.Message
     | DuplicateKey(table, keyName, value) ->
@@ -2111,7 +2120,7 @@ let private coerceValueWithModeAndLengths (enforceLengths: bool) (mode: Temporal
                 |> Option.defaultWith fail
             | _ -> fail ()
 
-    let outOfRange () = Error(OutOfRangeForColumn col.Name)
+    let outOfRange () = Error(outOfRangeForColumn col.Name)
 
     let integerRange =
         function
@@ -2243,7 +2252,7 @@ let private coerceValueWithModeAndLengths (enforceLengths: bool) (mode: Temporal
             let decimalValue value =
                 if value < 0m then
                     if strict then
-                        Error(OutOfRangeForColumn col.Name)
+                        outOfRange ()
                     else
                         warning 1264 (sprintf "Out of range value for column '%s'" col.Name)
                         Ok(VBit(width, 0UL))
@@ -2264,7 +2273,7 @@ let private coerceValueWithModeAndLengths (enforceLengths: bool) (mode: Temporal
             | VDecimal value -> decimalValue value
             | VDouble value ->
                 if Double.IsNaN value || value < 0.0 || value >= 1.8446744073709552e19 then
-                    if value < 0.0 && strict then Error(OutOfRangeForColumn col.Name) else tooLarge ()
+                    if value < 0.0 && strict then outOfRange () else tooLarge ()
                 else
                     decimalValue(decimal value)
             | _ -> tooLarge ()
@@ -2847,7 +2856,7 @@ let private coerceStoredValueWithMode (mode: TemporalCoercionMode) (col: ColumnD
     match v with
     | VBinaryLiteral bytes when bytes.Length > 8 && isNumericColumnType col.Type ->
         if mode.Strict then
-            Error(OutOfRangeForColumn col.Name)
+            Error(outOfRangeForColumn col.Name)
         else
             Diagnostics.warning 1264 (sprintf "Out of range value for column '%s' at row %d" col.Name (Diagnostics.currentRowNumber ()))
             let limit =
@@ -10919,8 +10928,6 @@ let private coerceAlterValue (mode: TemporalCoercionMode) (newDef: ColumnDef) (v
         // ALTER reports 1265 for variable-width binary and character truncation.
         | (TChar _ | TVarchar _ | TVarBinary _), DataTooLongForColumn(column, _)
         | _, DataTruncatedForColumn column -> truncated column
-        | _, OutOfRangeForColumn column ->
-            ExpressionError(1264, sprintf "Out of range value for column '%s' at row %d" column row)
         | (TTinyInt _ | TBool | TSmallInt _ | TMediumInt _ | TInt _ | TBigInt _), InvalidValueForColumn(column, value) ->
             ExpressionError(1366, sprintf "Incorrect integer value: '%s' for column '%s' at row %d" value column row)
         | _, error -> error)

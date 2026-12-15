@@ -14995,17 +14995,18 @@ let tests =
               | ResultSet(_, [ [ Some "a@@b.com" ] ]) -> ()
               | other -> failtestf "expected the row to be found via the real parser, got %A" other
 
-          testCase "an exception inside the engine (decimal overflow) is an Err, not an escaping exception"
+          testCase "decimal overflow identifies the failing row and rolls back only its statement"
           <| fun _ ->
-              // Storage.coerceValue's `decimal d` throws OverflowException for
-              // a DECIMAL column given a value outside decimal's range — this
-              // must never escape `handle` and drop the connection.
               let session = create 1 (Fsdb.Storage.create ())
               let session, _ = handle session "CREATE TABLE overflow_t (d DECIMAL(10,2))"
-
-              match handle session "INSERT INTO overflow_t VALUES (1e300)" |> snd with
-              | Err(1105, "Internal error") -> ()
-              | other -> failtestf "expected a 1105 internal-error Err, got %A" other
+              let session, _ = handle session "BEGIN"
+              let session, _ = handle session "INSERT INTO overflow_t VALUES (1)"
+              let session, result = handle session "INSERT INTO overflow_t VALUES (2),(1e300)"
+              Expect.equal result (Err(1264, "Out of range value for column 'd' at row 2")) "the second input overflows"
+              let session, _ = handle session "INSERT INTO overflow_t VALUES (3)"
+              let session, _ = handle session "COMMIT"
+              Expect.equal (handle session "SELECT d FROM overflow_t ORDER BY d" |> snd)
+                  (ResultSet([ "d" ], [ [ Some "1.00" ]; [ Some "3.00" ] ])) "both surrounding writes commit"
 
           testCase "FOUND_ROWS() and ROW_COUNT() report the previous statement"
           <| fun _ ->

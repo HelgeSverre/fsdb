@@ -2140,41 +2140,30 @@ let tests =
           testCase "an internal exception rolls back permanent and temporary writes"
           <| fun _ ->
               let store = Fsdb.Storage.create ()
-              let session = create 1 store
-              let session, _ = handle session "CREATE TABLE tx_abort (id INT PRIMARY KEY, v DECIMAL(10,2))"
+              let registry =
+                  Fsdb.Functions.empty
+                  |> Fsdb.Functions.registerScalar "FAIL_UNEXPECTEDLY" (fun _ -> invalidOp "injected failure")
+              let session = { create 1 store with CustomFunctions = registry }
+              let session, _ = handle session "CREATE TABLE tx_abort (id INT PRIMARY KEY, v INT)"
               let session, _ = handle session "INSERT INTO tx_abort VALUES (1, 1)"
               let session, _ = handle session "CREATE TEMPORARY TABLE tx_abort_temp (id INT PRIMARY KEY)"
               let session, _ = handle session "BEGIN"
-              // The first write must be discarded if the next statement
-              // aborts the transaction.
               let session, firstResult = handle session "UPDATE tx_abort SET v = 2 WHERE id = 1"
-
-              match firstResult with
-              | Affected 1UL -> ()
-              | other -> failtestf "expected the first statement to succeed, got %A" other
+              Expect.equal firstResult (Affected 1UL) "the permanent write succeeds"
               let session, temporaryWrite = handle session "INSERT INTO tx_abort_temp VALUES (1)"
               Expect.equal temporaryWrite (Affected 1UL) "the temporary write succeeds"
 
-              // Second statement: an out-of-range DECIMAL literal throws
-              // `OverflowException` straight out of `Storage.coerceValue`'s
-              // numeric cast (see `QueryHandler.handle`'s own doc comment) —
-              // a genuine internal error, not a normal `StorageError` reply.
-              let session, secondResult = handle session "INSERT INTO tx_abort VALUES (2, 1e300)"
-
-              match secondResult with
-              | Err(1105, _) -> ()
-              | other -> failtestf "expected the overflow to surface as a 1105 internal error, got %A" other
-
+              let session, failure = handle session "SELECT FAIL_UNEXPECTEDLY()"
+              Expect.equal failure (Err(1105, "Internal error")) "the handler contains the exception"
               Expect.isTrue session.Tx.IsNone "expected the broken statement to abort the whole transaction"
               Expect.equal
                   (handle session "SELECT id FROM tx_abort_temp" |> snd)
                   (ResultSet([ "id" ], []))
                   "the temporary table survives and its transaction writes roll back"
 
-              // COMMIT after a fatal statement error is a no-op, not a merge
-              // of the aborted transaction's stale snapshot.
               let session, _ = handle session "COMMIT"
-              ignore session
+              Expect.equal (handle session "SELECT v FROM tx_abort" |> snd)
+                  (ResultSet([ "v" ], [ [ Some "1" ] ])) "COMMIT cannot publish the aborted update"
 
           testCase "a transaction can retry after its row wait times out"
           <| fun _ ->
