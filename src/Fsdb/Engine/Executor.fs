@@ -10777,7 +10777,7 @@ and private countArgumentAlwaysPresentForSelect (store: Store) (dbName: string) 
                 present
         | _ -> proveColumn ()
 
-and private hasPlainAggregateShape (select: SelectStmt) =
+and private hasPlainSubqueryShape (select: SelectStmt) =
     select.GroupBy.IsEmpty
     && select.Having.IsNone
     && select.OrderBy.IsEmpty
@@ -10787,9 +10787,11 @@ and private hasPlainAggregateShape (select: SelectStmt) =
     && select.Ctes.IsEmpty
     && not (SelectStmt.hasDestination select)
     && select.Locking.IsEmpty
-    && not select.Distinct
     && not select.CalculateFoundRows
     && not select.Rollup
+
+and private hasPlainAggregateShape (select: SelectStmt) =
+    not select.Distinct && hasPlainSubqueryShape select
 
 and private isPlainCountSelect (registry: Registry) (select: SelectStmt) acceptsArgument =
     match select.Projections with
@@ -10855,7 +10857,8 @@ and private tryCorrelatedAggregateBindingError (outer: EvalContext) (select: Sel
         when isAggregateFunctionName outer.Registry name ->
         match qualifiedArgument argument, source with
         | _, FromJoinGroup _ -> scopedBindingError ()
-        | _ when not select.Joins.IsEmpty && not (countArgumentAlwaysPresent argument) -> scopedBindingError ()
+        | _ when not select.Joins.IsEmpty && Expression.exists (function Col _ | QualifiedCol _ -> true | _ -> false) argument ->
+            scopedBindingError ()
         | Some(qualifier, columnName), FromTable tableRef
             when equalsIgnoreCase (tableRef.Alias |> Option.defaultValue tableRef.Table) qualifier ->
             match physicalFastPathTable outer.Store outer.DbName tableRef with
@@ -11470,26 +11473,28 @@ and private tryDecorrelatedKeyShape (outer: EvalContext) (select: SelectStmt) me
         (select.From |> Option.toList) @ (select.Joins |> List.map _.Table)
         |> List.choose (function FromTable table -> Some table | _ -> None)
 
-    let physicalColumn qualifier columnName =
-        match sources |> List.filter (fun source -> equalsIgnoreCase (source.Alias |> Option.defaultValue source.Table) qualifier) with
-        | [ source ] when not (source.Database.IsNone
-                               && (currentCteScope () |> Map.containsKey (source.Table.ToLowerInvariant()))) ->
+    let columnOf columnName (source: TableRef) =
+        if source.Database.IsNone && (currentCteScope () |> Map.containsKey (source.Table.ToLowerInvariant())) then None
+        else
             physicalFastPathTable outer.Store outer.DbName source
             |> Option.bind (fun (table: Table) ->
                 table.Columns |> List.tryFind (fun (column: ColumnDef) -> equalsIgnoreCase column.Name columnName))
-        | _ -> None
+
+    let physicalColumn qualifier columnName =
+        sources
+        |> List.filter (fun source -> equalsIgnoreCase (source.Alias |> Option.defaultValue source.Table) qualifier)
+        |> List.tryExactlyOne
+        |> Option.bind (columnOf columnName)
 
     let storedColumn expression =
         match expression with
         | QualifiedCol(qualifier, name) -> physicalColumn qualifier name
         | Col name when (tryRoutineVariable name).IsNone ->
-            sources
-            |> List.choose (fun source -> physicalColumn (source.Alias |> Option.defaultValue source.Table) name)
-            |> List.tryExactlyOne
+            sources |> List.choose (columnOf name) |> List.tryExactlyOne
         | _ -> None
         |> Option.filter (fun column -> column.Generated.IsNone)
 
-    let canGroup =
+    let canGroup () =
         match measure with
         | MatchCount(Star None) -> true
         | MatchCount column -> (storedColumn column).IsSome
@@ -11507,20 +11512,10 @@ and private tryDecorrelatedKeyShape (outer: EvalContext) (select: SelectStmt) me
             | _ -> ExactNumeric
         | _ -> ExactNumeric
     let isPlainBlock =
-        canGroup
-        && select.GroupBy.IsEmpty
-        && select.Having.IsNone
-        && select.Limit.IsNone
-        && select.Offset.IsNone
-        && select.OrderBy.IsEmpty
-        && select.Windows.IsEmpty
-        && select.Ctes.IsEmpty
-        && select.Locking.IsEmpty
-        && not select.Rollup
-        && not select.CalculateFoundRows
-        && not (SelectStmt.hasDestination select)
+        hasPlainSubqueryShape select
         && select.From.IsSome
         && (select.Joins |> List.forall (fun join -> join.Using.IsEmpty && isPlainRowPredicate join.On))
+        && canGroup ()
 
     match selectSubqueryScope outer.Store outer.DbName select with
     | Some scope when isPlainBlock ->
@@ -11600,24 +11595,15 @@ and private collectDecorrelatedGroups (outer: EvalContext) measure (outerKeys: D
         DynamicScope.withValue correlatedNumericWarningScope true (fun () ->
             runSelectStmt outer.Store outer.Registry outer.DbName grouped None)
 
-    let speculative =
-        match measure with
-        | ScalarFold _ -> true
-        | MatchCount _ -> outerKeys |> List.exists (fun key -> match key.Domain with CollatedText _ -> true | ExactNumeric -> false)
-    let result =
-        if speculative then
-            // A group that no outer row requests must not emit a diagnostic
-            // or mark a real warning as already reported.
-            let result, conditions =
-                DynamicScope.withValue statementMemo (freshStatementMemo ()) (fun () ->
-                    Diagnostics.captureStatement (fun () ->
-                        try Some(group ()) with Diagnostics.RaisedCondition _ -> None))
-            if conditions.Count = 0 then result else None
-        else
-            Some(group ())
+    // A group that no outer row requests must not emit a diagnostic
+    // or mark a real warning as already reported.
+    let result, conditions =
+        DynamicScope.withValue statementMemo (freshStatementMemo ()) (fun () ->
+            Diagnostics.captureStatement (fun () ->
+                try Some(group ()) with Diagnostics.RaisedCondition _ -> None))
 
     match result with
-    | Some(ResultSet _, _, rows) ->
+    | Some(ResultSet _, _, rows) when conditions.Count = 0 ->
         let values = Dictionary<Value list, Value>()
         let width = outerKeys.Length
         let add (row: Value[]) =
