@@ -228,20 +228,23 @@ descending indexes.
 The [correlated `COUNT(*)` shortcut](torture/findings/2026-10-17-correlated-count-coverage.md)
 reads index cardinality only when distinct, complete stored key parts cover
 every equality; prefix collisions and uncovered predicates retain row filtering.
-Joined correlated `COUNT(*)` and `EXISTS` equality keys also share one grouped
-inner pass for exact integer and decimal values, including mixed decimal and
-unsigned keys above the double-precision integer boundary. Nullable tuples
-retain `=` versus `<=>` semantics while sharing that pass. [Matching-collation
-text columns](torture/findings/2026-11-26-correlated-text-keys.md) can share the
-same pass alongside exact numeric keys. Mixed collations, approximate numeric
-keys, and speculative passes that produce diagnostics retain row evaluation.
-For a missing qualified aggregate argument in a correlated scalar subquery,
-including `COUNT(DISTINCT ...)`, `SUM(...)`, and a derived source, binding now
-returns error 1054 before a local `DOUBLE` comparison can emit conversion
-warning 1292.
-Focused MySQL 8.4.11 controls also confirm that `COUNT(DISTINCT nullable_col)`
-and a HAVING clause with two nullable count arguments retain their ordinary
-fallback rows and one conversion warning.
+Joined correlated `COUNT(*)`, `EXISTS` and eligible [scalar aggregates](torture/findings/2026-12-15-correlated-joined-aggregates.md)
+group inner rows once per subquery. Equality keys can combine exact integers,
+decimals and [text with matching collations](torture/findings/2026-11-26-correlated-text-keys.md).
+Nullable tuples retain `=` versus `<=>` semantics. Mixed collations, approximate
+numeric keys and speculative passes that produce diagnostics keep ordinary
+row evaluation. Decimal and unsigned keys retain their precision above 2^53.
+Joined aggregate arguments bind before predicate conversion, even when the
+outer query returns no rows. A missing column reports 1054 and an ambiguous
+one reports 1052 before a local comparison can emit warning 1292. Computed
+numeric comparisons in correlated subqueries now report a truncated literal
+once per comparison site in the audited cases. Join filter order, mixed
+`IN` lists and `BETWEEN` can still change warning counts.
+The audited `COUNT(DISTINCT nullable_col)` and `HAVING` predicate with two
+nullable counts retain one warning on the ordinary path. [Numeric string
+bounds](torture/findings/2026-12-15-correlated-joined-aggregates.md#numeric-conversion)
+can compare differently on a stored `BIGINT`, a decimal and a computed
+integer. Very long fractional tails can still round to an adjacent key.
 [Correlated `BETWEEN` conversion warnings](torture/findings/2026-11-08-correlated-between-warning-cardinality.md)
 now match for the audited selective indexed `DOUBLE` range. The no-index
 repeated-key nullable count now retains MySQL 8.4.11's six per-outer-row
@@ -2979,8 +2982,12 @@ Other HAVING predicates remain open.
 Joined correlated `COUNT(*)` and literal-projection `EXISTS` now precompute
 matches for [multiple exact integer equality keys](torture/findings/2026-11-06-joined-correlated-pair-keys.md)
 once per statement. The pinned MySQL rows cover duplicate inner pairs, misses,
-and NULL keys; a 205-row outer control stays below 250 examined rows. Coercive
-and noninteger outer keys still use ordinary per-row comparison.
+and NULL keys. A 205-row outer control stays below 250 examined rows. Exact
+decimal and matching-collation text keys can also use this plan.
+[Joined scalar aggregates](torture/findings/2026-12-15-correlated-joined-aggregates.md)
+reuse typed `SUM`, `AVG`, `MIN`, `MAX` and distinct counts for eligible keys.
+The 208-row outer control fell from 2,716 to 232 examined rows per query.
+An empty group returns zero for counts and NULL for the other aggregates.
 [Non-NULL constant `COUNT` arguments](torture/findings/2026-11-06-correlated-constant-count.md)
 now share the grouped key path with `COUNT(*)`; `COUNT(NULL)` retains ordinary
 evaluation. The 204-row joined control stays below 400 examined rows.
@@ -3223,8 +3230,9 @@ implementation effort:
 
 1. General cost-based planning beyond qualified physical inner joins, plus
    correlated forms that cannot use a direct equality lookup over a physical
-   or already-materialized source. Correctness holds, but scale still diverges
-   from MySQL past small data.
+   or already-materialized source. Larger inputs still expose repeated scans,
+   and [joined predicates](torture/findings/2026-12-15-correlated-joined-aggregates.md#remaining-differences)
+   can produce different warning counts.
    A [profiled indexed-key traversal change](benchmarks/results/2026-11-17-index-key-walk.md)
    reduces allocation in the audited eligible correlated range workload;
    broader source preparation and evaluation-context costs remain open.
