@@ -391,6 +391,11 @@ type private FullTextSourcePlan =
       Columns: ColumnDef list
       Rows: Value[] seq }
 
+    member plan.VisibleColumns =
+        match plan.BaseTable with
+        | Some table -> table.Columns
+        | None -> List.take (plan.Columns.Length - plan.Synthetic.Length) plan.Columns
+
 type private FullTextCandidates =
     | ScoredCandidates of FullTextScores
     | CombinedCandidates of Set<RowId>
@@ -447,6 +452,28 @@ let private mutationConditionBindings viewSources store =
     lookup, track false
 
 type private MutationSourceOverrides = Map<string, Lazy<Result<MutationSourceOverride, QueryResult>>>
+
+type private FullTextMutationPlan =
+    { Overrides: MutationSourceOverrides
+      Rewrite: Expr -> Expr
+      ViewScores: Map<string, (Expr * string) list> }
+
+/// Mutations identify rows by reference. Equal projections can belong to
+/// distinct base rows, including when a table has no unique key.
+let private mutationRowsWithIdentity writeTable columns (rows: (Value[] * Value[]) seq) =
+    let identities = Dictionary<Value[], Value[]>(HashIdentity.Reference)
+    let projected =
+        rows |> Seq.map (fun (original, row) ->
+            identities.Add(row, original)
+            row) |> List.ofSeq
+    let identityOf row =
+        match identities.TryGetValue row with
+        | true, identity -> Some identity
+        | false, _ -> None
+    { Columns = columns
+      Rows = projected
+      IdentityOf = identityOf
+      WriteTable = writeTable }
 
 type private LockingReadSource =
     { Qualifier: string
@@ -6406,6 +6433,30 @@ let private canPushIntoSource (qualifier: string) =
 
     eligible
 
+let rec private joinCoalescesColumns (join: Join) =
+    not join.Using.IsEmpty
+    || (match join.Kind with NaturalJoin | NaturalLeftJoin | NaturalRightJoin -> true | _ -> false)
+    || fromCoalescesColumns join.Table
+
+and private fromCoalescesColumns = function
+    | FromJoinGroup(source, joins) -> fromCoalescesColumns source || List.exists joinCoalescesColumns joins
+    | _ -> false
+
+let private compatibleEqualityColumns (left: ColumnDef) (right: ColumnDef) =
+    let sameTextDomain =
+        match left.Type with
+        | TChar _
+        | TVarchar _
+        | TTinyText
+        | TText
+        | TMediumText
+        | TLongText
+        | TEnum _
+        | TSet _ -> left.Charset = right.Charset && left.Collation = right.Collation
+        | _ -> true
+
+    left.Type = right.Type && sameTextDomain
+
 // A real document implies that every join on its optional side matched.
 // Ordinary equality and literal comparisons also require both operands to
 // be present. Only follow those implications, never an optional sibling.
@@ -6452,6 +6503,106 @@ let private inferredFullTextBounds qualifier groups =
             |> List.choose (fun (owner, name) ->
                 if owner = qualifier then Some(substituteExprs [ column, QualifiedCol(owner, name) ] predicate)
                 else None))
+
+/// Infer only bounds required for a document to take part in the result.
+/// The original predicates still decide membership and ranking uses the full corpus.
+let private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins whereExpression =
+    let key (name: string) = name.ToLowerInvariant()
+    let qualifiers = sources |> List.map (fun source -> key source.Qualifier)
+    let columns =
+        sources
+        |> List.collect (fun source ->
+            source.Table.Columns |> List.map (fun column -> (key source.Qualifier, key column.Name), column))
+        |> Map.ofList
+    let ownedColumn visible = function
+        | QualifiedCol(qualifier, name) when Set.contains (key qualifier) visible ->
+            let identity = key qualifier, key name
+            Map.tryFind identity columns |> Option.map (fun column -> identity, column)
+        | Col name when (tryRoutineVariable name).IsNone ->
+            columns
+            |> Map.toSeq
+            |> Seq.filter (fun ((qualifier, column), _) -> column = key name && Set.contains qualifier visible)
+            |> Seq.tryExactlyOne
+        | _ -> None
+    let validReferences visible expression =
+        not (
+            Expression.exists
+                (function
+                | (Col _ | QualifiedCol _) as column -> ownedColumn visible column |> Option.isNone
+                | _ -> false)
+                expression
+        )
+    let completeScope, scopedJoins =
+        foldJoinScopes (fun scopes visible optional join -> (visible, optional, join) :: scopes) [] from joins
+    let eligible =
+        not scopedJoins.IsEmpty
+        && completeScope.Count = qualifiers.Length
+        && completeScope = Set.ofList qualifiers
+        && (whereExpression |> Option.forall (validReferences completeScope))
+        && scopedJoins
+           |> List.forall (fun (visible, _, join) -> not (joinCoalescesColumns join) && validReferences visible join.On)
+
+    let compatibleLiteral (column: ColumnDef) value =
+        match column.Type, value with
+        | _, VNull -> true
+        | (TChar _ | TVarchar _ | TTinyText | TText | TMediumText | TLongText), VString _ -> true
+        | (TTinyInt _ | TBool | TSmallInt _ | TMediumInt _ | TInt _ | TBigInt _ | TBit _ | TDecimal _ | TDouble _ | TFloat _),
+          (VInt _ | VUInt _ | VDecimal _ | VDouble _) -> true
+        | _ -> false
+    let literalBound = function
+        | BinOp((Eq | Lt | Lte | Gt | Gte), column, LiteralValue value)
+        | BinOp((Eq | Lt | Lte | Gt | Gte), LiteralValue value, column) -> Some(column, [ value ])
+        | Between(column, LiteralValue lo, LiteralValue hi) -> Some(column, [ lo; hi ])
+        | In(column, candidates) ->
+            candidates
+            |> List.map (function LiteralValue value -> Some value | _ -> None)
+            |> tryAllSome
+            |> Option.map (fun values -> column, values)
+        | _ -> None
+
+    let constraintFor visible predicate =
+        match literalBound predicate with
+        | Some(column, values) ->
+            match ownedColumn visible column with
+            | Some(identity, definition) when values |> List.forall (compatibleLiteral definition) ->
+                Some(JoinKeyBound(identity, column, predicate))
+            | _ -> None
+        | None ->
+            match predicate with
+            | BinOp(Eq, left, right) ->
+                match ownedColumn visible left, ownedColumn visible right with
+                | Some(a, leftColumn), Some(b, rightColumn) when compatibleEqualityColumns leftColumn rightColumn ->
+                    Some(JoinKeyEquality(a, b))
+                | _ -> None
+            | _ -> None
+
+    let groups =
+        if not eligible then []
+        else
+            let required = optionalConjuncts whereExpression |> List.choose (constraintFor completeScope)
+            let conditions =
+                scopedJoins
+                |> List.map (fun (visible, optional, join) ->
+                    let owners = if Set.isEmpty optional then visible else optional
+                    owners, conjuncts join.On |> List.choose (constraintFor visible))
+            (completeScope, required) :: conditions
+
+    let boundsFor qualifier =
+        // A local ON filter of an enclosing join must not manufacture an
+        // unmatched row that can itself pass that filter.
+        let local =
+            scopedJoins
+            |> List.collect (fun (_, optional, join) ->
+                if not (Set.contains qualifier optional) then []
+                else
+                    conjuncts join.On
+                    |> List.filter (fun predicate ->
+                        canPushIntoSource qualifier predicate
+                        && (optional.Count = 1 || predicateRejectsNullRows qualifier predicate)))
+        local @ inferredFullTextBounds qualifier groups
+
+    let nullable = scopedJoins |> Seq.map (fun (_, optional, _) -> optional) |> Set.unionMany
+    nullable, boundsFor
 
 let private splitJoinWhere (qualifiers: string list) (whereExpression: Expr option) =
     let add (qualifier: string) predicate predicates =
@@ -15501,15 +15652,6 @@ and private rewriteCoalescedCols (columns: Map<string, Expr>) (expression: Expr)
         | _ -> None)
         expression
 
-and private joinCoalescesColumns (join: Join) =
-    not join.Using.IsEmpty
-    || (match join.Kind with NaturalJoin | NaturalLeftJoin | NaturalRightJoin -> true | _ -> false)
-    || fromCoalescesColumns join.Table
-
-and private fromCoalescesColumns = function
-    | FromJoinGroup(source, joins) -> fromCoalescesColumns source || List.exists joinCoalescesColumns joins
-    | _ -> false
-
 and private logicalColumnNames (sources: (string * ColumnDef list) list) qualifier =
     sources
     |> List.tryFind (fun (name, _) -> equalsIgnoreCase name qualifier)
@@ -16654,21 +16796,6 @@ and private prepareRecursiveBranch
                     |> Result.mapError (fun (code, message) -> Err(code, message))
             )
             |> Ok
-
-and private compatibleEqualityColumns (left: ColumnDef) (right: ColumnDef) =
-    let sameTextDomain =
-        match left.Type with
-        | TChar _
-        | TVarchar _
-        | TTinyText
-        | TText
-        | TMediumText
-        | TLongText
-        | TEnum _
-        | TSet _ -> left.Charset = right.Charset && left.Collation = right.Collation
-        | _ -> true
-
-    left.Type = right.Type && sameTextDomain
 
 and private orderedValuesForColumns (table: Table) (columnIndices: int list) (columnNames: string list) (values: Value list) =
     if not (sameLength columnNames values) then
@@ -27663,106 +27790,6 @@ and private fullTextRelations (storeForSource: FromItem -> Store) dbName sourceI
         | _ -> Ok None)
     |> Result.map (List.choose id)
 
-/// Infer only bounds required for a document to take part in the result.
-/// The original predicates still decide membership and ranking uses the full corpus.
-and private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins whereExpression =
-    let key (name: string) = name.ToLowerInvariant()
-    let qualifiers = sources |> List.map (fun source -> key source.Qualifier)
-    let columns =
-        sources
-        |> List.collect (fun source ->
-            source.Table.Columns |> List.map (fun column -> (key source.Qualifier, key column.Name), column))
-        |> Map.ofList
-    let ownedColumn visible = function
-        | QualifiedCol(qualifier, name) when Set.contains (key qualifier) visible ->
-            let identity = key qualifier, key name
-            Map.tryFind identity columns |> Option.map (fun column -> identity, column)
-        | Col name when (tryRoutineVariable name).IsNone ->
-            columns
-            |> Map.toSeq
-            |> Seq.filter (fun ((qualifier, column), _) -> column = key name && Set.contains qualifier visible)
-            |> Seq.tryExactlyOne
-        | _ -> None
-    let validReferences visible expression =
-        not (
-            Expression.exists
-                (function
-                | (Col _ | QualifiedCol _) as column -> ownedColumn visible column |> Option.isNone
-                | _ -> false)
-                expression
-        )
-    let completeScope, scopedJoins =
-        foldJoinScopes (fun scopes visible optional join -> (visible, optional, join) :: scopes) [] from joins
-    let eligible =
-        not scopedJoins.IsEmpty
-        && completeScope.Count = qualifiers.Length
-        && completeScope = Set.ofList qualifiers
-        && (whereExpression |> Option.forall (validReferences completeScope))
-        && scopedJoins
-           |> List.forall (fun (visible, _, join) -> not (joinCoalescesColumns join) && validReferences visible join.On)
-
-    let compatibleLiteral (column: ColumnDef) value =
-        match column.Type, value with
-        | _, VNull -> true
-        | (TChar _ | TVarchar _ | TTinyText | TText | TMediumText | TLongText), VString _ -> true
-        | (TTinyInt _ | TBool | TSmallInt _ | TMediumInt _ | TInt _ | TBigInt _ | TBit _ | TDecimal _ | TDouble _ | TFloat _),
-          (VInt _ | VUInt _ | VDecimal _ | VDouble _) -> true
-        | _ -> false
-    let literalBound = function
-        | BinOp((Eq | Lt | Lte | Gt | Gte), column, LiteralValue value)
-        | BinOp((Eq | Lt | Lte | Gt | Gte), LiteralValue value, column) -> Some(column, [ value ])
-        | Between(column, LiteralValue lo, LiteralValue hi) -> Some(column, [ lo; hi ])
-        | In(column, candidates) ->
-            candidates
-            |> List.map (function LiteralValue value -> Some value | _ -> None)
-            |> tryAllSome
-            |> Option.map (fun values -> column, values)
-        | _ -> None
-
-    let constraintFor visible predicate =
-        match literalBound predicate with
-        | Some(column, values) ->
-            match ownedColumn visible column with
-            | Some(identity, definition) when values |> List.forall (compatibleLiteral definition) ->
-                Some(JoinKeyBound(identity, column, predicate))
-            | _ -> None
-        | None ->
-            match predicate with
-            | BinOp(Eq, left, right) ->
-                match ownedColumn visible left, ownedColumn visible right with
-                | Some(a, leftColumn), Some(b, rightColumn) when compatibleEqualityColumns leftColumn rightColumn ->
-                    Some(JoinKeyEquality(a, b))
-                | _ -> None
-            | _ -> None
-
-    let groups =
-        if not eligible then []
-        else
-            let required = optionalConjuncts whereExpression |> List.choose (constraintFor completeScope)
-            let conditions =
-                scopedJoins
-                |> List.map (fun (visible, optional, join) ->
-                    let owners = if Set.isEmpty optional then visible else optional
-                    owners, conjuncts join.On |> List.choose (constraintFor visible))
-            (completeScope, required) :: conditions
-
-    let boundsFor qualifier =
-        // A local ON filter of an enclosing join must not manufacture an
-        // unmatched row that can itself pass that filter.
-        let local =
-            scopedJoins
-            |> List.collect (fun (_, optional, join) ->
-                if not (Set.contains qualifier optional) then []
-                else
-                    conjuncts join.On
-                    |> List.filter (fun predicate ->
-                        canPushIntoSource qualifier predicate
-                        && (optional.Count = 1 || predicateRejectsNullRows qualifier predicate)))
-        local @ inferredFullTextBounds qualifier groups
-
-    let nullable = scopedJoins |> Seq.map (fun (_, optional, _) -> optional) |> Set.unionMany
-    nullable, boundsFor
-
 and private fullTextSyntheticColumn index node =
     node, sprintf "__fsdb_match_%d__" index
 
@@ -27872,9 +27899,9 @@ and private fullTextNodesForSource
         else
             None)
 
-and private fullTextSyntheticColumns matchNodes computed =
-    computed
-    |> List.map (fun (node, _, _) ->
+and private fullTextSyntheticColumns matchNodes nodes =
+    nodes
+    |> List.map (fun node ->
         let index = matchNodes |> List.findIndex ((=) node)
         fullTextSyntheticColumn index node)
 
@@ -27893,12 +27920,22 @@ and private fullTextScoreReferences nullable (qualifier: string) synthetic =
         if nullExtended then node, Case(None, [ IsNull score, Lit(VDouble 0.0) ], Some score)
         else node, score)
 
+and private fullTextMutationRows database (table: Table) synthetic =
+    fullTextScoresForTable database table None (List.map fst synthetic)
+    |> Result.mapError Err
+    |> Result.map (fun computed ->
+        let columns = table.Columns @ (synthetic |> List.map (fun (_, name) -> syntheticColumn name (TDouble false) false))
+        let rows =
+            table.RowsArray.Indexed
+            |> Seq.map (fun (rowId, row) -> row, Array.append row (fullTextScoreValues rowId computed))
+        columns, rows)
+
 and private fullTextMutationSources
     (storeForSource: FromItem -> Store)
     registry dbName (from: FromItem) (joins: Join list) whereExpression (matchNodes: Expr list)
-    : Result<MutationSourceOverrides * (Expr -> Expr) * Map<string, (Expr * string) list>, QueryResult> =
+    : Result<FullTextMutationPlan, QueryResult> =
     if matchNodes.IsEmpty then
-        Ok(Map.empty, id, Map.empty)
+        Ok { Overrides = Map.empty; Rewrite = id; ViewScores = Map.empty }
     else
         let sourceItems = from :: (joins |> List.map _.Table) |> List.collect FromItem.leaves
 
@@ -27912,32 +27949,10 @@ and private fullTextMutationSources
                 if nodes.IsEmpty then
                     Ok None
                 else
-                    fullTextScoresForTable source.Database source.Table None nodes
-                    |> Result.mapError (fun (code, message) -> Err(code, message))
-                    |> Result.map (fun computed ->
-                        let synthetic = fullTextSyntheticColumns matchNodes computed
-
-                        let identities = Dictionary<Value[], Value[]>(HashIdentity.Reference)
-                        let rows =
-                            source.Table.RowsArray.Indexed
-                            |> Seq.map (fun (rowId, row) ->
-                                let augmented =
-                                    Array.append row (fullTextScoreValues rowId computed)
-
-                                identities.[augmented] <- row
-                                augmented)
-                            |> List.ofSeq
-
-                        let identityOf row =
-                            match identities.TryGetValue row with
-                            | true, original -> Some original
-                            | false, _ -> None
-
-                        let augmented =
-                            { Columns = source.Table.Columns @ (synthetic |> List.map (fun (_, name) -> syntheticColumn name (TDouble false) false))
-                              Rows = rows
-                              IdentityOf = identityOf
-                              WriteTable = None }
+                    let synthetic = fullTextSyntheticColumns matchNodes nodes
+                    fullTextMutationRows source.Database source.Table synthetic
+                    |> Result.map (fun (columns, rows) ->
+                        let augmented = mutationRowsWithIdentity None columns rows
                         Some(source.Qualifier.ToLowerInvariant(), lazy (Ok augmented), synthetic)))
             |> Result.map (List.choose id)
             |> Result.map (fun prepared ->
@@ -27955,7 +27970,9 @@ and private fullTextMutationSources
                     all |> List.collect (fun (qualifier, _, synthetic) -> scoreReferences qualifier synthetic)
                 let sources = all |> List.map (fun (qualifier, source, _) -> qualifier, source) |> Map.ofList
                 let viewScores = viewSources |> List.map (fun (name, _, scores) -> name, scores) |> Map.ofList
-                sources, substituteExprs replacements, viewScores))
+                { Overrides = sources
+                  Rewrite = substituteExprs replacements
+                  ViewScores = viewScores }))
 
 /// The fulltext pre-pass: like `runWindowedSelect`, each distinct
 /// `MATCH ... AGAINST` becomes a synthetic score column computed over its
@@ -28095,7 +28112,7 @@ and private runFullTextSelect
                          | _ -> fullTextScoresForTable source.Database source.Table candidateIds nodes)
                         |> Result.mapError (fun (code, message) -> Err(code, message))
                         |> Result.map (fun computed ->
-                            let synthetic = fullTextSyntheticColumns matchNodes computed
+                            let synthetic = fullTextSyntheticColumns matchNodes nodes
 
                             let rowsForExecution =
                                 match select.Where |> Option.bind (fullTextCandidates computed) with
@@ -28200,7 +28217,7 @@ and private runFullTextSelect
                             |> List.tryFind (fun plan ->
                                 plan.SourceName.Equals(baseQualifier, System.StringComparison.OrdinalIgnoreCase)
                                 && not plan.Scores.IsEmpty)
-                            |> Option.map (fun plan -> plan.Columns.Length - plan.Synthetic.Length)
+                            |> Option.map (fun plan -> plan.VisibleColumns.Length)
                         | _ -> None
                     else
                         None
@@ -28221,7 +28238,7 @@ and private runFullTextSelect
 
                 let originals =
                     preparedSources
-                    |> List.map (fun plan -> plan.SourceName.ToLowerInvariant(), List.take (plan.Columns.Length - plan.Synthetic.Length) plan.Columns)
+                    |> List.map (fun plan -> plan.SourceName.ToLowerInvariant(), plan.VisibleColumns)
                     |> Map.ofList
 
                 let overrides =
@@ -30192,27 +30209,18 @@ let private prepareDeleteViewSource store registry (stored: StoredView) (view: U
                 | _ -> Error(invalid ()))
             |> Result.map (fun rows -> List.take (output.Length - 1) output, rows))
 
-    let readTable registry schema (input: TableRef) (select: SelectStmt) matches =
-        if List.isEmpty matches then
+    let readTable registry schema (input: TableRef) scores =
+        if List.isEmpty scores then
             resolveTableRef viewStore registry schema input
-            |> Result.map (fun (columns, rows) -> columns, (columns, rows |> List.map (fun row -> row, row), id))
+            |> Result.map (fun (columns, rows) -> columns, rows |> List.map (fun row -> row, row))
         else
-            // Compute scores before projecting the row identity through the view.
-            fullTextMutationSources (fun _ -> viewStore) registry schema (FromTable input) [] select.Where matches
-            |> Result.bind (fun (sources, rewrite, _) ->
-                let qualifier = input.Alias |> Option.defaultValue input.Table
-                match Map.tryFind (qualifier.ToLowerInvariant()) sources with
+            // Score before the view converts the physical input to a CTE.
+            tryPhysicalTableRef viewStore schema input
+            |> Result.bind (function
                 | None -> Error(invalid ())
-                | Some pending ->
-                    pending.Value
-                    |> Result.bind (fun source ->
-                        let visible = List.take (source.Columns.Length - List.length matches) source.Columns
-                        source.Rows
-                        |> traverse (fun row ->
-                            match source.IdentityOf row with
-                            | Some identity -> Ok(identity, row)
-                            | None -> Error(invalid ()))
-                        |> Result.map (fun rows -> visible, (source.Columns, rows, rewrite))))
+                | Some table ->
+                    fullTextMutationRows (input.Database |> Option.defaultValue schema) table scores
+                    |> Result.map (fun (columns, rows) -> columns, List.ofSeq rows))
 
     let rec read registry (layer: StoredView) requested =
         match parseStoredViewStatement layer with
@@ -30222,22 +30230,18 @@ let private prepareDeleteViewSource store registry (stored: StoredView) (view: U
             |> Result.bind (fun authorized ->
                 projectViewScores viewStore authorized layer definition requested
                 |> Result.bind (fun (names, select) ->
-                    let matches = selectMatchNodes select
+                    let scores = selectMatchNodes select |> List.mapi fullTextSyntheticColumn
                     let inputDb = input.Database |> Option.defaultValue layer.Schema
                     let inputRows =
                         match tryStoredView viewStore inputDb input.Table with
-                        | None -> readTable authorized layer.Schema input select matches
-                        | Some nested ->
-                            let scores = matches |> List.mapi fullTextSyntheticColumn
-                            let qualifier = input.Alias |> Option.defaultValue input.Table
-                            let rewrite = fullTextScoreReferences Set.empty qualifier scores |> substituteExprs
-                            read authorized nested scores
-                            |> Result.map (fun (columns, rows) ->
-                                let visible = List.take (List.length columns - scores.Length) columns
-                                visible, (columns, rows, rewrite))
+                        | None -> readTable authorized layer.Schema input scores
+                        | Some nested -> read authorized nested scores
                     inputRows
-                    |> Result.bind (fun (visible, rows) ->
-                        project authorized { layer with Columns = names } input select visible rows)))
+                    |> Result.bind (fun (columns, rows) ->
+                        let visible = List.take (List.length columns - scores.Length) columns
+                        let qualifier = input.Alias |> Option.defaultValue input.Table
+                        let rewrite = fullTextScoreReferences Set.empty qualifier scores |> substituteExprs
+                        project authorized { layer with Columns = names } input select visible (columns, rows, rewrite))))
         | _ -> Error(invalid ())
 
     withoutCteScope (fun () -> read registry stored scores)
@@ -30245,17 +30249,8 @@ let private prepareDeleteViewSource store registry (stored: StoredView) (view: U
         | Err(1054, _) | Err(1142, _) | Err(1143, _) | Err(1146, _) | Err(1305, _) | Err(1356, _) -> invalid ()
         | error -> error)
     |> Result.map (fun (columns, rows) ->
-        let identities = Dictionary<Value[], Value[]>(HashIdentity.Reference)
-        for identity, row in rows do
-            identities.Add(row, identity)
-
-        { Columns = columns
-          Rows = rows |> List.map snd
-          IdentityOf = fun row ->
-              match identities.TryGetValue row with
-              | true, identity -> Some identity
-              | _ -> None
-          WriteTable = Some { view.UpdateFrom with Database = Some view.Database } })
+        let target = { view.UpdateFrom with Database = Some view.Database }
+        mutationRowsWithIdentity (Some target) columns rows)
 
 let private prepareDeleteViewSources store registry dbName (delete: DeleteStmt) viewScores =
     let isTarget qualifier = delete.Targets |> List.exists (equalsIgnoreCase qualifier)
@@ -39402,7 +39397,7 @@ let rec private executeAsWithViewSources
 
             let prepared =
                 fullTextMutationSources sourceStore registry dbName (FromTable updateStmt.From) updateStmt.Joins updateStmt.Where matchNodes
-                |> Result.bind (fun (sourceOverrides, rewrite, _) ->
+                |> Result.bind (fun { Overrides = sourceOverrides; Rewrite = rewrite } ->
                     let catalogs, rewriteCondition =
                         match split with
                         | Some split when not viewSources.Conditions.IsEmpty ->
@@ -39906,7 +39901,7 @@ let rec private executeAsWithViewSources
         let prepared =
             validateJoinedDeleteTargets store registry dbName deleteStmt
             |> Result.bind (fun () -> fullTextMutationSources (fun _ -> store) registry dbName from joins deleteStmt.Where matchNodes)
-            |> Result.bind (fun (sourceOverrides, rewrite, viewScores) ->
+            |> Result.bind (fun { Overrides = sourceOverrides; Rewrite = rewrite; ViewScores = viewScores } ->
                 let viewSources = prepareDeleteViewSources store registry dbName deleteStmt viewScores
                 let sources = Map.fold (fun sources name source -> Map.add name source sources) sourceOverrides viewSources
                 let rewritten =
