@@ -1424,11 +1424,16 @@ let tests =
                         Expect.equal affected 1 "only the row with no dangling FK counted"
                     | Error e -> failtestf "expected Ok, got %A" e
 
-                testCase "insertRowsIgnore returns lastInsertId 0 when every row is skipped"
+                testCase "insertRowsIgnore fills an omitted name and returns no id for a duplicate"
                 <| fun _ ->
                     let store = withUsersTable ()
 
                     match insertRowsIgnore store defaultDatabase "users" (Some [ "id"; "age" ]) [ [ VInt 1L; VInt 30L ] ] with
+                    | Ok { Affected = 1; InsertedRows = [ row ] } ->
+                        Expect.equal row [| VInt 1L; VString ""; VInt 30L |] "the omitted name takes its implicit default"
+                    | other -> failtestf "expected an inserted row, got %A" other
+
+                    match insertRowsIgnore store defaultDatabase "users" None [ [ VInt 1L; VString "bob"; VInt 35L ] ] with
                     | Ok { LastInsertId = lastId; Affected = affected } ->
                         Expect.equal lastId 0L "nothing was assigned"
                         Expect.equal affected 0 "nothing was inserted"
