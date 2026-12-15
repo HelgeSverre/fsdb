@@ -32,6 +32,131 @@ let private runConcurrentInserts store writerCount insertSql =
     Expect.isTrue (completed.Wait(TimeSpan.FromSeconds 10.)) "every writer completes"
     inserts |> Array.map _.Result
 
+let private globalReadLockTests =
+    let run session sql expected =
+        let next, result = handle session sql
+        Expect.equal result expected sql
+        next
+
+    let command session sql = run session sql (Affected 0UL)
+    let update = "UPDATE gate SET n=n+1 WHERE id=1"
+    let read = "SELECT n FROM gate WHERE id=1"
+    let value n = ResultSet([ "n" ], [ [ Some n ] ])
+
+    let setup () =
+        let store = Fsdb.Storage.create ()
+        let holder = command (create 1 store) "CREATE TABLE gate(id INT PRIMARY KEY,n INT)"
+        run holder "INSERT INTO gate VALUES(1,10)" (Affected 1UL) |> ignore
+        let writer = command (create 2 store) "SET SESSION lock_wait_timeout=3"
+        holder, writer, create 3 store
+
+    let underReadLock holder body =
+        let holder = command holder "FLUSH TABLES WITH READ LOCK"
+        try body holder
+        finally command holder "UNLOCK TABLES" |> ignore
+
+    let afterUnlock holder writer observer sql =
+        let pending =
+            underReadLock holder (fun _ ->
+                let pending = Threading.Tasks.Task.Run(fun () -> handle writer sql)
+                Expect.isFalse (pending.Wait(TimeSpan.FromMilliseconds 120.)) sql
+                run observer read (value "10") |> ignore
+                pending)
+        let next, result = pending.GetAwaiter().GetResult()
+        Expect.equal result (Affected 0UL) sql
+        next
+
+    let timeout = Err(1205, "Lock wait timeout exceeded; try restarting transaction")
+
+    testList "global read lock" [
+        testCase "a global reader cannot enter during publication and a failed publisher releases access" <| fun _ ->
+            let store = Fsdb.Storage.create ()
+            let flush () = Fsdb.TableLocks.acquireGlobalRead TimeSpan.Zero store 1
+            let publish () =
+                Expect.equal (flush ()) (Error(1205, "Lock wait timeout exceeded; try restarting transaction")) "busy"
+                invalidOp "publication failed"
+            Expect.throwsT<InvalidOperationException>
+                (fun () -> Fsdb.TableLocks.withCommitAccess TimeSpan.Zero store 2 publish |> ignore)
+                "the failure propagates"
+            Expect.equal (flush ()) (Ok ()) "the commit reservation is released"
+            Fsdb.TableLocks.releaseGlobalRead store 1
+
+        testCase "explicit and implicit commits keep changes private until unlock" <| fun _ ->
+            for ending in [ "COMMIT"; "COMMIT AND CHAIN"; "BEGIN"; "SET autocommit=1"; "CREATE TABLE created(id INT)" ] do
+                let holder, writer, observer = setup ()
+                let writer = command writer (if ending = "SET autocommit=1" then "SET autocommit=0" else "BEGIN")
+                let writer = run writer update (Affected 1UL)
+                let next = afterUnlock holder writer observer ending
+                Expect.equal next.Tx.IsSome (ending = "BEGIN" || ending = "COMMIT AND CHAIN") ending
+                run observer read (value "11") |> ignore
+
+        testCase "rollback, read-only, unchanged and temporary work can finish under the lock" <| fun _ ->
+            let holder, writer, observer = setup ()
+            let writer = command writer "CREATE TEMPORARY TABLE tmp(n INT)"
+            let writer = command writer "SET SESSION lock_wait_timeout=1"
+            for sql, result, finish in
+                [ update, Affected 1UL, "ROLLBACK"
+                  read + " FOR UPDATE", value "10", "COMMIT"
+                  "UPDATE gate SET n=n WHERE id=1", Affected 0UL, "COMMIT"
+                  "INSERT INTO gate SELECT * FROM gate WHERE 0", Affected 0UL, "COMMIT"
+                  "INSERT INTO tmp VALUES(2)", Affected 1UL, "COMMIT" ] do
+                let active = run (command writer "BEGIN") sql result
+                underReadLock holder (fun _ -> command active finish |> ignore)
+                run observer read (value "10") |> ignore
+
+        testCase "commit waits after a duplicate insert or a rollback to an active engine savepoint" <| fun _ ->
+            for duplicate in [ true; false ] do
+                let holder, writer, observer = setup ()
+                let writer = command writer "BEGIN"
+                let writer =
+                    if duplicate then command writer "INSERT IGNORE INTO gate VALUES(1,20)"
+                    else
+                        let writer = run writer read (value "10")
+                        let writer = command writer "SAVEPOINT s"
+                        let writer = run writer update (Affected 1UL)
+                        command writer "ROLLBACK TO s"
+                afterUnlock holder writer observer "COMMIT" |> ignore
+                run observer read (value "10") |> ignore
+
+        testCase "commit timeout rolls back the transaction and frees its locks" <| fun _ ->
+            let holder, writer, observer = setup ()
+            let writer = command writer "SET SESSION lock_wait_timeout=1"
+            let writer = run (command writer "BEGIN") update (Affected 1UL)
+            let ended = underReadLock holder (fun _ -> run writer "COMMIT AND CHAIN" timeout)
+            Expect.isNone ended.Tx "a failed commit discards its changes and does not chain"
+            run observer update (Affected 1UL) |> ignore
+            run ended read (value "11") |> ignore
+
+        testCase "XA prepare, one-phase commit and detached completion wait for unlock" <| fun _ ->
+            for sql in [ "XA PREPARE 'g'"; "XA COMMIT 'g' ONE PHASE"; "XA COMMIT 'g'"; "XA ROLLBACK 'g'" ] do
+                let holder, writer, observer = setup ()
+                let writer = run (command writer "XA START 'g'") update (Affected 1UL)
+                let writer = command writer "XA END 'g'"
+                let writer =
+                    if sql = "XA COMMIT 'g'" || sql = "XA ROLLBACK 'g'" then command writer "XA PREPARE 'g'"
+                    else writer
+                let ended = afterUnlock holder writer observer sql
+                if sql = "XA PREPARE 'g'" then command ended "XA COMMIT 'g'" |> ignore
+                run observer read (value (if sql = "XA ROLLBACK 'g'" then "10" else "11")) |> ignore
+
+        testCase "XA timeout distinguishes a local branch from a prepared one" <| fun _ ->
+            for sql, secondCode in [ "XA PREPARE 'g'", 1402; "XA ROLLBACK 'g'", 1401; "XA COMMIT 'g'", 3197 ] do
+                let holder, writer, observer = setup ()
+                let writer = command writer "SET SESSION lock_wait_timeout=1"
+                let writer = run (command writer "XA START 'g'") update (Affected 1UL)
+                let writer = command writer "XA END 'g'"
+                let writer = if secondCode = 3197 then command writer "XA PREPARE 'g'" else writer
+                let next = underReadLock holder (fun _ -> run writer sql timeout)
+                Expect.equal (next.Diagnostics |> List.map _.Code) [ 1205; secondCode ] sql
+                run observer read (value "10") |> ignore
+                match secondCode with
+                | 3197 ->
+                    command observer "XA COMMIT 'g'" |> ignore
+                    run observer read (value "11") |> ignore
+                | 1401 -> command next "XA ROLLBACK 'g'" |> ignore
+                | _ -> run next "XA ROLLBACK 'g'" (Err(1397, "XAER_NOTA: Unknown XID")) |> ignore
+    ]
+
 let tests =
     testList
         "Transactions"
@@ -1536,6 +1661,8 @@ let tests =
                   let acquired, result = pending.GetAwaiter().GetResult()
                   Fsdb.QueryHandler.closeSession acquired
                   Expect.equal result (Affected 0UL) "the writer acquired the table lock"
+
+          globalReadLockTests
 
           testCase "an explicit writer waiting for a global read lock leaves the table readable"
           <| fun _ ->

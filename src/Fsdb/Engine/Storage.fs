@@ -514,6 +514,8 @@ type TransactionLockContext =
       LockClaims: Collections.Generic.HashSet<TransactionLockClaim>
       RowWrites: TransactionRowWrites
       mutable RollbackWork: int64
+      // An enlisted writer still needs commit access after ROLLBACK TO.
+      mutable HasPermanentWrite: bool
       mutable DeadlockVictim: bool
       mutable DynamicWriteRebase: DynamicWriteRebase option }
 
@@ -818,21 +820,31 @@ let internal isTemporaryTable (store: Store) (database: string) table =
     not store.TableShadows.IsEmpty
     && store.TableShadows.ContainsKey(database.ToLowerInvariant(), normalizeTableName table)
 
-let rec private eventRollbackWork = function
+let internal registerTransactionWrite (store: Store) database table =
+    match store.TransactionLocks with
+    | Some context when not context.HasPermanentWrite && not (isTemporaryTable store database table) ->
+        context.HasPermanentWrite <- true
+    | _ -> ()
+
+let private recordRowWork store database table count =
+    if count > 0 then registerTransactionWrite store database table
+    int64 count
+
+let rec private recordEventWork store = function
     | WithDdlAllowInvalidDates(_, event)
     | WithFullTextWordLengths(_, event)
     | WithNgramTokenSize(_, event)
     | WithStopwordFiltering(_, event)
     | WithFullTextStopwordSettings(_, event)
-    | WithFullTextStopwords(_, _, _, event) -> eventRollbackWork event
-    | RowsInserted(_, _, rows)
-    | RowsDeleted(_, _, rows) -> int64 rows.Length
-    | RowsDeletedById(_, _, rows) -> int64 rows.Length
-    | RowsUpdated(_, _, changes) -> int64 changes.Length
-    | RowsUpdatedById(_, _, changes) -> int64 changes.Length
+    | WithFullTextStopwords(_, _, _, event) -> recordEventWork store event
+    | RowsInserted(database, table, rows)
+    | RowsDeleted(database, table, rows) -> recordRowWork store database table rows.Length
+    | RowsDeletedById(database, table, rows) -> recordRowWork store database table rows.Length
+    | RowsUpdated(database, table, changes) -> recordRowWork store database table changes.Length
+    | RowsUpdatedById(database, table, changes) -> recordRowWork store database table changes.Length
     | TransactionCommitted events
     | XaPrepared(_, _, _, events)
-    | XaCommitted(_, events) -> events |> List.sumBy eventRollbackWork
+    | XaCommitted(_, events) -> events |> List.sumBy (recordEventWork store)
     | AutoIncrementAdvanced _
     | TableStatisticsRefreshed _
     | FullTextPostingsFlushed _
@@ -841,10 +853,10 @@ let rec private eventRollbackWork = function
     | SchemaChangedAt _
     | XaRolledBack _ -> 0L
 
-let private recordRollbackWork (store: Store) events =
+let private recordTransactionWork (store: Store) events =
     match store.TransactionLocks with
     | Some context ->
-        let work = events |> List.sumBy eventRollbackWork
+        let work = events |> List.sumBy (recordEventWork store)
 
         if work <> 0L then
             Threading.Interlocked.Add(&context.RollbackWork, work) |> ignore
@@ -971,7 +983,7 @@ let private prepareEvents (store: Store) (events: CommitEvent list) : unit -> un
             | SchemaChanged _ | SchemaChangedAt _ ->
                 WithDdlAllowInvalidDates(store.ExecutionSettings.SqlMode.AllowInvalidDates, captured)
             | _ -> captured)
-    recordRollbackWork store events
+    recordTransactionWork store events
 
     match events, store.PendingEvents with
     | [], _ -> ignore
@@ -1063,6 +1075,7 @@ let private createTransactionLockContext owner =
       LockClaims = Collections.Generic.HashSet<TransactionLockClaim>()
       RowWrites = lazy (Dictionary())
       RollbackWork = 0L
+      HasPermanentWrite = false
       DeadlockVictim = false
       DynamicWriteRebase = None }
 
@@ -1240,6 +1253,7 @@ let withTransactionLockCheckpoint (store: Store) (body: unit -> 'a) : 'a =
     | None -> body ()
     | Some context ->
         let rollbackWork = Threading.Interlocked.Read(&context.RollbackWork)
+        let hadPermanentWrite = context.HasPermanentWrite
         let held = lock context.HeldStripes (fun () -> context.HeldStripes |> Seq.toArray)
         let lockClaims = lock context.LockClaims (fun () -> context.LockClaims |> Set.ofSeq)
         let modes = Dictionary<RowLockStripe, bool * bool>(HashIdentity.Reference)
@@ -1255,6 +1269,7 @@ let withTransactionLockCheckpoint (store: Store) (body: unit -> 'a) : 'a =
             body ()
         with _ ->
             Threading.Interlocked.Exchange(&context.RollbackWork, rollbackWork) |> ignore
+            context.HasPermanentWrite <- hadPermanentWrite
             lock context.LockClaims (fun () ->
                 context.LockClaims.RemoveWhere(fun claim -> not (Set.contains claim lockClaims))
                 |> ignore)

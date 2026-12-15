@@ -61,7 +61,8 @@ type private Manager =
       PreparedTables: Dictionary<Xa.Xid, Map<string, AccessMode>>
       MetadataWaits: Dictionary<int64, MetadataWait>
       GlobalReaders: HashSet<int>
-      WaitingGlobalReaders: HashSet<int> }
+      WaitingGlobalReaders: HashSet<int>
+      mutable ActiveCommits: int }
 
 let private managers =
     ConditionalWeakTable<ConcurrentDictionary<string, Database ref>, Manager>()
@@ -77,7 +78,8 @@ let private managerFor (store: Store) =
               PreparedTables = Dictionary()
               MetadataWaits = Dictionary()
               GlobalReaders = HashSet()
-              WaitingGlobalReaders = HashSet() }
+              WaitingGlobalReaders = HashSet()
+              ActiveCommits = 0 }
     )
 
 let private normalize (value: string) = value.ToLowerInvariant()
@@ -320,6 +322,9 @@ let private statementBlockers owner mode (state: TableState) =
 let private waitForStatement policy timeout metadataTimeout owner (manager: Manager) physical =
     let blockers () =
         seq {
+            if not (globalWriteAvailable policy manager) && containsWrite physical then
+                yield! manager.GlobalReaders |> Seq.map int64
+                yield! manager.WaitingGlobalReaders |> Seq.map int64
             for KeyValue(key, mode) in physical do
                 match manager.Tables.TryGetValue key with
                 | true, state -> yield! statementBlockers owner mode state |> Seq.map int64
@@ -475,11 +480,31 @@ let holdsExplicit store owner =
     lock manager.SyncRoot (fun () -> manager.Explicit.ContainsKey owner)
 
 let private globalReadAvailable (manager: Manager) =
-    manager.Tables.Values
-    |> Seq.forall (fun state ->
-        state.ExplicitWriter.IsNone
-        && hasNoOwners state.StatementWriters
-        && not (state.WaitingExplicit |> Seq.exists (snd >> writesRows)))
+    manager.ActiveCommits = 0
+    && (manager.Tables.Values
+        |> Seq.forall (fun state ->
+            state.ExplicitWriter.IsNone
+            && hasNoOwners state.StatementWriters
+            && not (state.WaitingExplicit |> Seq.exists (snd >> writesRows))))
+
+// A pending FLUSH stops new writers, but an existing writer may need another
+// transaction to commit before it can finish. Only a granted lock stops commits.
+let internal withCommitAccess timeout store owner publish =
+    let manager = managerFor store
+    let enter () =
+        if waitUntil timeout manager.SyncRoot (fun () -> hasNoOtherOwner owner manager.GlobalReaders) then
+            manager.ActiveCommits <- manager.ActiveCommits + 1
+            true
+        else false
+
+    if not (lock manager.SyncRoot enter) then Error(metadataWaitError TimedOut)
+    else
+        try Ok(publish ())
+        finally
+            lock manager.SyncRoot (fun () ->
+                manager.ActiveCommits <- manager.ActiveCommits - 1
+                if manager.ActiveCommits = 0 && manager.WaitingGlobalReaders.Count > 0 then
+                    Monitor.PulseAll manager.SyncRoot)
 
 let acquireGlobalRead timeout store owner =
     let manager = managerFor store

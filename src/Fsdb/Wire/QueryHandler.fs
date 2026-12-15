@@ -2599,6 +2599,12 @@ let private publishTransaction (publishFlat: bool) validateSerializable (session
 let private endLocalTransaction (session: Session) =
     Session.endTransactionTracking { session with Tx = None; Cursors = Map.empty }
 
+let private withCommitAccess (session: Session) publish =
+    TableLocks.withCommitAccess (metadataLockWaitTimeout session) session.Store session.ConnectionId publish
+
+let private requiresCommitLock (tx: Transaction) =
+    tx.Snapshot.TransactionLocks |> Option.exists _.HasPermanentWrite
+
 /// Commits the open transaction by publishing its private catalog. Ordinary
 /// isolation levels merge disjoint row changes; SERIALIZABLE validates the
 /// transaction's read snapshot before publication. No open transaction is a
@@ -2612,9 +2618,16 @@ let private commitSessionWithValidation (publishFlat: bool) validateSerializable
         endLocalTransaction session
     | None -> { session with Cursors = Map.empty }
 
-let private commitSessionWith publishFlat session = commitSessionWithValidation publishFlat true session
-
-let private commitSession (session: Session) : Session = commitSessionWith false session
+// Autocommit publishes inside the statement's existing write access. An
+// explicit or implicit transaction boundary must reacquire commit access.
+let private commitSession (session: Session) =
+    let commit () = commitSessionWithValidation false true session
+    match session.Tx with
+    | Some tx when requiresCommitLock tx ->
+        match withCommitAccess session commit with
+        | Ok ended -> ended
+        | Error(code, message) -> raise (Functions.SqlError(code, message))
+    | _ -> commit ()
 
 let private restoreTemporaryRows (before: Catalog) (checkpoint: Catalog) (current: Catalog) =
     before
@@ -2751,6 +2764,23 @@ let private endXa xid session =
     | Some(_, state) -> session, xaRmFail (xaStateName state)
     | None -> session, xaRmFail "NON-EXISTING"
 
+type private XaTimeout =
+    | RollbackBranch
+    | KeepIdle
+    | KeepPrepared
+
+let private withXaCommitAccess session onTimeout publish =
+    match withCommitAccess session publish with
+    | Ok result -> result
+    | Error(code, message) ->
+        let next, detail, reason =
+            match onTimeout with
+            | RollbackBranch -> rollbackSession session, 1402, "XA_RBROLLBACK: Transaction branch was rolled back"
+            | KeepIdle -> session, 1401, "XAER_RMERR: Fatal error occurred in the transaction branch - check your data for consistency"
+            | KeepPrepared -> session, 3197, "The resource manager is not able to commit the transaction branch at this time. Please retry later."
+        Diagnostics.afterError (fun () -> Diagnostics.error detail reason)
+        next, Err(code, message)
+
 let private prepareXa xid session =
     match session.Tx, xaAssociation session with
     | _, Some(_, Active) -> session, xaRmFail "ACTIVE"
@@ -2763,69 +2793,71 @@ let private prepareXa xid session =
                 let catalog, snapshot = Storage.beginTransactionSnapshotWithBase session.Store
                 catalog, Storage.carryTransactionLocks transaction.Snapshot snapshot
 
-        let prepared =
+        withXaCommitAccess session RollbackBranch (fun () ->
             // Completion from another connection must see the metadata handoff.
-            lock session.Store.PreparedXas (fun () ->
-                if Storage.prepareXa session.Store xid validateWholeSnapshot baseCatalog snapshot then
-                    TableLocks.detachTransactionAccess session.Store session.ConnectionId xid
-                    true
-                else
-                    false)
+            let prepared =
+                lock session.Store.PreparedXas (fun () ->
+                    if Storage.prepareXa session.Store xid validateWholeSnapshot baseCatalog snapshot then
+                        TableLocks.detachTransactionAccess session.Store session.ConnectionId xid
+                        true
+                    else false)
 
-        if prepared then
-            removeXaAssociation session xid
-            removeTransactionView session
-            endLocalTransaction session, Affected 0UL
-        else
-            session, Err(1440, "XAER_DUPID: The XID already exists")
+            if prepared then
+                removeXaAssociation session xid
+                removeTransactionView session
+                endLocalTransaction session, Affected 0UL
+            else
+                session, Err(1440, "XAER_DUPID: The XID already exists"))
     | _, Some(_, Idle) -> session, xaUnknown
     | _ -> session, xaRmFail "NON-EXISTING"
 
 let private completePreparedXa commit xid session =
-    match session.Tx with
-    | Some _ -> session, xaRmFail "NON-EXISTING"
-    | None ->
-        lock session.Store.PreparedXas (fun () ->
-            if commit then
-                if Storage.commitPreparedXaWithTimeout (lockWaitTimeout session) session.Store xid then
+    let branches = session.Store.PreparedXas
+    let complete () =
+        if commit then
+            if Storage.commitPreparedXaWithTimeout (lockWaitTimeout session) session.Store xid then
+                TableLocks.releasePreparedAccess session.Store xid
+                session, Affected 0UL
+            else session, xaUnknown
+        else
+            match Storage.rollbackPreparedXa session.Store xid with
+            | Some prepared ->
+                try
+                    Storage.bumpAutoIncrementsIntoChanged session.Store prepared.BaseCatalog prepared.Catalog
+                finally
                     TableLocks.releasePreparedAccess session.Store xid
-                    session, Affected 0UL
-                else
-                    session, xaUnknown
-            else
-                match Storage.rollbackPreparedXa session.Store xid with
-                | Some prepared ->
-                    try
-                        Storage.bumpAutoIncrementsIntoChanged session.Store prepared.BaseCatalog prepared.Catalog
-                    finally
-                        TableLocks.releasePreparedAccess session.Store xid
-                    session, Affected 0UL
-                | None -> session, xaUnknown)
+                session, Affected 0UL
+            | None -> session, xaUnknown
+
+    match session.Tx, branches.TryGetValue xid with
+    | Some _, _ -> session, xaRmFail "NON-EXISTING"
+    | None, (false, _) -> session, xaUnknown
+    | None, (true, branch) ->
+        // Do not hold the XA registry while waiting. A concurrent completion
+        // can retire the branch and reuse its XID before the lock is granted.
+        withXaCommitAccess session KeepPrepared (fun () ->
+            lock branches (fun () ->
+                match branches.TryGetValue xid with
+                | true, current when obj.ReferenceEquals(branch, current) -> complete ()
+                | _ -> session, xaUnknown))
 
 let private commitXa xid onePhase session =
     match session.Tx, xaAssociation session with
     | Some transaction, Some(current, Idle) when current = xid && onePhase ->
-        publishTransaction false true session transaction
-        TableLocks.releaseTransactionAccess session.Store session.ConnectionId
-        removeXaAssociation session xid
-        removeTransactionView session
-        endLocalTransaction session, Affected 0UL
+        let commit () =
+            let ended = commitSessionWithValidation false true session
+            removeXaAssociation session xid
+            ended, Affected 0UL
+        if requiresCommitLock transaction then withXaCommitAccess session RollbackBranch commit
+        else commit ()
     | _, Some(_, state) -> session, xaRmFail (xaStateName state)
     | _ -> completePreparedXa true xid session
 
 let private rollbackXa xid session =
-    match session.Tx, xaAssociation session with
-    | Some transaction, Some(current, Idle) when current = xid ->
-        removeXaAssociation session xid
-
-        if transaction.Seeded then
-            Storage.bumpAutoIncrementsIntoChanged session.Store transaction.BaseCatalog transaction.Snapshot.Catalog
-
-        Storage.releaseTransactionLocks transaction.Snapshot
-        TableLocks.releaseTransactionAccess session.Store session.ConnectionId
-        removeTransactionView session
-        endLocalTransaction session, Affected 0UL
-    | _, Some(_, state) -> session, xaRmFail (xaStateName state)
+    match xaAssociation session with
+    | Some(current, Idle) when current = xid ->
+        withXaCommitAccess session KeepIdle (fun () -> rollbackSession session, Affected 0UL)
+    | Some(_, state) -> session, xaRmFail (xaStateName state)
     | _ -> completePreparedXa false xid session
 
 let private recoverXa convertXid session =
@@ -4183,7 +4215,7 @@ let private executeWithTemporaryStatementAccess session accesses execute =
 
 let private executeWithGlobalWriteAccess session execute =
     TableLocks.withGlobalWriteAccess
-        (lockWaitTimeout session)
+        (metadataLockWaitTimeout session)
         session.Store
         session.ConnectionId
         execute
@@ -4810,7 +4842,7 @@ let private executeTemporaryStatement (action: TemporaryAction option) dbName (s
             if publish then
                 match terminalErrorInfo result with
                 | Some _ -> rollbackSession executed, result
-                | None -> commitSessionWith true executed, result
+                | None -> commitSessionWithValidation true true executed, result
             else
                 syncTransactionView executed, result
         with _ ->
@@ -5562,7 +5594,7 @@ let private acquireFlushTableLocks session sql =
 let private acquireGlobalFlushReadLock session =
     match
         TableLocks.acquireGlobalRead
-            (lockWaitTimeout session)
+            (metadataLockWaitTimeout session)
             session.Store
             session.ConnectionId
     with

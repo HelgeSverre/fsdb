@@ -1592,6 +1592,63 @@ def check(port, mysql):
             expect("explicit writer acquires after deadlock", pending.result(5), 0)
         execute(lock, "UNLOCK TABLES")
 
+    with fixture(port, schema, mysql) as (_, admin, writer, holder, reader):
+        execute(admin, "INSERT INTO gate VALUES (3,7)")
+        read = "SELECT n FROM parent WHERE id=3"
+        execute(writer, "SET SESSION lock_wait_timeout=3")
+        with ThreadPoolExecutor(1) as pool:
+            for end in ("COMMIT", "BEGIN", "SET autocommit=1"):
+                execute(
+                    writer, "SET autocommit=0" if end.startswith("SET") else "BEGIN"
+                )
+                execute(writer, update)
+                execute(holder, "FLUSH TABLES WITH READ LOCK")
+                try:
+                    pending = pending_statement(pool, writer, end)
+                    expect(f"{end} waits for global unlock", blocked(pending), True)
+                    expect(f"{end} retains private rows", scalar(reader, read), 10)
+                finally:
+                    execute(holder, "UNLOCK TABLES")
+                expect(f"{end} resumes", pending.result(5), 0)
+                expect(f"{end} publishes once", scalar(reader, read), 20)
+                execute(writer, "ROLLBACK")
+                execute(admin, "UPDATE parent SET n=10 WHERE id=3")
+
+        execute(writer, "SET SESSION lock_wait_timeout=1")
+        execute(writer, "BEGIN")
+        execute(writer, update)
+        execute(holder, "FLUSH TABLES WITH READ LOCK")
+        try:
+            expect("global commit times out", outcome(writer, "COMMIT"), TIMEOUT)
+            expect("timed-out writer sees the old value", scalar(writer, read), 10)
+        finally:
+            execute(holder, "UNLOCK TABLES")
+        execute(writer, "COMMIT")
+        expect("retry cannot publish discarded rows", scalar(reader, read), 10)
+
+        xid = uuid4().hex
+        execute(writer, f"XA START '{xid}'")
+        execute(writer, update)
+        execute(writer, f"XA END '{xid}'")
+        execute(writer, f"XA PREPARE '{xid}'")
+        try:
+            execute(holder, "FLUSH TABLES WITH READ LOCK")
+            try:
+                expect(
+                    "detached commit waits",
+                    outcome(writer, f"XA COMMIT '{xid}'"),
+                    TIMEOUT,
+                )
+                expect("prepared rows stay private", scalar(reader, read), 10)
+            finally:
+                execute(holder, "UNLOCK TABLES")
+            expect(
+                "another session can retry", outcome(reader, f"XA COMMIT '{xid}'"), 0
+            )
+            expect("retry publishes the prepared rows", scalar(admin, read), 20)
+        finally:
+            outcome(writer, f"XA ROLLBACK '{xid}'")
+
     with fixture(port, schema, mysql, failure_setup) as (_, _, holder, lock, late):
         for connection in (holder, late):
             execute(connection, "SET SESSION lock_wait_timeout=1")

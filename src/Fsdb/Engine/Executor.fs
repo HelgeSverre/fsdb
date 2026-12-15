@@ -36298,8 +36298,13 @@ let rec private executeAsWithViewSources
     /// body succeeded. A body error discards the snapshot, so the
     /// originating rows roll back with it (probed MySQL semantics) and the
     /// OK-packet ids don't advance. Trigger-free inserts write directly.
-    let finishInsert (db: string) (table: string) (doInsert: Store -> Result<InsertOutcome, StorageError>) : (int64 * int64) * QueryResult =
+    let finishInsert (db: string) (table: string) inputRows (doInsert: Store -> Result<InsertOutcome, StorageError>) : (int64 * int64) * QueryResult =
         let ok (outcome: InsertOutcome) =
+            // IGNORE and unchanged upserts reach the engine even with no
+            // row event. An empty INSERT SELECT never attempts a write.
+            if not (List.isEmpty inputRows) then
+                Storage.registerTransactionWrite insertStore db table
+
             outcome.IgnoredErrors
             |> List.iter (fun error ->
                 let code, message = toMySqlError error
@@ -36390,7 +36395,7 @@ let rec private executeAsWithViewSources
                     |> Option.filter (fun index -> not (isSelfAssignment true table tableColumns.[index].Name expression)))
                 |> Set.ofList
 
-            finishInsert db table (fun s ->
+            finishInsert db table rowsValues (fun s ->
                 let prepare omitted candidate =
                     evaluateFunctionalDefaults s db table tableColumns omitted candidate
                     |> Result.bind (computeGeneratedRow s registry db table tableColumns)
@@ -36454,7 +36459,7 @@ let rec private executeAsWithViewSources
         match hasTriggers, scan insertStore db table with
         | _, Error error -> ids, storageErr error
         | false, Ok(tableColumns, _) ->
-            finishInsert db table (fun targetStore ->
+            finishInsert db table rowsValues (fun targetStore ->
                 replaceRowsWithOrdinal
                     targetStore
                     db
@@ -38493,7 +38498,7 @@ let rec private executeAsWithViewSources
                     if load.Replace then
                         replaceEvaluatedWith db table cols rowsValues assignedIndices prepareFor finishFor
                     else
-                        finishInsert db table (fun targetStore ->
+                        finishInsert db table rowsValues (fun targetStore ->
                             match scan targetStore db table with
                             | Error error -> Error error
                             | Ok(currentColumns, _) ->
@@ -38543,7 +38548,7 @@ let rec private executeAsWithViewSources
                 let cols = if columns.IsEmpty then None else Some columns
 
                 if onDuplicateUpdate.IsEmpty then
-                    finishInsert db table (fun s ->
+                    finishInsert db table rowsValues (fun s ->
                         match scan s db table with
                         | Error error -> Error error
                         | Ok(tableColumns, _) ->
@@ -38621,7 +38626,7 @@ let rec private executeAsWithViewSources
                     let cols = if columns.IsEmpty then None else Some columns
 
                     if onDuplicateUpdate.IsEmpty then
-                        finishInsert db table (fun s ->
+                        finishInsert db table rowsValues (fun s ->
                             match scan s db table with
                             | Error error -> Error error
                             | Ok(currentColumns, _) ->
