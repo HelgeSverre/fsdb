@@ -244,7 +244,10 @@ zero even when the geometries are disjoint. A point on the edge of a
 hole touches the polygon and has `ST_Within = 0`. At very small offsets
 from an edge, [a line can intersect without touching, crossing or lying
 within the polygon](../torture/findings/2026-12-16-geographic-ring-position.md#a-line-beside-a-hole).
-Near a hole or a segment endpoint,
+For a line very close to a north–south edge, [reversing the line can
+change the result](../torture/findings/2026-12-16-geographic-meridian-turns.md).
+Fsdb can still differ from MySQL when the line extends past both ends
+of that edge. Near a hole or a segment endpoint,
 [MySQL results can vary by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
 
 For geographic predicates, [point-only collections](../torture/findings/2026-12-16-geographic-point-predicates.md)

@@ -90,6 +90,10 @@ On macOS those counts were 2,568 and 154. All three platforms ended with
 
 ## Remaining differences
 
+Both examples below describe `cd1cac94`. The
+[meridian turn follow-up](2026-12-16-geographic-meridian-turns.md)
+resolves them and lists the remaining cases.
+
 * In the second query, use `LINESTRING(2 0.499999999999999,3.5 0.499999999999999)`.
   MySQL gives `1, 0, 0, 0`. Fsdb changed from `0, 0, 0, 0` to `1, 1, 0, 0`.
   The intersection now agrees but the extra touch remains a regression.

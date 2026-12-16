@@ -632,11 +632,12 @@ describe intermediate revisions. The [polar ring controls](torture/findings/2026
 and [geographic strategy comparison](torture/findings/2026-10-14-geographic-edge-topology-audit.md#geographic-strategy-follow-up)
 show why a rounded distance of zero cannot decide intersection.
 
-The [ring contact follow-up](torture/findings/2026-12-16-geographic-ring-position.md)
-reduced differences in the 2,808 directed line/polygon relations from
-23 to 19 on each Linux architecture and from 26 to 22 on macOS. All
-1,080 point cases agreed. Very close meridians still produce extra
-touches and missed turns. The [earlier 13,784 distance comparisons](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences)
+The [meridian turn comparison](torture/findings/2026-12-16-geographic-meridian-turns.md)
+matches the 2,808 directed line/polygon cases and 1,080 point cases in
+the [ring sample](torture/findings/2026-12-16-geographic-ring-position.md)
+on Linux and macOS ARM64. Lines that extend past both ends of a nearby
+edge can still report an extra touch or the wrong crossing. The
+[earlier 13,784 distance comparisons](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences)
 found one macOS difference of at least a centimetre. Both Linux runs
 agreed within that tolerance.
 
@@ -3858,8 +3859,10 @@ implementation effort:
    exactly following a [geographic polygon hole edge](torture/findings/2026-10-14-geographic-hole-edge-touch.md)
    now reports boundary contact. The [offset recheck](torture/findings/2026-12-16-geographic-ring-position.md#a-line-beside-a-hole)
    matches the original seven meridians beside a hole, including
-   intersection without touching, crossing or containment. The wider
-   corner sample still has [predicate differences](torture/findings/2026-12-16-geographic-ring-position.md#remaining-differences).
+   intersection without touching, crossing or containment. Directed
+   turns cover a single segment beside a continuous chain of meridian
+   edges. [Lines extending past both ends](torture/findings/2026-12-16-geographic-meridian-turns.md#remaining-differences)
+   still differ in some cases.
    The [point-distance decomposition](torture/findings/2026-10-14-geographic-edge-topology-audit.md#point-distance-decomposition-2026-11-04)
    traced the original 34 near-hole differences to the standalone hole line.
    [Endpoint ordering](torture/findings/2026-11-04-geographic-cross-track-trial.md#meridian-endpoint-ordering-follow-up),
