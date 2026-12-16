@@ -251,17 +251,19 @@ let private outerViewWaits =
     let race definition isolation hold =
         runContended (TestSupport.Sql.joinedKeyFixture definition) isolation (hold, 1UL) "COMMIT"
 
-    let composite definition =
+    let compositeWith tenantType definition =
         let session =
             TestSupport.Sql.sessionWith
-                [ "CREATE TABLE a(tenant INT,id INT,x INT,PRIMARY KEY(tenant,id))"
-                  "CREATE TABLE b(tenant INT,id INT,y INT,PRIMARY KEY(id,tenant))"
-                  "CREATE TABLE steps(tenant INT,id INT,delta INT,PRIMARY KEY(tenant,id))"
+                [ $"CREATE TABLE a(tenant {tenantType},id INT,x INT,PRIMARY KEY(tenant,id))"
+                  $"CREATE TABLE b(tenant {tenantType},id INT,y INT,PRIMARY KEY(id,tenant))"
+                  $"CREATE TABLE steps(tenant {tenantType},id INT,delta INT,PRIMARY KEY(tenant,id))"
                   "INSERT INTO a VALUES (1,10,10),(1,20,20),(2,10,30),(2,20,40),(3,10,50)"
                   "INSERT INTO b VALUES (1,10,100),(1,20,200),(2,10,300),(2,20,400),(4,10,600)"
                   "INSERT INTO steps VALUES (1,10,1),(1,20,2),(2,10,3),(2,20,4),(3,10,5),(4,10,6)"
                   $"CREATE VIEW pairs AS {definition}" ]
         session.Store
+
+    let composite = compositeWith "INT"
 
     let updatePair column predicate =
         let amount = if column = "x" then "v.x+COALESCE(v.y,10)" else "v.y+COALESCE(v.x,10)"
@@ -295,6 +297,22 @@ let private outerViewWaits =
                         let table = if column = "x" then "a" else "b"
                         Expect.equal (TestSupport.Sql.rows store $"SELECT {column} FROM {table} WHERE tenant=1 AND id=10")
                             [ [ Some expected ] ] sql
+
+        testCase "typed keys propagate through the joining table without locking a different tenant" <| fun _ ->
+            let definition = "SELECT tenant,id,x,y FROM a LEFT JOIN b USING(tenant,id)"
+            for kind, first, second in
+                [ "INT UNSIGNED", "1", "2"
+                  "DECIMAL(8,2)", "1.00", "2.00"
+                  "VARCHAR(6) COLLATE utf8mb4_bin", "'1'", "'2'"
+                  "VARBINARY(6)", "X'31'", "X'32'" ] do
+                for column in [ "x"; "y" ] do
+                    let sql = updatePair column $"s.tenant={first} AND s.id=10"
+                    for tenant, expected in [ second, false; first, true ] do
+                        let hold = $"UPDATE b SET y=y+7 WHERE tenant={tenant} AND id=10"
+                        let store = compositeWith kind definition
+                        let _, waited, result = runContended store "REPEATABLE READ" (hold, 1UL) "COMMIT" sql
+                        Expect.equal waited expected $"{kind}, {hold}, {sql}"
+                        Expect.equal result (Affected 1UL) sql
 
         testCase "a pending composite partner is resolved before assigning either component" <| fun _ ->
             let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"

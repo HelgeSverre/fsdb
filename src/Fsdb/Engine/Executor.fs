@@ -40857,6 +40857,44 @@ let private singleOuterViewJoin (view: UpdatableView) =
     | [ { Kind = RightJoin | NaturalRightJoin } as join ] -> Some(join.Table, first, join)
     | _ -> None
 
+let private isNumericLockKey columnType =
+    Storage.isIntegerKeyType columnType || isDecimalType columnType
+
+let private isPointLockKey = function
+    | TBinary _ | TVarBinary _ | TChar _ | TVarchar _ | TDate -> true
+    | columnType -> isNumericLockKey columnType
+
+let private acceptsLockLiteral columnTypes key expression =
+    match Map.tryFind key columnTypes, expression with
+    | Some(TBinary _ | TVarBinary _), LiteralValue(VBytes _ | VBinaryLiteral _)
+    | Some TDate, LiteralValue(VDate _)
+    | Some(TChar _ | TVarchar _), (Lit(VString _) | ConnectionLiteral(VString _, _)) -> true
+    | Some columnType, LiteralValue value -> isNumericLockKey columnType && isExactJoinNumber value
+    | _ -> false
+
+let private sameLockDomain (columns: Map<_, ColumnDef>) (left, right) =
+    match Map.tryFind (mutationColumnKey left) columns, Map.tryFind (mutationColumnKey right) columns with
+    | Some first, Some second -> isPointLockKey first.Type && compatibleEqualityColumns first second
+    | _ -> false
+
+let private consistentLockBounds (columns: Map<_, ColumnDef>) columnTypes edges predicates =
+    let bounds = joinBounds isPointLockKey (fun _ -> true) columnTypes edges predicates
+
+    // Contradictory equalities must not choose a lock by predicate order.
+    let conflicts =
+        qualifiedLiteralEqualities predicates
+        |> List.exists (fun (owner, column, literal) ->
+            let key = mutationColumnKey (owner, column)
+            match literal, Map.tryFind key bounds with
+            | LiteralValue value, Some bound -> Storage.comparePrimaryRangeValues columns[key].Collation value bound <> 0
+            | _ -> false)
+    if conflicts then Map.empty else bounds
+
+let private outerViewBounds columns columnTypes equalities conditions =
+    let edges = equalities |> List.filter (sameLockDomain columns)
+    let predicates = conditions |> List.filter (isJoinPredicateWith (acceptsLockLiteral columnTypes))
+    consistentLockBounds columns columnTypes edges predicates
+
 type private ViewKeyProbe =
     { Reference: TableRef
       Table: Table
@@ -40877,7 +40915,7 @@ let private tryOuterViewPoint store registry dbName (view: UpdatableView) qualif
                 projection.OutputColumns
                 |> List.choose (fun column ->
                     tryPhysicalProjectionColumn projection column.Name
-                    |> Option.filter (fun stored -> equalsIgnoreCase stored.Name key && isSignedJoinKey stored.Type)
+                    |> Option.filter (fun stored -> equalsIgnoreCase stored.Name key && isPointLockKey stored.Type)
                     |> Option.map (fun stored -> mutationColumnKey (alias, column.Name), stored))
                 |> List.tryExactlyOne
             match FromItem.tryQualifier input with
@@ -41515,7 +41553,7 @@ let private transactionWriteTargetsIn
         // A duplicate alias has no unique visible schema.
         if (qualifiedLiteralEqualities conditions).IsEmpty || (Set.ofList names).Count <> names.Length then Map.empty
         else
-            let projectedTypes (view: UpdatableView) =
+            let projectedColumns (view: UpdatableView) =
                 view.Targets
                 |> Map.toList
                 |> List.groupBy (fun (_, target) -> target.Database, target.Table)
@@ -41527,7 +41565,7 @@ let private transactionWriteTargetsIn
                         |> List.choose (fun (name, target) ->
                             table.Columns
                             |> List.tryFind (fun column -> equalsIgnoreCase column.Name target.Column)
-                            |> Option.map (fun column -> name, column.Type)))
+                            |> Option.map (fun column -> name, column)))
 
             let visibleColumns (source: TableRef) =
                 let database = source.Database |> Option.defaultValue dbName
@@ -41535,27 +41573,28 @@ let private transactionWriteTargetsIn
                     temporaryCatalog
                     |> Option.bind (fun catalog -> InformationSchema.findTable catalog database source.Table |> Result.toOption)
                 match temporaryTable |> Option.orElseWith (fun () -> physicalFastPathTable store dbName source) with
-                | Some table -> table.Columns |> List.map (fun column -> column.Name, column.Type)
+                | Some table -> table.Columns |> List.map (fun column -> column.Name, column)
                 | None ->
                     let resolve = if joins.IsEmpty then tryUpdatableView else tryJoinedUpdateView
                     resolve store database source.Table
-                    |> Option.map projectedTypes
+                    |> Option.map projectedColumns
                     |> Option.defaultValue []
 
-            let columnTypes =
+            let columns =
                 sources
                 |> List.collect (function
                     | FromTable source when not (isCte source) ->
                         let qualifier = tableQualifier source
-                        visibleColumns source |> List.map (fun (name, columnType) -> mutationColumnKey (qualifier, name), columnType)
+                        visibleColumns source |> List.map (fun (name, column) -> mutationColumnKey (qualifier, name), column)
                     | _ -> [])
                 |> Map.ofList
 
+            let columnTypes = columns |> Map.map (fun _ column -> column.Type)
             let equalities = qualifiedColumnEqualities conditions
             if temporaryCatalog.IsSome then
                 joinBounds Storage.isIntegerKeyType isIntegerJoinLiteral columnTypes equalities conditions
             else
-                signedJoinBounds columnTypes equalities conditions
+                outerViewBounds columns columnTypes equalities conditions
 
     let primaryTarget (bounds: Lazy<Map<string * string, Value>>) qualifier reference exposedNames =
         physicalFastPathTable store dbName reference
@@ -42598,9 +42637,16 @@ let internal transactionWriteReadClaims
         let outerLiterals = qualifiedLiteralEqualities outerConditions
 
         let innerJoin = function InnerJoin | StraightJoin -> true | _ -> false
+        let allInner = update.Joins |> List.forall (fun join -> innerJoin join.Kind)
+        let outerPointBounds =
+            lazy (
+                if allInner then
+                    let conditions = outerConditions @ (update.Joins |> List.collect (_.On >> conjuncts))
+                    outerViewBounds outerColumns.Value outerColumnTypes.Value outerJoins conditions
+                else Map.empty)
         let outerSignedBounds =
             lazy (
-                if update.Joins |> List.forall (fun join -> innerJoin join.Kind) then
+                if allInner then
                     signedJoinBounds outerColumnTypes.Value outerJoins (optionalConjuncts update.Where)
                 else Map.empty)
 
@@ -42625,7 +42671,6 @@ let internal transactionWriteReadClaims
 
             match resolvedView with
             | Some view when not view.UpdateJoins.IsEmpty ->
-                let allInner = update.Joins |> List.forall (fun join -> innerJoin join.Kind)
                 let singleLeft = match update.Joins with [ { Kind = LeftJoin } ] -> true | _ -> false
                 let sources =
                     update.Joins
@@ -42641,21 +42686,9 @@ let internal transactionWriteReadClaims
 
                 let readBounds () =
                     let isText = function TChar _ | TVarchar _ -> true | _ -> false
-                    let isNumericKey = function
-                        | TDecimal _ -> true
-                        | columnType -> Storage.isIntegerKeyType columnType
-                    let isKey = function
-                        | TBinary _ | TVarBinary _ | TChar _ | TVarchar _ | TDate -> true
-                        | columnType -> isNumericKey columnType
                     let columnTypes = outerColumnTypes.Value
-                    let comparable edge =
-                        joinEdge isKey columnTypes edge
-                        |> Option.exists (fun (left, right) ->
-                            let first, second = outerColumns.Value.[left], outerColumns.Value.[right]
-                            not (isText first.Type)
-                            || (first.Charset = second.Charset && first.Collation = second.Collation))
                     let comparesAsBinary edge =
-                        joinEdge isKey columnTypes edge
+                        joinEdge isPointLockKey columnTypes edge
                         |> Option.exists (fun (left, right) ->
                             let first, second = outerColumns.Value.[left], outerColumns.Value.[right]
                             if not (allInner && isText first.Type && first.Charset = second.Charset) then false
@@ -42665,22 +42698,15 @@ let internal transactionWriteReadClaims
                                     charsetOfCollation first = charsetOfCollation second
                                     && isBinaryCollation first <> isBinaryCollation second
                                 | _ -> false)
-                    let accepts key expression =
-                        match Map.tryFind key columnTypes, expression with
-                        | Some(TBinary _ | TVarBinary _), LiteralValue(VBytes _ | VBinaryLiteral _)
-                        | Some TDate, LiteralValue(VDate _)
-                        | Some(TChar _ | TVarchar _), (Lit(VString _) | ConnectionLiteral(VString _, _)) -> true
-                        | Some columnType, LiteralValue value -> isNumericKey columnType && isExactJoinNumber value
-                        | _ -> false
                     let conditions = update.Joins |> List.collect (_.On >> conjuncts)
                     let edges = qualifiedColumnEqualities conditions
-                    let exactEdges, mixedEdges = List.partition comparable edges
+                    let exactEdges, mixedEdges = List.partition (sameLockDomain outerColumns.Value) edges
                     if edges.Length <> conditions.Length
                        || not (mixedEdges |> List.forall comparesAsBinary)
-                       || not (outerConditions |> List.forall (isJoinPredicateWith accepts)) then Map.empty
+                       || not (outerConditions |> List.forall (isJoinPredicateWith (acceptsLockLiteral columnTypes))) then Map.empty
                     // The binary comparison can use each side's own bounds.
                     // A folded bound cannot identify the other side's spelling.
-                    else joinBounds isKey (fun _ -> true) columnTypes exactEdges outerConditions
+                    else consistentLockBounds outerColumns.Value columnTypes exactEdges outerConditions
 
                 let drivingPoint bounds (written: ViewColumnTarget list) alias projection keyColumn =
                     let viewOwner = qualifier viewRef
@@ -42748,16 +42774,9 @@ let internal transactionWriteReadClaims
                         |> tryAllSome
 
                     let bounds = readBounds ()
-                    let conflicts =
-                        outerLiterals |> List.exists (fun (owner, column, literal) ->
-                            match literal, Map.tryFind (mutationColumnKey (owner, column)) bounds with
-                            | LiteralValue value, Some bound ->
-                                let column = outerColumns.Value.[mutationColumnKey (owner, column)]
-                                Storage.comparePrimaryRangeValues column.Collation value bound <> 0
-                            | _ -> false)
 
                     match written with
-                    | Some targets when not targets.IsEmpty && not bounds.IsEmpty && not conflicts ->
+                    | Some targets when not targets.IsEmpty && not bounds.IsEmpty ->
                         sources
                         |> List.choose (fun (alias, projection) ->
                             let source, table = projection.PhysicalTableRef, projection.PhysicalTable
@@ -42932,7 +42951,7 @@ let internal transactionWriteReadClaims
                             tryMaterializedReadTargets scope store registry dbName select source pendingConnection
                             |> Option.map List.singleton
                         | Some(_, partner, _) ->
-                            tryOuterViewPoint store registry dbName view viewQualifier outerSignedBounds
+                            tryOuterViewPoint store registry dbName view viewQualifier outerPointBounds
                             |> Option.bind (fun point ->
                                 let readPartner = isPartner point.Partner.Reference
                                 let probe = if readPartner then point.Partner else point.Driver
