@@ -2211,7 +2211,7 @@ let tests =
                     runDefault store "INSERT INTO users VALUES (1)" |> ignore
 
                     match runDefault store "EXPLAIN SELECT * FROM users WHERE id = 1" with
-                    | ResultSet(_, [ [ Some "1"; Some "SIMPLE"; Some "users"; None; Some "const"; Some "PRIMARY"; Some "PRIMARY"; Some "8"; Some "const"; Some "1"; Some "100.00"; None ] ]) ->
+                    | ResultSet(_, [ [ Some "1"; Some "SIMPLE"; Some "users"; None; Some "const"; Some "PRIMARY"; Some "PRIMARY"; Some "8"; Some "const"; Some "1"; Some "100.00"; Some "Using index" ] ]) ->
                         ()
                     | other -> failtestf "expected key_len 8 for the bigint primary key, got %A" other
 
@@ -7548,7 +7548,10 @@ let tests =
                     Expect.equal tied.AccessType (Some "ALL") "a tied estimate prefers the sequential scan"
 
                     let broad = runDefault store "EXPLAIN SELECT COUNT(*) FROM scores WHERE score >= 1" |> explainRow
-                    Expect.equal broad.AccessType (Some "ALL") "an all-row range uses the table scan"
+                    Expect.equal broad.AccessType (Some "index") "an all-row range scans the covering index"
+                    Expect.equal broad.PossibleKeys (Some "ix_score") "the predicate can use the score index"
+                    Expect.equal broad.Key (Some "ix_score") "the score index covers the count"
+                    Expect.equal broad.Extra (Some "Using where; Using index") "the scan applies the filter"
                     Expect.equal broad.EstimatedRows (Some "100") "the scan estimate is the table cardinality"
 
                     match runDefault store "SELECT COUNT(*) FROM scores WHERE score >= 1" with

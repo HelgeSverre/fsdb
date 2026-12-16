@@ -1785,6 +1785,64 @@ let tests =
                   (run "SELECT d.id FROM grouped_docs d LEFT JOIN (b JOIN c ON b.id=c.id) ON d.id=b.id WHERE MATCH(d.body) AGAINST('orchard')")
                   (ResultSet([ "id" ], [ [ Some "1" ] ])) "full-text planning retains grouped source scope"
 
+          testCase "EXPLAIN distinguishes a covering scan from keys that narrow the search"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE items(id INT PRIMARY KEY,k INT NOT NULL,x INT,UNIQUE KEY by_k(k))"
+                        "INSERT INTO items VALUES(1,101,10),(2,102,20),(3,103,30),(4,104,40)"
+                        "CREATE TABLE other(id INT PRIMARY KEY,x INT)"
+                        "INSERT INTO other VALUES(1,11),(4,44)" ]
+              let plan query = run ("EXPLAIN SELECT " + query) |> TestSupport.Sql.explainRows |> List.head
+              for query, index in
+                  [ "id FROM items", "by_k"
+                    "k+1 FROM items", "by_k"
+                    "(SELECT x FROM other o WHERE o.id=items.id) FROM items", "by_k"
+                    "COUNT(*) FROM items FORCE INDEX(PRIMARY)", "PRIMARY"
+                    "COUNT(*) FROM other", "PRIMARY" ] do
+                  let row = plan query
+                  Expect.equal (row.AccessType, row.PossibleKeys, row.Key, row.KeyLength, row.Extra)
+                      (Some "index", None, Some index, Some "4", Some "Using index") query
+              for query in [ "x FROM items"; "k FROM items IGNORE INDEX(by_k)"; "k FROM items FORCE INDEX(PRIMARY)" ] do
+                  let row = plan query
+                  Expect.equal (row.AccessType, row.Key, row.Extra) (Some "ALL", None, None) query
+              let hit = plan "COUNT(*) FROM other WHERE id=1"
+              Expect.equal (hit.AccessType, hit.PossibleKeys, hit.Extra)
+                  (Some "const", Some "PRIMARY", Some "Using index") "covered point"
+              let range = plan "COUNT(*) FROM other WHERE id>=1"
+              Expect.equal (range.AccessType, range.PossibleKeys, range.Key, range.Extra)
+                  (Some "index", Some "PRIMARY", Some "PRIMARY", Some "Using where; Using index") "covered scan"
+
+          testCase "EXPLAIN returns numeric plan fields and character-sized text descriptors at execution"
+          <| fun _ ->
+              for charset, width, collation in [ "utf8mb4", 4u, 255us; "utf8mb3", 3u, 33us; "latin1", 1u, 8us; "binary", 1u, 63us ] do
+                  let session = TestSupport.Sql.sessionWith [ "SET NAMES " + charset ]
+                  let sql = "EXPLAIN SELECT 1"
+                  match prepareStatementForSession session sql with
+                  | Ok(statement, count) -> Expect.isEmpty (preparedMetadata session statement count |> snd) "no columns at prepare"
+                  | Error error -> failtestf "EXPLAIN preparation failed %A" error
+                  let resultSession, result = handle session sql
+                  let columns =
+                      match result with
+                      | ResultSet(names, _) -> List.zip names resultSession.LastResultColumnMetadata |> Map.ofList
+                      | other -> failtestf "expected a plan, got %A" other
+                  let check name typeId flags length decimals charsetId =
+                      let field = columns.[name]
+                      Expect.equal (field.TypeId, field.Flags, field.ColumnLength, field.Decimals, field.CollationId)
+                          (typeId, flags, length, decimals, Some charsetId) (charset + " " + name)
+                  check "id" TypeLongLong (UnsignedFlag ||| NotNullFlag ||| BinaryFlag) 4u 0uy 63us
+                  check "rows" TypeLongLong (UnsignedFlag ||| BinaryFlag) 11u 0uy 63us
+                  check "filtered" TypeDouble BinaryFlag 4u 2uy 63us
+                  check "select_type" TypeVarString NotNullFlag (19u * width) 31uy collation
+                  check "partitions" TypeMediumBlob 0us (6316032u * width) 31uy collation
+                  check "Extra" TypeVarString NotNullFlag (255u * width) 31uy collation
+                  for format in [ "FORMAT=JSON"; "FORMAT=TREE"; "ANALYZE" ] do
+                      let response, result = handle session ("EXPLAIN " + format + " SELECT 1")
+                      TestSupport.Sql.expectOk result format
+                      let field = response.LastResultColumnMetadata |> List.exactlyOne
+                      Expect.equal (field.TypeId, field.ColumnLength, field.Flags, field.Decimals, field.CollationId)
+                          (TypeVarString, 78u * width, NotNullFlag, 31uy, Some collation) (charset + " " + format)
+
           testCase "EXPLAIN exposes grouped source tables"
           <| fun _ ->
               let run = groupedJoinQuery ()

@@ -3,6 +3,45 @@ module internal Fsdb.ExplainRendering
 
 open System.Text.Json
 open System.Text.Json.Nodes
+open Fsdb.Value
+
+// Text widths in MySQL's tabular EXPLAIN schema are character counts.
+// Numeric display widths are independent of the connection character set.
+let private textField typeId characters flags =
+    { columnMetadata typeId with ColumnLength = characters; Flags = flags; Decimals = 31uy }
+
+let private traditionalFields =
+    let number typeId width flags decimals =
+        { columnMetadata typeId with
+            ColumnLength = width
+            Flags = flags ||| BinaryFlag
+            Decimals = decimals
+            CollationId = Some Collation.binaryId }
+    [ "id", number TypeLongLong 4u (UnsignedFlag ||| NotNullFlag) 0uy
+      "select_type", textField TypeVarString 19u NotNullFlag
+      "table", textField TypeVarString 64u 0us
+      "partitions", textField TypeMediumBlob 6_316_032u 0us
+      "type", textField TypeVarString 10u 0us
+      "possible_keys", textField TypeVarString 4096u 0us
+      "key", textField TypeVarString 64u 0us
+      "key_len", textField TypeVarString 4096u 0us
+      "ref", textField TypeVarString 1024u 0us
+      "rows", number TypeLongLong 11u UnsignedFlag 0uy
+      "filtered", number TypeDouble 4u 0us 2uy
+      "Extra", textField TypeVarString 255u NotNullFlag ]
+
+let traditionalColumns = traditionalFields |> List.map fst
+
+let resultMetadata format charset collation =
+    let bytes = uint32 (Collation.maxBytesPerCharacter charset)
+    let collation = if charset = Some "binary" then Some Collation.binaryId else collation
+    let descriptor field =
+        if hasMetadataFlag BinaryFlag field then field
+        else { field with ColumnLength = field.ColumnLength * bytes; CollationId = collation }
+
+    match format with
+    | Ast.ExplainTraditional -> traditionalFields |> List.map (snd >> descriptor)
+    | Ast.ExplainJson | Ast.ExplainTree | Ast.ExplainAnalyze -> [ descriptor (textField TypeVarString 78u NotNullFlag) ]
 
 /// One row of `EXPLAIN`'s classic 12-column tabular output. `Id`/`Table` are
 /// `option` since a few rows render `NULL` there (`UNION RESULT`'s `Id`
@@ -11,6 +50,7 @@ open System.Text.Json.Nodes
 /// resultset cell already does.
 type ExplainKey =
     { Names: string list
+      PossibleNames: string list
       Length: int option }
 
 type ExplainRow =
@@ -72,10 +112,11 @@ let renderJson (shape: ExplainJsonShape) (derivedAliases: Map<int, string>) (row
 
         row.Key
         |> Option.iter (fun key ->
-            table["possible_keys"] <-
-                key.Names
-                |> Seq.map (fun name -> JsonValue.Create(name) :> JsonNode)
-                |> jsonArray
+            if not key.PossibleNames.IsEmpty then
+                table["possible_keys"] <-
+                    key.PossibleNames
+                    |> Seq.map (fun name -> JsonValue.Create(name) :> JsonNode)
+                    |> jsonArray
 
             table["key"] <- JsonValue.Create(String.concat "," key.Names)
             key.Length |> Option.iter (fun value -> table["key_length"] <- JsonValue.Create(string value)))

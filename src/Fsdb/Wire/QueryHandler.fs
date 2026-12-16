@@ -4219,6 +4219,8 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
 
                     let metadata =
                         match stmt, result with
+                        | Explain(format, _), ResultSet _ ->
+                            ExplainRendering.resultMetadata format (sessionValue session "character_set_connection") (resultCollationId session)
                         | ChecksumTables _, ResultSet _ ->
                             [ textResultMetadata session; ColumnWire.metadataOfType(TBigInt true) ]
                         | _ -> []

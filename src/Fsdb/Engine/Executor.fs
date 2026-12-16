@@ -8134,12 +8134,14 @@ let private tryStoredInterval store (table: Table) allowed forced predicate (col
                    RangeAccesses = if hasWarnings then [ NumericIntervalProbe(pushed, report) ] else [] })
 
 // JOIN conditions belong to their respective sources and are handled separately.
-let private selectBlockExpressions (select: SelectStmt) : Expr list =
-    (select.Projections |> List.map _.Expression)
-    @ (select.Where |> Option.toList)
+let private selectClauseExpressions (select: SelectStmt) =
+    (select.Where |> Option.toList)
     @ (select.Having |> Option.toList)
     @ select.GroupBy
     @ (select.OrderBy |> List.map fst)
+
+let private selectBlockExpressions (select: SelectStmt) =
+    (select.Projections |> List.map _.Expression) @ selectClauseExpressions select
 
 let private indexReadExpressions (select: SelectStmt) =
     selectBlockExpressions select @ (select.Joins |> List.map _.On)
@@ -31700,11 +31702,10 @@ let private planJoinedUpdateTargets store registry dbName beforeTriggerColumns (
             Some(targets, immediate))
     | _ -> None
 
-let private explainKey name length =
-    Some({ Names = [ name ]; Length = length }: ExplainRendering.ExplainKey)
-
 let private explainKeys names length =
-    Some({ Names = names; Length = length }: ExplainRendering.ExplainKey)
+    Some({ Names = names; PossibleNames = names; Length = length }: ExplainRendering.ExplainKey)
+
+let private explainKey name length = explainKeys [ name ] length
 
 /// Every subquery `expr` embeds, in encounter order — `EXPLAIN`'s source of
 /// `SUBQUERY`/`DEPENDENT SUBQUERY` rows, one nested block per subquery form
@@ -31932,15 +31933,17 @@ let private scalarOuterColumns store dbName (query: SelectStmt) =
             | Subquery _ | Exists _ | InSubquery _ | QuantifiedComparison _ -> Some(Star None)
             | _ -> None))
 
-// MySQL favors the shortest covering secondary key. The implicit primary
-// suffix can supply projected columns, but is not part of the declared length.
-let private fullScanAccess store dbName (source: TableRef) (table: Table) (select: SelectStmt) =
-    let allowed = indexAllowedBy (indexHintsFor IndexJoin source)
+let private scanExpressions store dbName (select: SelectStmt) =
     let outerColumns =
         select.Projections
         |> List.collect (fun projection -> collectSubqueries projection.Expression)
         |> List.collect (scalarOuterColumns store dbName)
-    let expressions = indexReadExpressions select @ outerColumns
+    indexReadExpressions select @ outerColumns
+
+// MySQL favors the shortest covering secondary key. The implicit primary
+// suffix can supply projected columns, but is not part of the declared length.
+let private fullScanAccess (source: TableRef) (table: Table) expressions =
+    let allowed = indexAllowedBy (indexHintsFor IndexJoin source)
     let candidate (index: IndexDef) =
         if not (isSecondaryBtree index && allowed index.Name && indexCoversExpressions table None expressions index.Name) then None
         else
@@ -32068,7 +32071,7 @@ let private tryExplainBoundViewUpdate (store: Store) registry account dbName id 
                                     | None -> None, None, table.RowsArray.Count
 
                                 let key: ExplainRendering.ExplainKey option =
-                                    keyName |> Option.map (fun name -> { Names = [ name ]; Length = length })
+                                    keyName |> Option.bind (fun name -> explainKey name length)
                                 let constant = Map.containsKey owner constants
                                 let referenceOnSource predicate =
                                     Expression.exists (function QualifiedCol(alias, _) -> equalsIgnoreCase alias owner | _ -> false) predicate
@@ -32385,6 +32388,41 @@ let private explainCorrelatedOrder store registry dbName outer fromItem select =
                             tref, ((explainKey name length, references), not terms.IsEmpty)))))
         correlatedOrderAccesses store dbName plan |> Seq.tryPick describeAccess)
 
+type private ExplainInput =
+    | SelectInput of SelectStmt * IndexOrderPlan option
+    | OtherInput of Expr list
+
+// For a full covering scan the chosen index can differ from the indexes
+// that could narrow the search. Without a predicate there are no such keys.
+let private explainCoveringScan store registry source (table: Table) (query: SelectStmt) expressions =
+    let coveringKey () =
+        match fullScanAccess source table expressions with
+        | CoveringScan(index, bytes) -> Some(index, bytes)
+        | ClusteredScan ->
+            let primary = Storage.primaryKeyColumns table
+            if primary.IsEmpty || not (indexAllowedBy (indexHintsFor IndexJoin source) "PRIMARY")
+               || not (indexCoversExpressions table None expressions "PRIMARY") then None
+            else
+                primary
+                |> List.map (fun column ->
+                    resolveColumn table.Columns column |> Result.toOption
+                    |> Option.bind (fun i -> explainKeyLen table.Columns.[i]))
+                |> tryAllSome
+                |> Option.map (fun lengths -> "PRIMARY", List.sum lengths)
+
+    let possibleKeys () =
+        match query.Where with
+        | None -> Some []
+        | Some filter when isPlainRowPredicate filter ->
+            match tryPhysicalAccessInTableWith CandidateNarrowing store registry table source query.Where with
+            | Some(RangeAccess range) when range.RangeRowCount = table.RowsArray.Count -> Some [ range.RangeIndexName ]
+            | _ -> None
+        | _ -> None
+
+    coveringKey () |> Option.bind (fun (name, length) ->
+        possibleKeys () |> Option.map (fun candidates ->
+            { Names = [ name ]; PossibleNames = candidates; Length = Some length } : ExplainRendering.ExplainKey))
+
 let rec private explainJoinBlock
     (store: Store)
     (registry: Registry)
@@ -32398,9 +32436,7 @@ let rec private explainJoinBlock
     (joins: Join list)
     (whereOpt: Expr option)
     (extra: string list)
-    (subqueryExprs: Expr list)
-    (earlySubqueryCount: int)
-    (indexOrderPlan: IndexOrderPlan option)
+    (input: ExplainInput)
     (consumption: JoinConsumption)
     (outer: ExplainOuterScope option)
     (correlatedOrder: (ExplainRendering.ExplainKey option * string list) option)
@@ -32411,10 +32447,12 @@ let rec private explainJoinBlock
         if analysis.IsSome then None else explainOuterScope store registry dbName outer items
     // MySQL numbers projection subqueries before materialized FROM sources;
     // predicate and later-clause subqueries follow those sources.
-    let earlySubqueries, laterSubqueries =
-        subqueryExprs
-        |> List.collect collectSubqueries
-        |> List.splitAt earlySubqueryCount
+    let earlySubqueries, laterSubqueries, indexOrderPlan =
+        match input with
+        | SelectInput(query, order) ->
+            let projections = query.Projections |> List.collect (fun projection -> collectSubqueries projection.Expression)
+            projections, selectClauseExpressions query |> List.collect collectSubqueries, order
+        | OtherInput expressions -> [], expressions |> List.collect collectSubqueries, None
     let reservedSubqueries = earlySubqueries |> List.map (fun subquery -> nextId (), subquery)
 
     let sourcePredicates =
@@ -32437,6 +32475,43 @@ let rec private explainJoinBlock
         let sourceTable = physicalFastPathTable store dbName tref
         let singleDelete = selectType = "DELETE" && tableCount = 1
 
+        let coverage = lazy (
+            match input, sourceTable with
+            | SelectInput(query, None), Some table when
+                tableCount = 1 && query.OrderBy.IsEmpty && query.GroupBy.IsEmpty && query.Having.IsNone
+                && query.Windows.IsEmpty && not query.Distinct && query.Limit.IsNone && query.Offset.IsNone
+                && query.Projections |> List.forall (fun projection ->
+                    match projection.Expression with
+                    | NamedFunction "MIN" _ | NamedFunction "MAX" _ -> false
+                    | _ -> true) ->
+                Some(table, query, scanExpressions store dbName query)
+            | _ -> None)
+
+        let emitScan accessType key count extra =
+            acc.Add
+                { Id = Some id
+                  SelectType = selectType
+                  Table = Some(defaultArg tref.Alias tref.Table)
+                  Type = Some accessType
+                  Key = key
+                  Ref = None
+                  Rows = Some count
+                  Extra = extra }
+            true
+
+        let indexExtra name extra =
+            match coverage.Value with
+            | Some(table, _, expressions) when indexCoversExpressions table None expressions name -> extra @ [ "Using index" ]
+            | _ -> extra
+
+        let tryCoveringScan () =
+            match coverage.Value with
+            | Some(table, query, expressions) ->
+                match explainCoveringScan store registry tref table query expressions with
+                | Some key -> emitScan "index" (Some key) (uint64 table.RowsArray.Count) (accessExtra @ [ "Using index" ])
+                | None -> false
+            | None -> false
+
         let sourceKey name columns indices prefixLengths =
             explainIndexKeyLen sourceTable name columns indices prefixLengths
             |> explainKey name
@@ -32446,7 +32521,7 @@ let rec private explainJoinBlock
             | None -> false
             | Some plan ->
                 let boundedColumns =
-                    physicalFastPathTable store dbName tref
+                    sourceTable
                     |> Option.map (fun table ->
                         rangeLookupBounds BareOrQualifiedColumn store registry table tref whereExpr)
                     |> Option.defaultValue []
@@ -32457,20 +32532,11 @@ let rec private explainJoinBlock
                     plan.ColumnIndices
                     |> List.exists (fun index -> Set.contains (plan.Columns.[index].Name.ToLowerInvariant()) boundedColumns)
 
-                acc.Add
-                    { Id = Some id
-                      SelectType = selectType
-                      Table = Some(tref.Alias |> Option.defaultValue tref.Table)
-                      Type = Some(if hasBounds then "range" else "index")
-                      Key = sourceKey plan.KeyName plan.Columns plan.ColumnIndices (List.replicate plan.ColumnIndices.Length None)
-                      Ref = None
-                      Rows = Some(uint64 plan.EstimatedRows)
-                      Extra = accessExtra }
-
-                true
+                let key = sourceKey plan.KeyName plan.Columns plan.ColumnIndices (List.replicate plan.ColumnIndices.Length None)
+                emitScan (if hasBounds then "range" else "index") key (uint64 plan.EstimatedRows) accessExtra
 
         let candidates =
-            physicalFastPathTable store dbName tref
+            sourceTable
             |> Option.map (fun table ->
                 let policy = if singleDelete then CandidateNarrowing else CostedRead
                 physicalAccessCandidatesInTableWith policy store registry table tref whereExpr)
@@ -32503,7 +32569,10 @@ let rec private explainJoinBlock
                       Key = sourceKey plan.KeyName plan.Columns plan.ColumnIndices plan.PrefixLengths
                       Ref = Some(List.replicate plan.ColumnIndices.Length "const")
                       Rows = Some(uint64 plan.CandidateCount)
-                      Extra = if plan.Unique && not singleDelete then accessExtra |> List.filter ((<>) "Using where") else accessExtra }
+                      Extra =
+                          if plan.Unique && not singleDelete then
+                              accessExtra |> List.filter ((<>) "Using where") |> indexExtra plan.KeyName
+                          else accessExtra }
             | MembershipAccess plan ->
                 acc.Add
                     { Id = Some id
@@ -32533,7 +32602,7 @@ let rec private explainJoinBlock
                       Key = sourceKey plan.RangeIndexName plan.RangeColumns [ plan.RangeColumnIndex ] [ plan.RangePrefixLength ]
                       Ref = if singleDelete then Some [ "const" ] else None
                       Rows = Some(uint64 plan.RangeRowCount)
-                      Extra = accessExtra }
+                      Extra = indexExtra plan.RangeIndexName accessExtra }
             | IndexMergeAccess plan ->
                 let keyNames = String.concat "," plan.KeyNames
 
@@ -32560,7 +32629,10 @@ let rec private explainJoinBlock
             match choosePhysicalAccessBeforeIndexOrder indexOrderPlan candidates, indexOrderPlan with
             | Some access, _ -> emitAccess access
             | None, Some _ -> tryExplainIndexOrder ()
-            | None, None -> candidates |> choosePhysicalAccess |> Option.map emitAccess |> Option.defaultValue false
+            | None, None ->
+                match choosePhysicalAccess candidates with
+                | Some access -> emitAccess access
+                | None -> tryCoveringScan ()
 
     /// One `FromItem`'s row(s): a real table's stats, or a derived table's
     /// `<derivedN>` placeholder plus its own recursive `DERIVED` block.
@@ -32569,7 +32641,7 @@ let rec private explainJoinBlock
         | FromJoinGroup(source, innerJoins), _ ->
             let groupExtra = if idx = tableCount - 1 then extra else []
             explainJoinBlock store registry dbName nextId acc analysis id selectType
-                (Some source) innerJoins None groupExtra (innerJoins |> List.map _.On) 0 None consumption
+                (Some source) innerJoins None groupExtra (OtherInput(innerJoins |> List.map _.On)) consumption
                 (scopeFor (List.take idx items)) None
         | FromTable(ExplainCteReference(_, binding)), _ ->
             let emit id = emitTableRow idx (sprintf "<derived%d>" id) None "ALL"
@@ -32826,9 +32898,7 @@ and private explainSelectBlock
             joins
             select.Where
             extra
-            (selectBlockExpressions select)
-            (select.Projections |> List.sumBy (fun projection -> collectSubqueries projection.Expression |> List.length))
-            selectedIndexOrderPlan
+            (SelectInput(select, selectedIndexOrderPlan))
             consumption
             outer
             (correlatedOrder |> Option.map (snd >> fst)
@@ -32859,8 +32929,7 @@ and private explainUnionBlocks store registry dbName nextId acc analysis firstId
 /// `NULL` only where `type` itself is `NULL` too (a from-less `SELECT 1`, a
 /// `UNION RESULT` row).
 let private renderExplainRows (rows: ExplainRendering.ExplainRow list) : QueryResult =
-    let columns =
-        [ "id"; "select_type"; "table"; "partitions"; "type"; "possible_keys"; "key"; "key_len"; "ref"; "rows"; "filtered"; "Extra" ]
+    let columns = ExplainRendering.traditionalColumns
 
     let renderRow (r: ExplainRendering.ExplainRow) : string option list =
         [ r.Id |> Option.map string
@@ -32868,7 +32937,7 @@ let private renderExplainRows (rows: ExplainRendering.ExplainRow list) : QueryRe
           r.Table
           None
           r.Type
-          r.Key |> Option.map (fun key -> String.concat "," key.Names)
+          r.Key |> Option.bind (fun key -> if key.PossibleNames.IsEmpty then None else Some(String.concat "," key.PossibleNames))
           r.Key |> Option.map (fun key -> String.concat "," key.Names)
           r.Key |> Option.bind (fun key -> key.Length |> Option.map string)
           r.Ref |> Option.map (String.concat ",")
@@ -33398,7 +33467,7 @@ let rec private explainStatement (format: ExplainFormat) (store: Store) (registr
             validate ()
             |> Result.bind (fun () ->
                 let consumption = joinConsumptionFor u.Limit
-                explainJoinBlock store registry dbName nextId acc analysis id "UPDATE" (Some(FromTable u.From)) u.Joins u.Where extra subqueryExprs 0 None consumption None None)
+                explainJoinBlock store registry dbName nextId acc analysis id "UPDATE" (Some(FromTable u.From)) u.Joins u.Where extra (OtherInput subqueryExprs) consumption None None)
             |> finish
     | Delete d when not d.Ctes.IsEmpty ->
         match validateJoinedDeleteTargets store registry dbName d with
@@ -33420,7 +33489,7 @@ let rec private explainStatement (format: ExplainFormat) (store: Store) (registr
                 let subqueryExprs = plan.Where |> Option.toList
                 let consumption = joinConsumptionFor plan.Limit
 
-                explainJoinBlock planStore registry dbName nextId acc analysis id "DELETE" (Some plan.From) plan.Joins plan.Where extra subqueryExprs 0 None consumption None None)
+                explainJoinBlock planStore registry dbName nextId acc analysis id "DELETE" (Some plan.From) plan.Joins plan.Where extra (OtherInput subqueryExprs) consumption None None)
         )
     | Insert(table, _, rowsExprs, _, _)
     | Replace(table, _, rowsExprs) ->
@@ -41188,7 +41257,7 @@ let internal tryLockingRead protectGaps wait (store: Store) registry dbName (out
                     if orderedRangeKeys && (primaryIsOnlyChoice || not (projectionCoveredBySecondary ())) then primary ()
                     else None
                 else
-                    match fullScanAccess store dbName source table output with
+                    match fullScanAccess source table (scanExpressions store dbName output) with
                     | ClusteredScan when orderedRangeKeys && knownHint () -> primary ()
                     | CoveringScan(index, _) when
                         Storage.orderedSecondaryLockKeys table |> List.exists (fst >> equalsIgnoreCase index) ->

@@ -1123,6 +1123,7 @@ let TypeVarchar = 0x0fuy
 let TypeBit = 0x10uy
 let TypeJson = 0xf5uy
 let TypeNewDecimal = 0xf6uy
+let TypeMediumBlob = 0xfauy
 let TypeBlob = 0xfcuy
 let TypeVarString = 0xfduy
 let TypeString = 0xfeuy
