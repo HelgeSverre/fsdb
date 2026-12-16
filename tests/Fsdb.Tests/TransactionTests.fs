@@ -336,6 +336,24 @@ let private outerViewWaits =
                 Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE pk=41")
                     [ [ Some "694" ] ] "the new driver supplies x and the steps key"
 
+        testCase "a secondary lookup on a table joined to the view waits for inserts and key moves" <| fun _ ->
+            let steps =
+                [ "CREATE TABLE steps(ps INT PRIMARY KEY,tenant INT NOT NULL,id INT NOT NULL,delta INT,UNIQUE KEY stepper(id,tenant))"
+                  "INSERT INTO steps VALUES(101,1,10,1),(102,1,20,2),(103,2,10,3),(105,4,10,6)" ]
+            let check isolation tenant hold finish affected expected =
+                let sql = updatePair "x" $"v.tenant={tenant} AND v.id=10"
+                let store, waited, result =
+                    runContended (uniquePartner primaryDriver steps) isolation (hold, 1UL) finish sql
+                Expect.equal result (Affected affected) hold
+                Expect.isTrue waited hold
+                Expect.equal (TestSupport.Sql.rows store $"SELECT x FROM a WHERE tenant={tenant} AND id=10")
+                    [ [ Some expected ] ] finish
+
+            let move = "UPDATE steps SET tenant=8 WHERE tenant=1 AND id=10"
+            check "REPEATABLE READ" 3 "INSERT INTO steps VALUES(108,3,10,88)" "COMMIT" 1UL "148"
+            check "READ COMMITTED" 1 move "COMMIT" 0UL "10"
+            check "REPEATABLE READ" 1 move "ROLLBACK" 1UL "111"
+
         testCase "both components use the full primary key in physical index order" <| fun _ ->
             for definition in
                 [ "SELECT tenant,id,x,y FROM a LEFT JOIN b USING(tenant,id)"

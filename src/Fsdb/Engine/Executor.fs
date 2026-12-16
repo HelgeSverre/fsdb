@@ -41284,6 +41284,19 @@ let private viewAccessOrder (key: ViewLookupKey) width =
     let point = unique && width = key.Parts.Length
     not point, -width, key.Secondary.IsSome
 
+let private tryOuterSecondaryRead store database name table bound =
+    Storage.joinedSecondaryIndexes table
+    |> List.choose (fun index ->
+        let prefix = index.KeyTerms |> List.map (_.OrderedColumnName >> bound) |> boundViewPrefix
+        if prefix.IsEmpty then None
+        else Some(index, prefix))
+    |> List.sortBy (fun (index, prefix) ->
+        let point = index.IsUnique && sameLength index.KeyTerms prefix
+        not point, -prefix.Length)
+    |> List.tryPick (fun (index, prefix) ->
+        Storage.tryOrderedIndexPrefixLookupWith ((=) index.IndexName) store database name index.KeyTerms prefix
+        |> Option.map (fun _ -> SecondaryPrefix(index, prefix)))
+
 let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
     match singleOuterViewJoin view with
     | Some(driver, partner, join) when not bounds.Value.IsEmpty ->
@@ -43167,20 +43180,21 @@ let internal transactionWriteReadClaims
                                                     | TDecimal _, VUInt number -> VDecimal(decimal number)
                                                     | _ -> value
                                                 physical.Name, value)))
-                                let primaryBound column =
-                                    boundColumns
-                                    |> List.choose (fun (name, value) -> if equalsIgnoreCase name column then Some value else None)
-                                    |> List.distinct
-                                    |> function [ value ] -> Some value | _ -> None
+                                let bound column = uniqueViewKeyPart (equalsIgnoreCase column) boundColumns
                                 let primary = Storage.primaryKeyColumns table
-                                match primary |> List.map primaryBound |> tryAllSome, primary with
-                                | Some values, _ -> primaryRead source table values
-                                | None, [ keyColumn ] ->
-                                    drivingPoint bounds targets alias projection keyColumn
-                                    |> Option.map (fun driver ->
-                                        sourceDb, source.Table,
-                                        { noWriteReadDependencies with DrivingPoints = [ driver ] })
-                                | _ -> None)
+                                match primary |> List.map bound |> tryAllSome with
+                                | Some values -> primaryRead source table values
+                                | None ->
+                                    match tryOuterSecondaryRead store sourceDb source.Table table bound, primary with
+                                    | Some prefix, _ ->
+                                        Some(sourceDb, source.Table,
+                                             { noWriteReadDependencies with ViewScans = [ ShareLock, PartnerPrefix prefix ] })
+                                    | None, [ keyColumn ] ->
+                                        drivingPoint bounds targets alias projection keyColumn
+                                        |> Option.map (fun driver ->
+                                            sourceDb, source.Table,
+                                            { noWriteReadDependencies with DrivingPoints = [ driver ] })
+                                    | _ -> None)
 
                     match written with
                     | Some targets when not targets.IsEmpty ->
