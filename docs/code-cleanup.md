@@ -287,7 +287,7 @@ SHA-256 prefixes.
 ## Covering reads and replacement writes
 
 The review starts at clean `504f5440` and covers the change through
-`d97e723f` in the Fsdb engine, wire handler and first-party tests. The
+`ed030fcd` in the Fsdb engine, wire handler and first-party tests. The
 [reproduction and comparison](../torture/findings/2026-12-17-covering-scans.md)
 give the SQL and measured differences. Spatial and full-text execution,
 authentication, general join costing, public client APIs and the on-disk
@@ -300,9 +300,9 @@ format are outside this review. The runs use local disposable data.
 | M1. Candidate prepared | A unique key matches a live row | Storage checks all conflicting identities. A single last-key conflict can retain the row when foreign keys and delete triggers allow it. A matching value reports one affected row. A changed retained row reports two and emits a row update. Displaced rows follow the delete and insert path. |
 | M1. Private changes staged | Commit, error, rollback or restart | The prepared executor checks view visibility and runs triggers. Storage changes row and index entries together. Commit publishes the batch. A failed or rolled-back statement leaves no published replacement. Replay uses the existing row update and insertion events. |
 | M2. Covering read planned | An earlier writer owns an insertion or move on the selected key | Storage inspects pending destinations and admits a protected scan under the key-cache monitor. It drops the monitor before waiting. The reader retries admission after the writer commits or rolls back. |
-| M2. Admitted | A row changes while the reader waits | The cursor refreshes its snapshot, claims entries by index and stable row ID, and refreshes again. A repeated scan reuses its interval. An exclusive read also requests primary records. Deadlines and failures use the transaction's existing wait graph and release paths. |
+| M2. Admitted | A row changes while the reader waits | The cursor refreshes its snapshot, claims entries by index and stable row ID, and refreshes again. A repeated scan reuses its interval. An exclusive read also requests primary records. A timeout can leave already acquired records locked until the transaction ends. |
 | M2. Entries held | A concurrent write seeks, moves or removes an entry | The write must claim the same record. A primary lookup changing only a different column can proceed. Transaction completion releases retained locks. At READ COMMITTED a shared read leaves the insertion interval open. |
-| M3. Statement bound | A visible, permitted index covers the required columns | Executor compares declared widths and includes outer scalar references. A read view that predates the selected key routes to the existing definition check and can return 1412. A zero limit bypasses the scan. A retry in a new transaction binds again. |
+| M3. Statement bound | A visible, permitted index covers the required columns | Executor compares declared widths and includes outer scalar references. A read view that predates the selected key routes to the existing definition check and can return 1412. `LIMIT 0` without an offset or a request for found rows can bypass it. A retry in a new transaction binds again. |
 | M4. Plan requested | Prepare or execute `EXPLAIN` | Preparation has no result columns. Execution describes the chosen key separately from possible search keys. The wire handler applies the connection character width to text fields only. An error bypasses result-set metadata. |
 
 ### Issues and regressions
@@ -313,21 +313,23 @@ format are outside this review. The runs use local disposable data.
 | C2 | An autocommit update could bypass a secondary seek. An explicit replacement could unnecessarily remove an unchanged entry. `293dac4c` shares the lookup claims and candidate publication algorithm. | R1, R2 |
 | C3 | A new cursor could silently open an index created after the snapshot. `eb75632d` validates the same index the planner selects. | R3 |
 | C4 | Plans described a table scan and numeric fields arrived as strings. `c17e3ce6` shares the access choice and descriptor definitions. `7fbf81e3` checks the composite lookup and folded range against MySQL. | R4 |
+| C5 | During review, `HAVING` with an outer reference to an unindexed payload incorrectly returned 1412. `364f273a` includes columns from the entire block when choosing or rejecting the index. | R7 |
 
 ### Evidence
 
 Release and Debug checks ran on macOS 15.6 arm64 with .NET SDK 10.0.401.
 The baseline Release DLL was built at `ae91c95f` with SHA-256 prefix
 `fe845a5b7844`. Only documentation changed through `504f5440`.
-The Release CLI and torture runner used the same Fsdb.dll from
-`eb75632d`, SHA-256 prefix `68fb60f73ab4`. Only assertions and documentation
-changed through `d97e723f`.
+The first Release comparison used `eb75632d` (`68fb60f73ab4`). The
+second Release CLI and torture runner both used the engine changes from
+`364f273a` (`6f2705b0384d`). Only a timeout test changed in `ed030fcd`.
 
 | ID | Checks | Result |
 | --- | --- | --- |
-| R1 | `just test --filter-test-list 'shared read waits' --sequenced --no-spinner` and wire comparisons with MySQL 8.4.11 | Three failing tests before the scan change. The expanded group passed 14 tests after the refactor. All 1,280 schedules matched in memory and with a WAL. |
+| R1 | `just test --filter-test-list 'shared read waits' --sequenced --no-spinner` and wire comparisons with MySQL 8.4.11 | Three failing tests before the scan change. The expanded group passed 15 tests, including the timeout and rollback control in `ed030fcd`. All 1,280 schedules matched in memory and with a WAL. |
 | R2 | Explicit and autocommit replacement controls, rollback, WAL replay and shutdown | The explicit replacement initially failed after direct replacements were fixed. Both paths passed. Five layouts retained the expected rows and index lookups across both restart paths. |
-| R3 | `just test --filter-test-case 'read view' --sequenced --no-spinner` | Two failures before the visibility fix, then six passes. All 160 DDL probes matched in both modes. |
+| R3 | `just test --filter-test-case 'read view' --sequenced --no-spinner` | Two failures before the visibility fix, then six passes. R7 extends this group. All 160 DDL probes matched in both modes. |
 | R4 | `just test --filter-test-case EXPLAIN --sequenced --no-spinner` and the `Equality-index lookup paths` list | Both new tests failed initially. All 44 plan tests and 168 index tests passed after checking the changed expectations against MySQL. Plan metadata matched on 127 inputs. The 39 remaining plan-row differences are listed by category in the linked comparison. |
 | R5 | `just package-check` and Release torture `suite` and `contracts` | Consumer returned 42. Four workloads passed. Both contract runs exited 2 with the same nine case differences after normalizing temporary database names. |
 | R6 | `just check` with the final source and assertions | Pending. |
+| R7 | Read-view group and 30 additional MySQL probes across projection, filter, lookup, HAVING and ordering | The new test failed with 1412 on `e5c535df`. All seven tests passed on the fix. SQL reply differences fell from 13 at baseline to nine in the first build and zero in both final modes. Sixteen diagnostic plans still differed. |
