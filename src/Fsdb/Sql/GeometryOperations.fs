@@ -519,7 +519,7 @@ let private geographicCrossTrackDistance referenceSystem point start endpoint =
             (geographicPointDistance referenceSystem point endpoint)
     if Double.IsFinite best then min best endpointDistance else endpointDistance
 
-let private geographicPointSegmentDistance referenceSystem point start endpoint =
+let private geographicProjectedDistance referenceSystem point start endpoint =
     // Boost orders endpoints by longitude, then starts same-longitude
     // meridian segments at the latitude with smaller absolute value.
     let start, endpoint =
@@ -548,13 +548,6 @@ let private geographicPointSegmentDistance referenceSystem point start endpoint 
                 pointDistance point (0.0, pointLongitude)
             else
                 geographicCrossTrackDistance referenceSystem point start endpoint
-
-let internal geographicPointLineDistance referenceSystem point lines =
-    lines
-    |> List.collect List.pairwise
-    |> List.fold (fun minimum (start, endpoint) ->
-        let distance = geographicPointSegmentDistance referenceSystem point start endpoint
-        Some(match minimum with None -> distance | Some current -> min current distance)) None
 
 [<RequireQualifiedAccess>]
 type internal GeographicPointLinePosition =
@@ -660,6 +653,27 @@ let internal geographicVertexDistance referenceSystem firstPoint secondPoint =
                 let poleArc = if south + north < 0.0 then -(arc pole) else arc pole
                 abs (2.0 * poleArc - arc south - arc north)
         | _ -> geographicVertexDistanceRadians referenceSystem first second
+
+let private geographicPointSegmentDistance referenceSystem point start endpoint =
+    let latitude, longitude = point
+    let startLatitude, startLongitude = start
+    let endLatitude, endLongitude = endpoint
+    let onMeridian =
+        longitude = startLongitude && longitude = endLongitude
+        && min startLatitude endLatitude <= latitude && latitude <= max startLatitude endLatitude
+
+    // An inverse calculation can round identical coordinates to a nonzero
+    // distance. Resolve exact incidence before projecting onto the geodesic.
+    if point = start || point = endpoint || onMeridian then 0.0
+    elif start = endpoint then geographicVertexDistance referenceSystem point start
+    else geographicProjectedDistance referenceSystem point start endpoint
+
+let internal geographicPointLineDistance referenceSystem point lines =
+    lines
+    |> List.collect List.pairwise
+    |> List.fold (fun minimum (start, endpoint) ->
+        let distance = geographicPointSegmentDistance referenceSystem point start endpoint
+        Some(match minimum with None -> distance | Some current -> min current distance)) None
 
 // MySQL corrects WKB geographic rings with Boost's ellipsoidal area strategy.
 // This retains its Andoyer spherical term and prime-meridian correction for

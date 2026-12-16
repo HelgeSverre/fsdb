@@ -20387,6 +20387,26 @@ let tests =
                         | ResultSet(_, [ [ Some "1" ] ]) -> ()
                         | result -> failtestf "expected MySQL geographic point-line distance for %s, got %A" expression result
 
+                testCase "geographic distance recognizes endpoints and bounded meridian segments"
+                <| fun _ ->
+                    let store = newStore ()
+                    let cases =
+                        [ "3 1", "3 1,5 3", 0.0
+                          "3 1", "5 3,3 1", 0.0
+                          "2 1", "1 1,3 1", 0.0
+                          "2 1", "3 1,1 1", 0.0
+                          "4 1", "1 1,3 1", 110577.2256877041
+                          "4 1", "3 1,3 1", 110577.2256877041
+                          "2 1.00001", "1 1,3 1", 1.1083710758771002 ]
+                    for point, segment, expected in cases do
+                        let expression = $"ST_Distance(ST_GeomFromText('POINT({point})',4326),ST_GeomFromText('LINESTRING({segment})',4326))"
+                        let sql =
+                            if expected = 0.0 then $"SELECT {expression}=0"
+                            else sprintf "SELECT ABS(%s-%.17g)<0.01" expression expected
+                        match runDefault store sql with
+                        | ResultSet(_, [ [ Some "1" ] ]) -> ()
+                        | result -> failtestf "expected %g metres for %s, got %A" expected expression result
+
                 testCase "tiny geographic latitude offsets retain MySQL distance"
                 <| fun _ ->
                     let store = newStore ()
