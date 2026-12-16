@@ -20355,7 +20355,6 @@ let tests =
                 testCase "geographic point-to-line distance follows geodesic segments"
                 <| fun _ ->
                     let store = newStore ()
-                    let oracle = geographicOracle
                     let point = "ST_GeomFromText('POINT(51 5)',4326)"
                     let line = "ST_GeomFromText('LINESTRING(50 0,50 10)',4326)"
                     let multiline = "ST_GeomFromText('MULTILINESTRING((50 0,50 10),(60 0,60 10))',4326)"
@@ -20373,17 +20372,17 @@ let tests =
                           "ST_Distance(ST_GeomFromText('POINT(10 180)',4326),ST_GeomFromText('LINESTRING(10 170,10 -170)',4326))", 16821.245675958886, 0.01
                           "ST_Distance(ST_GeomFromText('POINT(-20 100)',4326),ST_GeomFromText('LINESTRING(-10 90,-30 110)',4326))", 71223.12145876266, 0.01
                           "ST_Distance(ST_GeomFromText('POINT(2.5 1.00001)',4326),ST_GeomFromText('LINESTRING(1 1,3 1)',4326))", 2.168963456525661, 0.01
-                          "ST_Distance(ST_GeomFromText('POINT(3 1.00001)',4326),ST_GeomFromText('LINESTRING(3 1,3 3)',4326))", oracle 0.0950425203706804 0.0, 0.000000001
+                          "ST_Distance(ST_GeomFromText('POINT(3 1.00001)',4326),ST_GeomFromText('LINESTRING(3 1,3 3)',4326))", geographicOracle 0.0950425203706804 0.0, 0.000000001
                           "ST_Distance(ST_GeomFromText('POINT(86.00001 1.00001)',4326),ST_GeomFromText('LINESTRING(86 1,88 1)',4326))", 0.0, 0.000000001
                           "ST_Distance(ST_GeomFromText('POINT(71.00001 1.00001)',4326),ST_GeomFromText('LINESTRING(71 1,73 1)',4326))", 0.3691980556077172, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(71.00001 2.99999)',4326),ST_GeomFromText('LINESTRING(73 3,71 3)',4326))", 0.3691980556077172, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(72 1.00001)',4326),ST_GeomFromText('LINESTRING(71 1,73 1)',4326))", 0.3302323744957476, 0.000001
-                          "ST_Distance(ST_GeomFromText('POINT(-72 1.00001)',4326),ST_GeomFromText('LINESTRING(-74 1,-72 1)',4326))", oracle 0.3302323746533245 0.3437167531193936, 0.000001
+                          "ST_Distance(ST_GeomFromText('POINT(-72 1.00001)',4326),ST_GeomFromText('LINESTRING(-74 1,-72 1)',4326))", geographicOracle 0.3302323746533245 0.3437167531193936, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(63 2.99999)',4326),ST_GeomFromText('LINESTRING(63 1,63 3)',4326))", 0.6248880811626059, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(85 1.00001)',4326),ST_GeomFromText('LINESTRING(83 1,85 1)',4326))", 2.292442812297069, 0.000001
-                          "ST_Distance(ST_GeomFromText('POINT(88 1.00001)',4326),ST_GeomFromText('LINESTRING(86 1,88 1)',4326))", oracle 2.453529708822276 0.09535991608716497, 0.000001
+                          "ST_Distance(ST_GeomFromText('POINT(88 1.00001)',4326),ST_GeomFromText('LINESTRING(86 1,88 1)',4326))", geographicOracle 2.453529708822276 0.09535991608716497, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(-22.4112404375 -58.7649259510)',4326),ST_GeomFromText('LINESTRING(-23.4112404565 -58.7649259700,-21.4112404565 -58.7649259700)',4326))", 0.09508796521934057, 0.000001
-                          "ST_Distance(ST_GeomFromText('POINT(24.6098237884 -33.1929713656)',4326),ST_GeomFromText('LINESTRING(24.2120071586 -33.1929725175,25.0076404183 -33.1929725175)',4326))", oracle 0.13448733821363681 0.16456785462786414, 0.000001
+                          "ST_Distance(ST_GeomFromText('POINT(24.6098237884 -33.1929713656)',4326),ST_GeomFromText('LINESTRING(24.2120071586 -33.1929725175,25.0076404183 -33.1929725175)',4326))", geographicOracle 0.13448733821363681 0.16456785462786414, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(19.137255381 -154.411051972)',4326),ST_GeomFromText('LINESTRING(20.914019769 -151.996558329,16.414606136 -157.532343566)',4326))", 11467.670267413752, 0.01
                           "ST_Distance(ST_GeomFromText('POINT(57.483429302 -136.870890788)',4326),ST_GeomFromText('LINESTRING(58.826935156 -132.179573559,57.265371549 -141.583629170)',4326))", 71050.4664908598, 0.01
                           "ST_Distance(ST_GeomFromText('POINT(0 150)',4326),ST_GeomFromText('LINESTRING(10 20,10 150)',4326))", 1105843.247087976, 0.01 ]
@@ -20435,14 +20434,13 @@ let tests =
                 testCase "geographic vertex distances use MySQL SRS radians and Andoyer rounding"
                 <| fun _ ->
                     let store = newStore ()
-                    let oracle = geographicOracle
                     let cases =
-                        [ "POINT(11 1)", "POINT(11 1.000001)", oracle 0.13442559420574163 0.09505324922791099
+                        [ "POINT(11 1)", "POINT(11 1.000001)", geographicOracle 0.13442559420574163 0.09505324922791099
                           "POINT(43 2.99999)", "POINT(43 3)", 0.8188541524346334
                           "POINT(73 2.99999)", "POINT(73 3)", 0.31618400687144826
-                          "POINT(83 2.99999)", "POINT(83 3)", oracle 0.09535557147078573 0.13485314242182217
-                          "POINT(88 1.00001)", "POINT(88 1)", oracle 0.0 0.09535991608716497
-                          "POINT(88 2.99999)", "POINT(88 3)", oracle 0.0 0.09535991608716497 ]
+                          "POINT(83 2.99999)", "POINT(83 3)", geographicOracle 0.09535557147078573 0.13485314242182217
+                          "POINT(88 1.00001)", "POINT(88 1)", geographicOracle 0.0 0.09535991608716497
+                          "POINT(88 2.99999)", "POINT(88 3)", geographicOracle 0.0 0.09535991608716497 ]
                     for first, second, expected in cases do
                         let expression = sprintf "ST_Distance(ST_GeomFromText('%s',4326),ST_GeomFromText('%s',4326))" first second
                         let sql = sprintf "SELECT ABS(%s-%.17g)<0.000000001" expression expected
