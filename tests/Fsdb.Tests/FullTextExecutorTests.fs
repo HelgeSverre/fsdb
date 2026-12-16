@@ -473,12 +473,12 @@ let tests =
               Expect.equal cjkLeftActual cjkControl "MySQL 8.4 ngram left-join ON bound preserves results and scores"
               Expect.isLessThan calls 30 "the right-side ON bound restricts CJK candidate preparation"
               let cjkLeftTransitive =
-                  "SELECT d.id," + cjkScore + " FROM owners o LEFT JOIN cjk_docs d"
+                  "SELECT d.observed AS id," + cjkScore + " FROM owners o LEFT JOIN cjk_docs d"
                   + " ON d.owner_id=o.id WHERE o.id=42"
                   + " AND MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE) ORDER BY d.id"
               calls <- 0
               Expect.equal (execute cjkLeftTransitive) cjkControl "preserved owner equality retains CJK scores"
-              Expect.isLessThan calls 30 "the owner key narrows nullable CJK scoring candidates"
+              Expect.equal calls 10 "the join reuses each document's prepared virtual value"
               let cjkLeftOnOwner =
                   "SELECT d.id," + cjkScore + " FROM owners o LEFT JOIN cjk_docs d"
                   + " ON d.owner_id=o.id AND o.id=42 WHERE o.id IN(42,43)"

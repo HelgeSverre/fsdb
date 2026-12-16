@@ -14955,9 +14955,11 @@ and private prepareJoinSource
             { Sources = sources; Columns = sources |> List.collect snd; Rows = rows; PhysicalTable = None })
     | FromItem.Qualified joinQualifier ->
         let qualifier = joinQualifier.ToLowerInvariant()
+        let predicate = Map.tryFind qualifier sourcePredicates
 
         match Map.tryFind qualifier sourceOverrides with
-        | Some source -> Ok(source.Columns, source.Rows, source.PhysicalTable)
+        // Scored sources already contain their generated values.
+        | Some source -> Ok source
         | None ->
             match item with
             | (FromLateral _ | FromJsonTable _) when scope.LateralOuter.IsSome ->
@@ -14975,21 +14977,17 @@ and private prepareJoinSource
                 resolveFromItemWithOuter store registry dbName scope.QueryOuter item
                 |> Result.map (fun (columns, rows) -> columns, rows :> Value[] seq, None)
 
-        |> Result.bind (fun (columns, rows, physicalTable) ->
-            let predicate = Map.tryFind qualifier sourcePredicates
-            let rows =
-                if Map.containsKey qualifier sourceOverrides then
-                    rows
-                else
-                    narrowPhysicalSourceRows store registry item physicalTable predicate rows
-
-            prepareVirtualRows store registry dbName joinQualifier columns rows
-            |> Result.bind (fun rows ->
-                match predicate with
-                | None -> Ok { Sources = [ joinQualifier, columns ]; Columns = columns; Rows = rows; PhysicalTable = physicalTable }
-                | Some predicate ->
-                    filterSourceRows store registry dbName outer joinQualifier columns predicate rows
-                    |> Result.map (fun rows -> { Sources = [ joinQualifier, columns ]; Columns = columns; Rows = rows; PhysicalTable = None })))
+            |> Result.bind (fun (columns, rows, physicalTable) ->
+                narrowPhysicalSourceRows store registry item physicalTable predicate rows
+                |> prepareVirtualRows store registry dbName joinQualifier columns
+                |> Result.map (fun rows ->
+                    { Sources = [ joinQualifier, columns ]; Columns = columns; Rows = rows; PhysicalTable = physicalTable }))
+        |> Result.bind (fun source ->
+            match predicate with
+            | None -> Ok source
+            | Some predicate ->
+                filterSourceRows store registry dbName outer joinQualifier source.Columns predicate source.Rows
+                |> Result.map (fun rows -> { source with Rows = rows; PhysicalTable = None }))
 
 and private restoreRightJoinRow rightWidth (row: Value[]) =
     Array.append row.[rightWidth..] row.[..rightWidth - 1]
