@@ -20378,6 +20378,7 @@ let tests =
                           "ST_Distance(ST_GeomFromText('POINT(71.00001 1.00001)',4326),ST_GeomFromText('LINESTRING(71 1,73 1)',4326))", 0.3691980556077172, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(71.00001 2.99999)',4326),ST_GeomFromText('LINESTRING(73 3,71 3)',4326))", 0.3691980556077172, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(72 1.00001)',4326),ST_GeomFromText('LINESTRING(71 1,73 1)',4326))", 0.3302323744957476, 0.000001
+                          "ST_Distance(ST_GeomFromText('POINT(-72 1.00001)',4326),ST_GeomFromText('LINESTRING(-74 1,-72 1)',4326))", oracle 0.3302323746533245 0.3437167531193936, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(63 2.99999)',4326),ST_GeomFromText('LINESTRING(63 1,63 3)',4326))", 0.6248880811626059, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(85 1.00001)',4326),ST_GeomFromText('LINESTRING(83 1,85 1)',4326))", 2.292442812297069, 0.000001
                           "ST_Distance(ST_GeomFromText('POINT(88 1.00001)',4326),ST_GeomFromText('LINESTRING(86 1,88 1)',4326))", oracle 2.453529708822276 0.09535991608716497, 0.000001
@@ -20414,6 +20415,10 @@ let tests =
                 <| fun _ ->
                     let store = newStore ()
                     let origin = "ST_GeomFromText('POINT(0 1)',4326)"
+                    let nanometre = "ST_GeomFromText('POINT(0.00000000000001 1)',4326)"
+                    match runDefault store $"SELECT ABS(ST_Distance({origin},{nanometre})-0.0000000011057302444142153)<0.000000000001" with
+                    | ResultSet(_, [ [ Some "1" ] ]) -> ()
+                    | result -> failtestf "expected a nonzero meridian arc, got %A" result
                     let latitudeOffset = "ST_GeomFromText('POINT(0.0000000001 1)',4326)"
                     let longitudeOffset = "ST_GeomFromText('POINT(0 1.0000000001)',4326)"
                     let equator = "ST_GeomFromText('LINESTRING(0 0,0 2)',4326)"

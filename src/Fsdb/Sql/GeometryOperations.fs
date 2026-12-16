@@ -507,27 +507,25 @@ let private vertexDistanceRadians ellipsoid first second =
     let firstLatitude, firstLongitude = first
     let secondLatitude, secondLongitude = second
 
-    if equalGeographicCoordinates first second then
-        0.0
-    else
-        let south, north = min firstLatitude secondLatitude, max firstLatitude secondLatitude
-        let longitudeDelta = longitudeDistanceRadians firstLongitude secondLongitude
-        let pole = Math.PI / 2.0
-        let sameMeridian =
-            boostGeoEqual longitudeDelta 0.0 || (boostGeoEqual south (-pole) && boostGeoEqual north pole)
+    // A meridian arc can be nonzero even when the latitudes compare equal
+    // at machine precision. Preserve it when seeding a segment projection.
+    let south, north = min firstLatitude secondLatitude, max firstLatitude secondLatitude
+    let longitudeDelta = longitudeDistanceRadians firstLongitude secondLongitude
+    let pole = Math.PI / 2.0
+    let sameMeridian =
+        boostGeoEqual longitudeDelta 0.0 || (boostGeoEqual south (-pole) && boostGeoEqual north pole)
 
-        if sameMeridian || boostGeoEqual (abs longitudeDelta) Math.PI then
-            // The point strategy uses a first-order arc along a meridian.
-            let n = ellipsoid.Flattening / (2.0 - ellipsoid.Flattening)
-            let scale = ellipsoid.Major / (1.0 + n)
-            let arc latitude = scale * distanceMultiplyAdd (-1.5 * n, sin (2.0 * latitude), latitude)
-            if sameMeridian then
-                arc north - arc south
-            else
-                let poleArc = if south + north < 0.0 then -(arc pole) else arc pole
-                abs (2.0 * poleArc - arc south - arc north)
+    if sameMeridian || boostGeoEqual (abs longitudeDelta) Math.PI then
+        let n = ellipsoid.Flattening / (2.0 - ellipsoid.Flattening)
+        let scale = ellipsoid.Major / (1.0 + n)
+        let arc latitude = scale * distanceMultiplyAdd (-1.5 * n, sin (2.0 * latitude), latitude)
+        if sameMeridian then
+            arc north - arc south
         else
-            distanceInverse ellipsoid first second
+            let poleArc = if south + north < 0.0 then -(arc pole) else arc pole
+            abs (2.0 * poleArc - arc south - arc north)
+    elif equalGeographicCoordinates first second then 0.0
+    else distanceInverse ellipsoid first second
 
 let internal geographicVertexDistance referenceSystem first second =
     vertexDistanceRadians (geographicEllipsoid referenceSystem)
