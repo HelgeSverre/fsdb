@@ -234,10 +234,7 @@ let private fullTextWriteWaits =
     ]
 
 let private outerViewWaits =
-    let run session sql =
-        let next, result = handle session sql
-        TestSupport.Sql.expectOk result sql
-        next
+    let run = TestSupport.Sql.runOk
 
     let connection store isolation id =
         run (create id store) $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
@@ -1682,11 +1679,28 @@ let tests =
                   run reader "ROLLBACK" (Affected 0UL) |> ignore
               Expect.equal (attempt "INSERT INTO gate VALUES (15,0)") (Affected 1UL) "rollback releases the range"
 
+          testCase "read gaps survive rollback to an active engine savepoint" <| fun _ ->
+              for isolation, locking, prior, waits in
+                  [ "SERIALIZABLE", "", [], false
+                    "SERIALIZABLE", "", [ "UPDATE items SET x=x+1 WHERE id=1" ], true
+                    "REPEATABLE READ", " FOR UPDATE", [ "SELECT x FROM items WHERE id=1" ], true ] do
+                  let owner =
+                      TestSupport.Sql.sessionWith
+                          ([ "CREATE TABLE items(id INT PRIMARY KEY,x INT)"
+                             "INSERT INTO items VALUES(1,10),(4,40)"
+                             $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"; "BEGIN" ]
+                           @ prior @ [ "SAVEPOINT s"; $"SELECT x FROM items WHERE id=2{locking}"; "ROLLBACK TO s" ])
+                  let writer = create 2 owner.Store
+                  let pending = Threading.Tasks.Task.Run(fun () -> handle writer "INSERT INTO items VALUES(2,20)" |> snd)
+                  let observed, blocked = observeLockWait owner.Store pending 3.0
+                  TestSupport.Sql.runOk owner "COMMIT" |> ignore
+                  Expect.isTrue observed isolation
+                  Expect.equal blocked waits isolation
+                  Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 5.0)) "commit releases the gap"
+                  Expect.equal pending.Result (Affected 1UL) isolation
+
           testCase "serializable ordered ranges without LIMIT lock the scan through its last probe" <| fun _ ->
-              let run session sql =
-                  let next, result = handle session sql
-                  TestSupport.Sql.expectOk result sql
-                  next
+              let run = TestSupport.Sql.runOk
               for index, order, locked in
                   [ "id", "seq", [ 20; 30 ]
                     "id", "1 DESC", [ 10; 20; 30 ]

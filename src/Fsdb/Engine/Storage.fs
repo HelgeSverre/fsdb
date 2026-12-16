@@ -1239,10 +1239,10 @@ let internal transactionGapLocks (store: Store) =
 
 let private writeGapPrefix = "write:"
 
-let internal releaseLaterGapLocks (store: Store) (retained: RowLockStripe list) =
+let private releaseLaterGapLocks (store: Store) (retained: RowLockStripe list) =
     store.TransactionLocks |> Option.iter (fun context ->
         transactionGapLocks store
-        // A write's gap survives rollback to an already active engine savepoint.
+        // Reopening a read cursor can discard its probes but must keep write gaps.
         |> List.filter (fun stripe ->
             stripe.Gap |> Option.forall (fun (name, _) -> not (name.StartsWith(writeGapPrefix, StringComparison.Ordinal))))
         |> List.filter (fun stripe -> not (retained |> List.exists (fun saved -> obj.ReferenceEquals(saved, stripe))))

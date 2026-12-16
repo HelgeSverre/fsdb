@@ -75,12 +75,13 @@ module Sql =
         | Err(code, message) -> failtestf "%s failed (%d): %s" context code message
         | _ -> ()
 
+    let runOk session sql =
+        let next, result = Fsdb.QueryHandler.handle session sql
+        expectOk result sql
+        next
+
     let sessionWith statements =
-        let execute session sql =
-            let next, result = Fsdb.QueryHandler.handle session sql
-            expectOk result sql
-            next
-        List.fold execute (Fsdb.Session.create 1 (Fsdb.Storage.create ())) statements
+        List.fold runOk (Fsdb.Session.create 1 (Fsdb.Storage.create ())) statements
 
     let joinedKeyFixture definition =
         let session =

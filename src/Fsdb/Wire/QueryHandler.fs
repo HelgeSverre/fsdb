@@ -3453,6 +3453,7 @@ let private savepoint (name: string) (session: Session) : Session * QueryResult 
 let private rollbackToSavepoint (name: string) (session: Session) : Session * QueryResult =
     match session.Tx |> Option.bind (fun tx -> Map.tryFind name tx.Savepoints |> Option.map (fun seed -> tx, seed)) with
     | Some(tx, savepoint) ->
+        // An active engine retains both row and gap locks through partial rollback.
         let resetEngine = not savepoint.EngineActive
         let engineLocked = tx.EngineAccess = LockedEngine || Storage.transactionLockStructCount tx.Snapshot <> 0UL
                            || Storage.transactionRollbackWork tx.Snapshot > 0L
@@ -3467,8 +3468,6 @@ let private rollbackToSavepoint (name: string) (session: Session) : Session * Qu
                 Storage.bumpAutoIncrementsIntoChanged session.Store tx.BaseCatalog tx.Snapshot.Catalog
             Storage.releaseTransactionLocks tx.Snapshot
             removeTransactionView session
-        else
-            Storage.releaseLaterGapLocks tx.Snapshot savepoint.GapLocks
 
         if not resetEngine && savepoint.Seeded then
             let catalog = Storage.bumpAutoIncrements tx.Snapshot.Catalog savepoint.Catalog
