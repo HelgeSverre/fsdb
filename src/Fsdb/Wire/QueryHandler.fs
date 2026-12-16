@@ -959,13 +959,15 @@ let private rebaseTransactionSnapshot (session: Session) (tx: Transaction) : Cat
 
     rebaseTransactionOnto tx baseCatalog transactionSnapshot
 
+let private openBlockingRead (session: Session) refresh strength plan =
+    match Storage.lockPrimaryRead (lockWaitTimeout session) session.Store refresh strength plan with
+    | Storage.ReadPrimary current -> current
+    | _ -> invalidOp "A blocking cursor cannot skip locked rows"
+
 let private openPrimaryRead (session: Session) refresh strength planningStore (source: TableRef) = function
     | Executor.NoPrimaryScan select -> planningStore, select, 0
     | Executor.LockAggregateInput(scans, select) ->
-        let acquire _ plan =
-            match Storage.lockPrimaryRead (lockWaitTimeout session) session.Store refresh strength plan with
-            | Storage.ReadPrimary current -> current
-            | _ -> invalidOp "Aggregate inputs require a blocking cursor"
+        let acquire _ plan = openBlockingRead session refresh strength plan
         List.fold acquire planningStore scans, select, 0
     | Executor.LockPrimaryRead(plan, select, keys) ->
         match Storage.lockPrimaryRead (lockWaitTimeout session) session.Store refresh strength plan with
@@ -4107,6 +4109,16 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
             | None, _, ResultSet _ -> Err(1172, "Result consisted of more than one row"), []
             | None, _, _ -> result, types
 
+        let lockProjectionPoints (current: Store) select =
+            match session.Tx with
+            | Some tx when tx.Isolation = Serializable && retainsTransactionAfterStatement session ->
+                let refresh () = rebaseTransactionSnapshot session tx |> snd
+                for plan in Executor.projectionPointReads current registry dbName select do
+                    let key = CatalogOverlay.tableKey plan.ReadDatabase plan.ReadTableName
+                    if not (current.TableShadows.ContainsKey key) then
+                        openBlockingRead session refresh ShareLock plan |> ignore
+            | _ -> ()
+
         let evaluate () =
             Executor.withSynchronousVariableContext variables (fun () ->
                 match stmt with
@@ -4151,6 +4163,7 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                                         | _ -> store, select)
                                     |> Option.defaultWith (fun () -> consistentReadStore (), select)
                                 | _ -> consistentReadStore (), select
+                            lockProjectionPoints readStore readSelect
                             let result, types, count, values = Executor.runTopLevelSelect readStore registry dbName readSelect
                             match result with
                             | ResultSet(_, rows) when consumedOffset > 0 ->
@@ -4179,7 +4192,11 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                                 else Ok()
 
                             match safety with
-                            | Ok() -> Executor.executeAs store registry dbName ids foundRows (accountOf session) stmt
+                            | Ok() ->
+                                match stmt with
+                                | Explain(_, Select select) -> lockProjectionPoints store select
+                                | _ -> ()
+                                Executor.executeAs store registry dbName ids foundRows (accountOf session) stmt
                             | Error(code, message) -> ids, Err(code, message))
 
                     let metadata =

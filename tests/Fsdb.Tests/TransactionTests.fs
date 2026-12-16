@@ -324,6 +324,25 @@ let private sharedReadWaits =
                   "UPDATE items SET x=" + point + " WHERE id=88", update, false ] do
                 check "SERIALIZABLE" [] [ sql ] change waits |> ignore
 
+        testCase "planning a constant scalar key locks it even inside an unused projection branch" <| fun _ ->
+            let skipped = $"IF(FALSE,{point},0)"
+            let count = "(SELECT COUNT(*) FROM other)"
+            let missing = "(SELECT x FROM other WHERE id=2)"
+            for query, change, waits in
+                [ $"SELECT {skipped}", update, true
+                  $"SELECT CASE WHEN 0 THEN {missing} ELSE 0 END", insert, true
+                  "SELECT COALESCE(5,(SELECT COUNT(*) FROM other WHERE id=1))", update, true
+                  $"SELECT {skipped} FROM items WHERE id=1", update, true
+                  $"SELECT {skipped} FROM items WHERE id=1", "UPDATE items SET x=x+1 WHERE id=1", true
+                  $"SELECT {skipped} FROM items WHERE id=99", update, false
+                  $"SELECT {skipped} WHERE FALSE", update, false
+                  $"SELECT {skipped} LIMIT 0", update, false
+                  $"SELECT IF(FALSE,{count},0)", update, false
+                  $"EXPLAIN SELECT {point}", update, true
+                  $"EXPLAIN SELECT {count}", update, false ] do
+                check "SERIALIZABLE" [] [ query ] change waits |> ignore
+            check "REPEATABLE READ" [] [ "SELECT " + skipped ] update false |> ignore
+
         testCase "only evaluated assignment branches contribute reads to commit validation" <| fun _ ->
             for expression, waits in
                 [ $"IF(id=1,0,{point})", false

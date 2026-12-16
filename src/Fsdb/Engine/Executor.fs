@@ -41087,10 +41087,17 @@ let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (sele
                         { select with OrderBy = order }
                     else select
                 LockPrimaryRead(plan, readSelect, keys)
-            if not (List.forall simpleProjection select.Projections) then None
+            let exactRead = lazy (if forcedSecondary || keys.IsEmpty then None else exact ())
+            let supportedProjection (projection: Projection) =
+                simpleProjection projection
+                || (protectGaps && wait = WaitForLocks && select.OrderBy.IsEmpty
+                    && (primaryIsOnlyChoice || exactRead.Value.IsSome)
+                    && containsSubqueryExpr projection.Expression && onlyScalarSubqueries projection.Expression
+                    && not (containsAggregate registry projection.Expression))
+
+            if not (List.forall supportedProjection select.Projections) then None
             else
-                let exactRead = if forcedSecondary || keys.IsEmpty then None else exact ()
-                exactRead
+                exactRead.Value
                 |> Option.map (fun access -> prepare (access, None))
                 |> Option.orElseWith (fun () ->
                     if fullScanShape && select.Where.IsSome && knownHint ()
@@ -41143,7 +41150,7 @@ let private aggregateScans store (select: SelectStmt) keys (plan: Storage.Primar
 let internal tryPrimaryRead protectGaps wait store registry dbName (select: SelectStmt) =
     let rows = tryPrimaryRows protectGaps wait store registry dbName
     let aggregate =
-        if wait <> WaitForLocks || select.OrderBy.Length > 0 || select.CalculateFoundRows then None
+        if wait <> WaitForLocks || not select.OrderBy.IsEmpty || select.CalculateFoundRows then None
         else select.Projections |> List.map (aggregateInput registry) |> tryAllSome
     match aggregate with
     | None -> rows select
@@ -41157,6 +41164,36 @@ let internal tryPrimaryRead protectGaps wait store registry dbName (select: Sele
                 let scans = aggregateScans store select keys { plan with ReadGaps = protectGaps }
                 LockAggregateInput(scans, select)
             | _ -> NoPrimaryScan select)
+
+// A constant table is resolved during optimization, before IF or CASE chooses
+// a branch. A zero limit, an impossible filter or a missing outer const row
+// prevents that lookup. A scan that happens to return no rows does not.
+let internal projectionPointReads store registry dbName (select: SelectStmt) =
+    let scalar = function Subquery query -> Some query | _ -> None
+    let candidates = select.Projections |> List.collect (fun projection -> Expression.collect scalar projection.Expression)
+    let unreachable predicate =
+        let context = contextFactory store registry dbName Map.empty Map.empty None [||]
+        match tryClosedNumericValue context (boundPlanningExpression predicate), select.From with
+        | Some value, _ -> truthy value <> Some true
+        | None, Some(FromTable source) when isPlainRowPredicate predicate ->
+            tryEqualityAccessWith CandidateNarrowing store registry dbName source select.Where
+            |> Option.exists (fun plan -> plan.Unique && plan.UsesFullKey && plan.CandidateCount = 0)
+        | _ -> false
+
+    let point query =
+        match tryPrimaryRead true WaitForLocks store registry dbName query with
+        | Some(LockPrimaryRead(plan, _, _))
+        | Some(LockAggregateInput([ plan ], _)) ->
+            match plan.ReadAccess with
+            | Storage.PrimaryPoint _ -> Some plan
+            | _ -> None
+        | _ -> None
+
+    if candidates.IsEmpty || not select.Ctes.IsEmpty || not select.Joins.IsEmpty
+       || not select.GroupBy.IsEmpty || select.Having.IsSome || not select.Locking.IsEmpty
+       || (not select.CalculateFoundRows && zeroLimitWithoutOffset select.Limit select.Offset)
+       || Option.exists unreachable select.Where then []
+    else candidates |> List.choose point |> List.distinct
 
 let internal selectLockedPrimaryKeys consumedInIndexOrder qualifier keys values (select: SelectStmt) =
     let scalarOrRow = function [ value ] -> value | values -> Row values
