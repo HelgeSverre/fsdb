@@ -244,3 +244,19 @@ reopening and test coverage. They prompted explicit checks for nonunique
 keys, moves and competing indexes. The focused Debug run at `7f5ae776`
 passed all 23 tests in `outer view waits`. Each of A1–A3 failed first in
 its own focused run.
+
+The challenge at `7f5ae776` compared the SQL records, the third-table
+reopen path and the claims to that model. Verification at `5d044aa2`
+added the single-index control to A4. A first-query delay initially looked
+like a wait. The waiter completed while the owner stayed open in the
+one-second timeout check. The wait graph regression and the 220-schedule
+repeat with a longer first-query window confirm that result.
+
+### Module boundaries
+
+| Component and callers | Decision in `a75c9f36` |
+| --- | --- |
+| Storage and its executor callers | Keep declared secondary terms separate from the cursor's implicit primary suffix. Hide column positions in `SecondaryLockIndex`. `JoinedKeyRow` names the two sets of values that the initial implementation returned as an anonymous pair. |
+| Executor and its read and write planners | Keep physical bound resolution separate from view alias mapping. Both use `viewAccessOrder` to rank exact unique lookups before longer prefixes. The private probe names its primary points explicitly. |
+| Wire handler and storage | The handler owns snapshot refresh and the order of driver and partner scans. `lockJoinedSecondaryPrefix` owns the ordered cursor's range, wait and offset arguments. The general SELECT cursor still needs its other modes. |
+| Transaction tests | Keep the shared schema and wait graph fixture. Test the same query with one composite index and with an additional shorter index. |
