@@ -1135,6 +1135,40 @@ let tests =
               | Err(1052, msg) -> Expect.stringContains msg "order clause" "expected the order-clause wording"
               | other -> failtestf "expected error 1052 (ambiguous duplicate alias), got %A" other
 
+          testCase "joined queries bind projections and WHERE before ON in direct and prepared statements"
+          <| fun _ ->
+              let connection = Fsdb.Db.create () |> Fsdb.Db.connect
+              let execute sql = connection.Query sql
+              for sql in
+                  [ "CREATE TABLE owners(id INT PRIMARY KEY)"
+                    "CREATE TABLE maps(id INT PRIMARY KEY,ref INT)"
+                    "CREATE TABLE cjk_docs(id INT PRIMARY KEY,owner_id INT,body TEXT,title TEXT,FULLTEXT(body,title) WITH PARSER ngram)"
+                    "CREATE TABLE probes(pos INT PRIMARY KEY,id INT)"
+                    "INSERT INTO probes VALUES(1,42)" ] do
+                  TestSupport.Sql.expectOk (execute sql) sql
+
+              let invalid = "owners o JOIN cjk_docs d ON d.owner_id=o.bad"
+              let nested = "owners o LEFT JOIN (maps m JOIN cjk_docs d ON d.owner_id=m.id AND o.id=m.ref) ON m.id=o.id"
+              let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
+              let ambiguous clause = Err(1052, $"Column 'id' in {clause} is ambiguous")
+              let unknown name clause = Err(1054, $"Unknown column '{name}' in '{clause}'")
+              for sql, expected in
+                  [ $"SELECT id FROM {invalid} WHERE d.missing=1", ambiguous "field list"
+                    $"SELECT o.not_here FROM {invalid} WHERE id=4", unknown "o.not_here" "field list"
+                    $"SELECT MATCH(d.invalid) AGAINST('生日') FROM {invalid} WHERE id=42", unknown "d.invalid" "field list"
+                    $"SELECT 1 FROM {invalid} WHERE id=42 LIMIT 0", ambiguous "where clause"
+                    $"SELECT COUNT(*) FROM {invalid} GROUP BY o.miss", unknown "o.bad" "on clause"
+                    $"SELECT COUNT(*) FROM {nested} WHERE d.id=42", unknown "o.id" "on clause"
+                    $"SELECT (SELECT COUNT(*) FROM {nested} WHERE id=r.id AND {score}) FROM probes r", ambiguous "where clause"
+                    $"SELECT (SELECT COUNT(*) FROM {nested} WHERE d.owner_id=r.missing AND {score}) FROM probes r", unknown "r.missing" "where clause"
+                    "SELECT 1 FROM owners o JOIN maps m ON m.id=o.first_bad JOIN cjk_docs d ON d.id=o.last_bad", unknown "o.last_bad" "on clause"
+                    "SELECT 1 FROM owners a JOIN owners b ON a.p=b.id RIGHT JOIN owners c ON b.q=c.id", unknown "a.p" "on clause"
+                    "SELECT 1 FROM owners o LEFT JOIN (maps m JOIN cjk_docs d ON d.owner_id=m.first_bad) ON m.id=o.last_bad", unknown "m.first_bad" "on clause"
+                    "SELECT id FROM owners o LEFT JOIN cjk_docs d USING(no_col) WHERE id=42", unknown "no_col" "from clause" ] do
+                  Expect.equal (execute sql) expected sql
+                  let prepared = "PREPARE binding_order FROM '" + sql.Replace("'", "''") + "'"
+                  Expect.equal (execute prepared) expected prepared
+
           testCase "WHERE a bare ambiguous column is error 1052 in the where clause"
           <| fun _ ->
               let store = newStore ()

@@ -1661,6 +1661,10 @@ type private DescribedJoinScope =
       LogicalColumns: FromItem.LogicalColumn list
       ProjectionAliases: Map<string, Result<Expr, EvalError>> }
 
+type private DescribedJoin =
+    { Scope: DescribedJoinScope
+      Conditions: (DescribedJoinScope * Expr) list }
+
 type private ColumnDescriptionError =
     | DescriptionUnavailable
     | InvalidDescription of QueryResult
@@ -3633,6 +3637,12 @@ let private aliasNodeDiagnostic resolveAlias expression =
 let rec private validateExpressionBindings resolve validateSubquery nodeDiagnostic diagnosticError validateCall expression =
     let children =
         match expression with
+        | MatchAgainst(columns, query, _) ->
+            let reference (column: MatchColumn) =
+                match column.Qualifier with
+                | Some qualifier -> QualifiedCol(qualifier, column.Name)
+                | None -> Col column.Name
+            (columns |> List.map reference) @ [ query ]
         | WindowOver(fn, over) ->
             // Window keys bind separately in their own clauses, without SELECT aliases.
             let frameExpressions =
@@ -12384,7 +12394,9 @@ and private describeQueryColumnDescriptorsInScope
         function
         | FromJoinGroup(source, joins) ->
             describeJoinChain seen dbName ctes outerScopes preceding source joins
-            |> Result.map (fun scope -> scope.Sources |> List.collect snd)
+            |> Result.bind (fun joined ->
+                validateJoinConditions seen dbName ctes outerScopes joined.Conditions
+                |> Result.map (fun () -> joined.Scope.Sources |> List.collect snd))
         | FromTable tableRef ->
             let tableDb = tableRef.Database |> Option.defaultValue dbName
 
@@ -12454,29 +12466,35 @@ and private describeQueryColumnDescriptorsInScope
             validateExpression seen dbName ctes scopes (resolveTableFunctionReference scopes) argument
             |> Result.map (fun () -> jsonTableColumnDefs columns |> List.map describeColumn)
 
-    and describeJoinSource seen dbName ctes outerScopes preceding item : Result<DescribedJoinScope, ColumnDescriptionError> =
+    and describeJoinSource seen dbName ctes outerScopes preceding item : Result<DescribedJoin, ColumnDescriptionError> =
         match item with
         | FromItem.Grouped(source, joins) -> describeJoinChain seen dbName ctes outerScopes preceding source joins
         | FromItem.Qualified qualifier ->
             sourceColumns seen dbName ctes outerScopes preceding item
             |> Result.map (fun columns ->
-                { Sources = [ qualifier, columns ]
-                  LogicalColumns = columns |> List.map (fun column -> FromItem.SourceColumn(column.Column.Name, QualifiedCol(qualifier, column.Column.Name)))
-                  ProjectionAliases = Map.empty })
+                let logical = columns |> List.map (fun column -> FromItem.SourceColumn(column.Column.Name, QualifiedCol(qualifier, column.Column.Name)))
+                { Scope = { emptyScope with Sources = [ qualifier, columns ]; LogicalColumns = logical }
+                  Conditions = [] })
 
-    and describeJoinChain seen dbName ctes outerScopes preceding source joins : Result<DescribedJoinScope, ColumnDescriptionError> =
-        let bindJoin (left: DescribedJoinScope) (right: DescribedJoinScope) join =
-            let onScope = appendScopes left right
-            let scopes = onScope :: outerScopes
-            validateExpression seen dbName ctes scopes (resolveReference scopes "on clause") join.On
-            |> Result.bind (fun () ->
-                let columnsOf qualifier =
-                    onScope.Sources |> List.tryFind (fst >> equalsIgnoreCase qualifier)
-                    |> Option.map (snd >> List.map (fun descriptor -> descriptor.Column.Name))
-                    |> Option.defaultValue []
-                FromItem.logicalJoinColumns columnsOf left.LogicalColumns join
-                |> Result.mapError (joinColumnError >> InvalidDescription)
-                |> Result.map (fun columns -> { onScope with LogicalColumns = columns }))
+    and describeJoinChain seen dbName ctes outerScopes preceding source joins : Result<DescribedJoin, ColumnDescriptionError> =
+        let bindJoin (left: DescribedJoin) (right: DescribedJoin) join =
+            let onScope = appendScopes left.Scope right.Scope
+            let columnsOf qualifier =
+                onScope.Sources |> List.tryFind (fst >> equalsIgnoreCase qualifier)
+                |> Option.map (snd >> List.map (fun descriptor -> descriptor.Column.Name))
+                |> Option.defaultValue []
+            // USING fixes the output columns immediately. ON binds after the
+            // projection and WHERE, with only its own operands in scope.
+            FromItem.logicalJoinColumns columnsOf left.Scope.LogicalColumns join
+            |> Result.mapError (joinColumnError >> InvalidDescription)
+            |> Result.map (fun columns ->
+                // MySQL visits the right operand first after normalizing RIGHT JOIN.
+                let first, last =
+                    match join.Kind with
+                    | RightJoin | NaturalRightJoin -> left, right
+                    | _ -> right, left
+                { Scope = { onScope with LogicalColumns = columns }
+                  Conditions = first.Conditions @ ((onScope, join.On) :: last.Conditions) })
 
         let describe = describeJoinSource seen dbName ctes outerScopes
         let initial, remaining =
@@ -12484,7 +12502,7 @@ and private describeQueryColumnDescriptorsInScope
             | Some(left, join, remaining) ->
                 let initial =
                     describe preceding join.Table
-                    |> Result.bind (fun right -> describe (appendScopes preceding right) left |> Result.bind (fun left -> bindJoin left right join))
+                    |> Result.bind (fun right -> describe (appendScopes preceding right.Scope) left |> Result.bind (fun left -> bindJoin left right join))
                 initial, remaining
             | None -> describe preceding source, joins
 
@@ -12496,9 +12514,16 @@ and private describeQueryColumnDescriptorsInScope
                     let lateralScope =
                         match join.Kind with
                         | RightJoin | NaturalRightJoin -> preceding
-                        | _ -> appendScopes preceding left
+                        | _ -> appendScopes preceding left.Scope
                     describe lateralScope join.Table |> Result.bind (fun right -> bindJoin left right join)))
                 (Ok initial))
+
+    and validateJoinConditions seen dbName ctes outerScopes conditions =
+        conditions
+        |> traverse (fun (scope, expression) ->
+            let scopes = scope :: outerScopes
+            validateExpression seen dbName ctes scopes (resolveReference scopes "on clause") expression)
+        |> Result.map ignore
 
     and validateExpression seen dbName ctes scopes resolve expression =
         let rec aliasSource name = function
@@ -12574,10 +12599,11 @@ and private describeQueryColumnDescriptorsInScope
         let sources =
             names |> Result.bind (fun () ->
                 match select.From with
-                | None -> Ok emptyScope
+                | None -> Ok { Scope = emptyScope; Conditions = [] }
                 | Some source -> describeJoinChain seen dbName cteMap outerScopes emptyScope source select.Joins)
         sources
-        |> Result.bind (fun scope ->
+        |> Result.bind (fun joined ->
+            let scope = joined.Scope
             let nullable = nullableJoinQualifiers select
             let scope =
                 { scope with
@@ -12634,6 +12660,7 @@ and private describeQueryColumnDescriptorsInScope
                         (resolveReference (scope :: outerScopes) (clauseLabel clause)) expression)
 
             references
+            |> Result.bind (fun _ -> validateJoinConditions seen dbName cteMap outerScopes joined.Conditions)
             |> Result.bind (fun _ -> qualifiedClauseReferences)
             |> Result.bind (fun _ -> windowReferences)
             |> Result.bind (fun _ ->
@@ -33417,27 +33444,38 @@ let private validateBindings store registry schema functionDatabase statement =
     let validateFunction = validateFunctionName registry functionDatabase
     validateBindingsWith (describeQueryColumnsCheckingFunctions functionDatabase) validateFunction store registry schema statement
 
-let private spatialArgumentBindingError store registry schema statement =
+let private preflightBindingError store registry schema statement =
+    let mutable joined = false
+    let mutable hasGeohash = false
     let mutable geometrySyntax = false
     let mutable hasGeometryRestriction = false
-    let hasGeohash =
-        statement |> Expression.statementExists (fun expression ->
-            if not geometrySyntax then
-                geometrySyntax <-
-                    match expression with
-                    | LiteralValue(VGeometry _) | Cast(_, TGeometry _) -> true
-                    | FuncCall(name, _) ->
-                        name.StartsWith("ST_", System.StringComparison.OrdinalIgnoreCase)
-                        || Functions.isGeometryConstructor name
-                        || (Functions.lookupScalarMetadata name registry
-                            |> Option.exists (fun metadata -> metadata.TypeId = TypeGeometry))
-                    | _ -> false
-            if not hasGeometryRestriction then
-                hasGeometryRestriction <- (geometryRestrictedArguments expression).IsSome
-            match expression with
-            | FuncCall(name, _) when name.EndsWith("geohash", System.StringComparison.OrdinalIgnoreCase) ->
-                (Functions.tryGeohashResultType name registry).IsSome
-            | _ -> false)
+    let inspectSelect (select: SelectStmt) =
+        match select.From, select.Joins with
+        | Some(FromJoinGroup _), _ | _, _ :: _ -> joined <- true
+        | _ -> ()
+    let inspectExpression expression =
+        if not geometrySyntax then
+            geometrySyntax <-
+                match expression with
+                | LiteralValue(VGeometry _) | Cast(_, TGeometry _) -> true
+                | FuncCall(name, _) ->
+                    name.StartsWith("ST_", System.StringComparison.OrdinalIgnoreCase)
+                    || Functions.isGeometryConstructor name
+                    || (Functions.lookupScalarMetadata name registry
+                        |> Option.exists (fun metadata -> metadata.TypeId = TypeGeometry))
+                | _ -> false
+        if not hasGeometryRestriction then
+            hasGeometryRestriction <- (geometryRestrictedArguments expression).IsSome
+        match expression with
+        | FuncCall(name, _) when name.EndsWith("geohash", System.StringComparison.OrdinalIgnoreCase) ->
+            hasGeohash <- hasGeohash || (Functions.tryGeohashResultType name registry).IsSome
+        | _ -> ()
+    Expression.iterStatementWithSelect inspectSelect inspectExpression statement
+
+    let joinedRead =
+        match statement with
+        | Select _ | Union _ -> joined
+        | _ -> false
 
     let canExposeGeometry () =
         TableLocks.directStatementAccesses schema statement
@@ -33446,9 +33484,11 @@ let private spatialArgumentBindingError store registry schema statement =
             | Ok table -> table.Columns |> List.exists (fun column -> match column.Type with TGeometry _ -> true | _ -> false)
             | Error _ -> true) // Includes stored views, whose output types are resolved by the binder.
 
-    // Bind types before planning can eliminate empty sources or unused branches.
-    if hasGeohash || (hasGeometryRestriction && (geometrySyntax || canExposeGeometry ())) then
+    // Planning can reorder join operands or skip an empty branch. Resolve
+    // names in the same order as PREPARE before those rewrites.
+    if joinedRead || hasGeohash || (hasGeometryRestriction && (geometrySyntax || canExposeGeometry ())) then
         match validateBindings store registry schema schema statement with
+        | Error((1052 | 1054 | 1109 | 1305) as code, message) when joinedRead -> Some(Err(code, message))
         | Error(1210, message) when message.StartsWith("Incorrect arguments to ", System.StringComparison.Ordinal) ->
             Some(Err(1210, message))
         | Error(3064, message) when hasGeohash -> Some(Err(3064, message))
@@ -33456,12 +33496,12 @@ let private spatialArgumentBindingError store registry schema statement =
     else None
 
 let runTopLevelSelect store registry dbName select =
-    match spatialArgumentBindingError store registry dbName (Select select) with
+    match preflightBindingError store registry dbName (Select select) with
     | Some error -> error, [], None, []
     | None -> runTopLevelSelectCore store registry dbName select
 
 let runTopLevelUnion store registry dbName first rest orderBy limit offset =
-    match spatialArgumentBindingError store registry dbName (Union(first, rest, orderBy, limit, offset)) with
+    match preflightBindingError store registry dbName (Union(first, rest, orderBy, limit, offset)) with
     | Some error -> error, [], None, []
     | None -> runTopLevelUnionCore store registry dbName first rest orderBy limit offset
 
@@ -40196,7 +40236,7 @@ let rec private executeAsWithViewSources
 
 and executeAs store registry dbName ids foundRows currentAccount stmt =
     withStatementViewMerge store dbName stmt (fun () ->
-        match spatialArgumentBindingError store registry dbName stmt with
+        match preflightBindingError store registry dbName stmt with
         | Some error -> ids, error
         | None ->
             executeAsWithViewSources { Aliases = Set.empty; Conditions = []; CallerSubqueries = None; InsertTarget = None } store registry dbName ids foundRows currentAccount stmt)

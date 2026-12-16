@@ -560,14 +560,22 @@ let internal rewriteSubqueryOuterReferencesWithColumns localColumns outputColumn
     let rules = outerReferenceRules (Some(localColumns, outputColumns)) replace
     rewriteTreeWith { rules with Replace = fun _ -> None } expression
 
-let subqueryRelationAliases statement =
-    let aliases = System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
+let internal iterStatementWithSelect visitSelect visit statement =
+    let replace expression =
+        visit expression
+        None
     let rules =
-        { plainRewriteRules (fun _ -> None) id with
+        { plainRewriteRules replace id with
             EnterSelect = fun select ->
-                relationAliases select |> List.iter (fun alias -> aliases.Add alias |> ignore)
+                visitSelect select
                 None }
     rewriteStatementWith rules statement |> ignore
+
+let subqueryRelationAliases statement =
+    let aliases = System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
+    let collect select =
+        relationAliases select |> List.iter (fun alias -> aliases.Add alias |> ignore)
+    iterStatementWithSelect collect ignore statement
     List.ofSeq aliases
 
 /// Rewrites qualified outer references in a FROM source while preserving
@@ -604,11 +612,7 @@ let mapStatementProjections map statement =
     rewriteStatementWith (plainRewriteRules (fun _ -> None) map) statement
 
 let iterStatement visit statement =
-    statement
-    |> rewriteStatement (fun expression ->
-        visit expression
-        None)
-    |> ignore
+    iterStatementWithSelect ignore visit statement
 
 /// Literal validation belongs to submission and preparation, not row evaluation.
 let literalWarnings statement =
