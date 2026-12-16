@@ -212,3 +212,35 @@ discards a transaction. A barrier-controlled regression covers text, one-shot
 bound, and reusable prepared commands, including temporary-row rollback and
 release of a conflicting key. Cancellation before dispatch keeps the open
 transaction intact.
+
+## Secondary keys in joined view updates
+
+This review starts at clean commit `fbca7c53` in the .NET 10 Fsdb library.
+It follows a joined UPDATE through a view with a single outer join, from
+`Executor.transactionWriteReadClaims` to `QueryHandler.prepareTransactionWrite`
+and the ordered secondary cursor in `Storage`. The new index descriptions
+and prefix cases are internal. No public API or on-disk format changes.
+The scope excludes general optimizer costs, standalone updates, unrelated
+isolation policies, and XA recovery.
+
+| Transition | Owner and invariant | Evidence |
+| --- | --- | --- |
+| Bind the driver | The executor uses a required equality to bind the preserved side. An optional ON condition alone cannot eliminate a driver. Unusable plans fall back to the general claims. | A2 |
+| Enumerate a prefix | Storage returns the declared key and clustered primary key of the same record. The first binds the join. The second identifies the row to change. Duplicate secondary values can name different rows. | A1, A2, A4 |
+| Wait and reopen | The ordered cursor waits for a conflicting row or pending key. On release it refreshes the snapshot. The wire handler replans the partner lookups from the surviving drivers before applying the update. | A1–A3 |
+| Retain or release | The written table needs update locks and the other tables need shared locks. A missing key protects its gap at REPEATABLE READ. READ COMMITTED allows a concurrent insert after the statement. Transaction completion releases retained locks. | A4 |
+| Publish | An explicit SERIALIZABLE writer still validates its snapshot. A rejected commit must not publish that writer's changes. | A5 |
+
+| ID | Reproduction and impact | Disposition |
+| --- | --- | --- |
+| A1 | An insert at the optional secondary key commits while the update starts. The old statement used the default and stored 65 instead of 132. | Fixed in `0313ec71`. |
+| A2 | A pending insert on the preserved side supplies a new join key. The old update changed zero rows. | Fixed in `2a1af375`. The partner ends at 694. |
+| A3 | A second joined table supplies a delta by secondary key. The old update skipped an insert or used a row that moved out. | Fixed in `1ac59b05`. Commit and rollback have distinct assertions. |
+| A4 | A shorter competing index blocked unrelated rows. Missing keys failed to protect the insertion gap. | Covered in `7f5ae776`, including three matching primary keys in one secondary lookup. |
+| A5 | A disjoint write can commit while a SERIALIZABLE writer remains open. Whole-catalog validation can reject the first writer with 1205. | Open. Making narrower waits possible exposes more such conflicts. Narrowing validation requires accounting for reads outside the locked keys, including the COUNT write-skew regression. |
+
+The three discovery reviews at `2a1af375` followed key identity, lock
+reopening and test coverage. They prompted explicit checks for nonunique
+keys, moves and competing indexes. The focused Debug run at `7f5ae776`
+passed all 23 tests in `outer view waits`. Each of A1–A3 failed first in
+its own focused run.
