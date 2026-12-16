@@ -43,6 +43,18 @@ SELECT r.id,
         AND MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)) AS with_fallback
 FROM roots r ORDER BY r.id;
 
+-- The outer key binds the owner. Only the documents have a full-text index.
+SELECT r.id,
+       (SELECT COUNT(*) FROM docs d CROSS JOIN owners o ON o.id=d.owner_id
+        WHERE o.id=r.id AND MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)) AS exact_hits,
+       (SELECT COUNT(*) FROM docs d JOIN owners o ON o.id=d.owner_id
+        WHERE o.id IN (r.id,43,NULL)
+          AND MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)) AS with_owner_43,
+       (SELECT COUNT(*) FROM owners o LEFT JOIN docs d ON o.id=d.owner_id
+        WHERE o.id BETWEEN r.id AND 45
+          AND MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)) AS through_45
+FROM roots r ORDER BY r.id;
+
 -- Repeated keys distinguish a complete search from a dependent early exit.
 CREATE TABLE probes (pos INT PRIMARY KEY, owner_id INT);
 INSERT INTO probes VALUES (1,42), (2,42), (3,42), (4,42), (5,42);

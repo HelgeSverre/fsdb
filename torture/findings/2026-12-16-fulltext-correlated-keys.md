@@ -67,6 +67,54 @@ The [executor tests](../../tests/Fsdb.Tests/FullTextExecutorTests.fs)
 count virtual column evaluations to catch full scans even when all results
 are correct. See the [30,000-document timings](../../benchmarks/results/2026-12-16-fulltext-correlated-keys.md).
 
+## Correlated join keys
+
+The filter can name the owner even when only the documents have a
+full-text index. In the [fixture](2026-12-16-fulltext-correlated-keys.sql),
+`d.owner_id=o.id` makes the outer value `r.id` usable as a lookup key for
+`docs.owner_id`. MySQL accepts `CROSS JOIN ... ON` here as an inner join.
+
+```sql
+SELECT r.id,
+       (SELECT COUNT(*) FROM docs d CROSS JOIN owners o ON o.id=d.owner_id
+        WHERE o.id=r.id
+          AND MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)) AS hits
+FROM roots r ORDER BY r.id;
+```
+
+| Root | `o.id=r.id` | `o.id IN (r.id,43,NULL)` | `o.id BETWEEN r.id AND 45` |
+|---:|---:|---:|---:|
+| 42 | 3 | 4 | 4 |
+| 43 | 1 | 1 | 1 |
+| 45 | 0 | 1 | 0 |
+| 999 | 0 | 1 | 0 |
+| 1000 | 0 | 1 | 0 |
+
+For root 43 the repeated key contributes one document. A NULL element
+cannot make a positive `IN` condition true. The remaining keys can still
+match. Fsdb checks the original predicate after probing and uses the full
+index for relevance. Local names take precedence over outer names. A text
+value such as `'042'` compared with an integer owner key can still require
+scoring across the index. The [joined lookup benchmark](../../benchmarks/results/2026-12-16-fulltext-joined-probes.md)
+compares timings and generated column evaluations for both cases.
+
+## Join diagnostics
+
+The following query contains three invalid references. MySQL 8.4.11
+reports the ambiguous `id` in the field list first (1052).
+
+```sql
+SELECT id FROM owners o JOIN docs d ON d.owner_id=o.bad WHERE d.missing=1;
+```
+
+Qualifying the projection as `o.id` exposes `d.missing` in the WHERE
+clause (1054). Removing the WHERE clause then exposes `o.bad` in the ON
+clause (1054). An invalid `USING` column fails earlier, while the server
+determines the output columns of the join. Each ON condition sees only
+the tables in its operands and any enclosing query scopes. The
+[join regressions](../../tests/Fsdb.Tests/ExecutorJoinTests.fs) check direct
+execution and SQL `PREPARE`, including grouped and right joins.
+
 ## Score cutoffs
 
 In the second corpus, four rows contain `生日` and all five contain `東京`.

@@ -148,6 +148,12 @@ No single lane is treated as proof of complete MySQL compatibility.
 
 ## Planning and correlated queries
 
+- MySQL allows `CROSS JOIN` with `ON` or `USING`. These forms work like
+  `INNER JOIN` in reads, views and joined writes. Without a condition,
+  `CROSS JOIN` returns every pair. An `ON` inside a parenthesized join
+  cannot see a sibling outside that group in the same query block.
+  [Binding examples](../torture/findings/2026-12-16-fulltext-correlated-keys.md#join-diagnostics)
+  show which error appears when several references are invalid.
 - In simple two-table equality joins on text keys, a multi-value numeric
   `IN` can move to the driving table. For example, `'①'` and `'1'` compare
   equal under `utf8mb4_0900_ai_ci`, yet only the second converts to the
@@ -289,7 +295,12 @@ The [join and write examples](../torture/findings/2026-12-15-fulltext-outer-join
 also cover grouped joins, search bounds and concurrent updates.
 
 A correlated `COUNT(*)` can use an indexed owner key alongside `MATCH`.
-Relevance still depends on the whole index. For a specific first document,
+For example, if `d.owner_id=o.id`, a condition on `o.id` can narrow the
+documents scored for each outer row. This includes compatible equality,
+`IN` and `BETWEEN` conditions. Relevance still depends on the whole index.
+See the [example with joined owners](../torture/findings/2026-12-16-fulltext-correlated-keys.md#correlated-join-keys).
+
+For a specific first document,
 use `ORDER BY` with a unique tie-breaker before `LIMIT 1`. For membership,
 `COUNT(*) > 0` avoids a [difference with repeated full-text probes](../torture/findings/2026-12-16-fulltext-correlated-keys.md#remaining-difference-with-dependent-searches)
 observed with `EXISTS` on MySQL 8.4.11.

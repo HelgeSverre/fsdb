@@ -590,9 +590,13 @@ The implemented surface targets statements used by MySQL-backed applications.
 This is an orientation map rather than an exhaustive compatibility claim; the
 current boundaries live in [GAPS.md](GAPS.md).
 
-- Queries: joins including `NATURAL`/`USING`, derived and lateral tables,
-  `GROUP BY`/`HAVING`, window functions, `UNION [ALL]`, expression subqueries,
-  ordinary and recursive CTEs, JSON paths, and `JSON_TABLE`.
+- Queries include joins, derived and lateral tables, `GROUP BY`/`HAVING`,
+  window functions, `UNION [ALL]`, expression subqueries, ordinary and
+  recursive CTEs, JSON paths, and `JSON_TABLE`. Joins support `NATURAL`
+  and `USING`. MySQL-style `CROSS JOIN` accepts an optional `ON` or `USING`.
+- [Full-text search](docs/compatibility.md#full-text-search) supports word
+  and CJK ngram indexes. A correlated search can use a joined owner's key
+  to narrow the documents it scores while retaining whole-index relevance.
 - [Spatial SQL](docs/compatibility.md#spatial-sql) includes planar and selected
   geographic predicates and overlays, configurable buffers, line interpolation,
   and `ST_Transform` among EPSG 4326, 3857, and 3395. Measurements include
