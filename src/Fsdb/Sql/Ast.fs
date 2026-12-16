@@ -683,13 +683,9 @@ and JsonTableColumn =
     /// sibling's rows carry NULL for the others' columns.
     | NestedColumns of path: string * columns: JsonTableColumn list
 
-/// `INNER`/`CROSS JOIN` require a matching row on `On` (`CROSS JOIN` has no
-/// `ON` at all — the parser gives it the always-true `Lit (VInt 1L)` so it
-/// shares `INNER JOIN`'s matching logic and produces every combination, the
-/// Cartesian product); `LEFT JOIN` keeps every left-hand row even without a
-/// match, padding the right-hand columns with `NULL`; `RIGHT JOIN` is the
-/// mirror, keeping every right-hand row and padding the left-hand columns
-/// (SQL's standard outer-join semantics either way).
+/// Conditional CROSS JOINs use InnerJoin. CrossJoin represents a Cartesian
+/// product, including a comma between table references. Outer joins preserve
+/// unmatched rows on the named side and pad the other side with NULLs.
 and JoinKind =
     | InnerJoin
     /// Inner matching with the written left source preceding the right source.

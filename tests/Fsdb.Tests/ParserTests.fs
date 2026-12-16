@@ -2901,7 +2901,7 @@ let tests =
                     | Select { Joins = [ { Kind = RightJoin } ] } -> ()
                     | other -> failtestf "expected a RightJoin, got %A" other
 
-                testCase "CROSS JOIN has no ON clause and parses to the always-true condition"
+                testCase "CROSS JOIN without a condition produces a Cartesian product"
                 <| fun _ ->
                     match parseOk "SELECT * FROM a CROSS JOIN b" with
                     | Select { Joins = [ { Kind = CrossJoin; On = Lit(VInt 1L) } ] } -> ()

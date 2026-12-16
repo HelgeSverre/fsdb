@@ -4374,63 +4374,35 @@ let private fromItem: Parser<FromItem, unit> =
     lateralTable <|> derivedTable <|> valuesTable <|> jsonTable <|> (tableRef |>> FromTable)
     <|> (between (sym "(") (sym ")") fromJoinChain |>> FromJoinGroup)
 
-/// `LEFT` and `RIGHT JOIN` require `ON` or `USING`. MySQL treats an
-/// unqualified `[INNER] JOIN` without either clause as a Cartesian product.
 let private joinKind: Parser<JoinKind, unit> =
     attempt (keyword "NATURAL" >>. keyword "LEFT" >>. optional (keyword "OUTER") >>. keyword "JOIN" >>% NaturalLeftJoin)
     <|> attempt (keyword "NATURAL" >>. keyword "RIGHT" >>. optional (keyword "OUTER") >>. keyword "JOIN" >>% NaturalRightJoin)
     <|> (keyword "NATURAL" >>. optional (keyword "INNER") >>. keyword "JOIN" >>% NaturalJoin)
+    <|> (keyword "CROSS" >>. keyword "JOIN" >>% CrossJoin)
     <|> (keyword "INNER" >>. keyword "JOIN" >>% InnerJoin)
     <|> (keyword "LEFT" >>. optional (keyword "OUTER") >>. keyword "JOIN" >>% LeftJoin)
     <|> (keyword "RIGHT" >>. optional (keyword "OUTER") >>. keyword "JOIN" >>% RightJoin)
     <|> (keyword "JOIN" >>% InnerJoin)
     <|> (keyword "STRAIGHT_JOIN" >>% StraightJoin)
 
-/// `CROSS JOIN (table | (SELECT ...) AS alias)` — no `ON` at all; encoded
-/// with the always-true `Lit (VInt 1L)` condition so `Executor.applyJoin`
-/// can run it through the exact same matching logic as `INNER JOIN` (every
-/// pair "matches") instead of a separate Cartesian-product code path.
-/// `fromItem` (not `tableRef`) so a derived-table right side parses too —
-/// MySQL accepts `CROSS JOIN (SELECT ...) AS alias` the same as it does for
-/// `JOIN`/`LEFT JOIN`.
-let private crossJoinClause: Parser<Join, unit> =
-    attempt (keyword "CROSS" >>. keyword "JOIN" >>. fromItem)
-    |>> fun table -> { Kind = CrossJoin; Table = table; On = Lit(VInt 1L); Using = [] }
-
-/// `JOIN ... USING (col, ...)`'s column list — the equi-keys are resolved by
-/// name at execution time (`Executor.applyJoin`), so the parser only carries
-/// the names. MySQL's `USING (...)` can't be combined with an `ON`, which
-/// the grammar below rejects naturally by not consuming an `ON` after it.
 let private usingClause: Parser<string list, unit> =
     keyword "USING" >>. between (sym "(") (sym ")") (sepBy1 identifier (sym ","))
 
-/// `[INNER | LEFT [OUTER] | RIGHT [OUTER]] JOIN (table | (SELECT ...) AS
-/// alias) {ON expr | USING (cols)}`, plus the `NATURAL` kinds in `joinKind`
-/// which take no tail at all — `fromItem` (not `tableRef`) so
-/// `JOIN (SELECT ...) AS alias ON ...` (Eloquent's
-/// `joinSub`/`leftJoinSub`/`rightJoinSub`) parses; a multi-table
-/// `UPDATE`/`DELETE ... JOIN` shares this same grammar but rejects a
-/// derived-table target at execution time (see `Executor.applyMutationJoin`),
-/// not here — the grammar itself doesn't know which statement kind it's
-/// parsing.
+/// MySQL accepts CROSS JOIN as a synonym for INNER JOIN. Keep CrossJoin
+/// for Cartesian products only, so stored views retain explicit conditions.
 let private joinClause: Parser<Join, unit> =
-    crossJoinClause
-    <|> ((joinKind .>>. fromItem)
-         >>= fun (kind, table) ->
-             match kind with
-             | NaturalJoin
-             | NaturalLeftJoin
-             | NaturalRightJoin -> preturn { Kind = kind; Table = table; On = Lit(VInt 1L); Using = [] }
-             | InnerJoin
-             | StraightJoin ->
-                 (keyword "ON" >>. expr |>> fun onExpr -> { Kind = kind; Table = table; On = onExpr; Using = [] })
-                 <|> (usingClause |>> fun cols -> { Kind = kind; Table = table; On = Lit(VInt 1L); Using = cols })
-                 <|> preturn { Kind = kind; Table = table; On = Lit(VInt 1L); Using = [] }
-             | LeftJoin
-             | RightJoin ->
-                 (keyword "ON" >>. expr |>> fun onExpr -> { Kind = kind; Table = table; On = onExpr; Using = [] })
-                 <|> (usingClause |>> fun cols -> { Kind = kind; Table = table; On = Lit(VInt 1L); Using = cols })
-             | CrossJoin -> fail "CROSS JOIN is parsed separately")
+    joinKind .>>. fromItem
+    >>= fun (kind, table) ->
+        let unconditional = { Kind = kind; Table = table; On = Lit(VInt 1L); Using = [] }
+        let conditional = if kind = CrossJoin then { unconditional with Kind = InnerJoin } else unconditional
+        let condition =
+            (keyword "ON" >>. expr |>> fun onExpr -> { conditional with On = onExpr })
+            <|> (usingClause |>> fun cols -> { conditional with Using = cols })
+
+        match kind with
+        | NaturalJoin | NaturalLeftJoin | NaturalRightJoin -> preturn unconditional
+        | LeftJoin | RightJoin -> condition
+        | InnerJoin | CrossJoin | StraightJoin -> condition <|> preturn unconditional
 
 let private joinedTables: Parser<FromItem * Join list, unit> =
     let explicitJoins = fromItem .>>. many joinClause

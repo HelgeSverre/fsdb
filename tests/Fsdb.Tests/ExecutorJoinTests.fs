@@ -457,6 +457,29 @@ let tests =
                   Expect.equal rows [ [ Some "alice"; Some "first" ]; [ None; Some "orphan" ] ] "the orphaned post survives with a NULL name"
               | other -> failtestf "expected a joined resultset, got %A" other
 
+          testCase "CROSS JOIN with ON or USING restricts rows in views and joined writes"
+          <| fun _ ->
+              for condition in [ "ON o.id=m.id"; "USING(id)" ] do
+                  let store = newStore ()
+                  let execute = runDefault store
+                  let rows = TestSupport.Sql.rows store
+                  let source = $"owners o CROSS JOIN maps m {condition}"
+                  for sql in
+                      [ "CREATE TABLE owners(id INT PRIMARY KEY)"
+                        "INSERT INTO owners VALUES(42),(43),(45),(97),(999)"
+                        "CREATE TABLE maps(id INT PRIMARY KEY, ref INT)"
+                        "INSERT INTO maps VALUES(42,43),(43,42),(45,45),(97,43),(98,99)"
+                        $"CREATE VIEW joined AS SELECT o.id,m.ref FROM {source}" ] do
+                      TestSupport.Sql.expectOk (execute sql) sql
+
+                  let pairs = [ [ Some "42"; Some "43" ]; [ Some "43"; Some "42" ]; [ Some "45"; Some "45" ]; [ Some "97"; Some "43" ] ]
+                  Expect.equal (rows "SELECT * FROM joined ORDER BY id") pairs condition
+                  Expect.equal (rows $"SELECT o.id,m.ref FROM owners o CROSS JOIN (SELECT id,ref FROM maps) m {condition} ORDER BY o.id") pairs condition
+                  Expect.equal (execute $"UPDATE {source} SET m.ref=100 WHERE o.id=42") (Affected 1UL) condition
+                  Expect.equal (rows "SELECT ref FROM joined WHERE id=42") [ [ Some "100" ] ] condition
+                  Expect.equal (execute $"DELETE m FROM {source} WHERE o.id=97") (Affected 1UL) condition
+                  Expect.equal (rows "SELECT id FROM maps ORDER BY id") [ [ Some "42" ]; [ Some "43" ]; [ Some "45" ]; [ Some "98" ] ] condition
+
           testCase "CROSS JOIN produces the full Cartesian product"
           <| fun _ ->
               let store = newStore ()

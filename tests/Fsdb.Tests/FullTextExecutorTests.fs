@@ -318,6 +318,7 @@ let private correlatedJoinBounds =
             Expect.isLessThan calls 100 (source + " WHERE " + predicate)
 
         let hits = [ 10; 10; 0; 0; 0 ]
+        check "cjk_docs d CROSS JOIN owners o ON o.id=d.owner_id" "o.id=r.id" hits
         for source in [ inner; optional; "cjk_docs d RIGHT JOIN owners o ON d.owner_id=o.id" ] do
             check source "o.id=r.id" hits
         check inner "r.id=o.id" hits
