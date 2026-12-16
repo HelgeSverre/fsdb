@@ -1144,8 +1144,11 @@ let private geographicIntersectionSpheroid referenceSystem =
     let flattening = 1.0 - minor / major
     { referenceSystem with SemiMajorAxis = Some 1.0; InverseFlattening = Some(1.0 / flattening) }, flattening
 
-let private geographicLatitudeOrderedSegment (start, endpoint) =
-    let start, endpoint = if fst start > fst endpoint then endpoint, start else start, endpoint
+let private geographicSouthFirst (start, endpoint) =
+    if fst start > fst endpoint then endpoint, start else start, endpoint
+
+let private geographicLatitudeOrderedSegment segment =
+    let start, endpoint = geographicSouthFirst segment
     geographicPointRadians start, geographicPointRadians endpoint
 
 type private GeographicCrossingRounding =
@@ -2395,7 +2398,6 @@ let private tryGeographicLineAreaTurns referenceSystem ((start, endpoint) as seg
     | _ -> None
 
 type private GeographicMeridianTurn =
-    | OtherBoundary
     | DepartsInside
     | DepartsOutside
     | ContinuesAtVertex
@@ -2405,8 +2407,7 @@ type private GeographicMeridianTurn =
 
 // The intersection strategy measures sides from the southern endpoint.
 // A point can align with the opposite tip yet have a distinct bearing.
-let private geographicOrderedSides distance azimuth first last =
-    let origin, tip = if fst first <= fst last then first, last else last, first
+let private geographicOrderedSides distance azimuth (origin, tip) =
     let baseline = azimuth origin tip
     fun point ->
         if equalGeographicCoordinates origin point || boostGeoEqual (distance origin point) 0.0 then 0
@@ -2415,8 +2416,8 @@ let private geographicOrderedSides distance azimuth first last =
 let private trySpanningMeridian (south, longitude) (north, _) ring =
     // The inverse formula can lose the longitude offset in its cosine term.
     // This selects candidates. The bounds and bearings still decide contact.
-    let overlap (first, last) =
-        let (low, x), (high, y) = geographicLatitudeOrderedSegment (first, last)
+    let overlap edge =
+        let (low, x), (high, y) = geographicLatitudeOrderedSegment edge
         if x = y && x <> longitude && low < north && south < high && boostGeoEqual (cos (x - longitude)) 1.0 then
             Some(x, (low, high))
         else None
@@ -2451,33 +2452,39 @@ let private geographicMeridianCrossing flattening distance bearing (south, north
         |> List.tryFind (equalGeographicCoordinates point)
         |> Option.defaultValue point)
 
-let private geographicMeridianTurn referenceSystem (first, last) meridian =
-    let _, flattening = geographicIntersectionSpheroid referenceSystem
+let private geographicMeridianEnters side (first, last) corner before atVertex =
+    // Sides are measured northbound, but the line can run south.
+    let previous = if fst first < fst last then before else -before
+    if atVertex <> 0 then previous = -1
+    else
+        let next = side first last corner.Following
+        if previous * next = -1 then next = 1
+        else side corner.Previous corner.Vertex corner.Following = 1 && (next <> 0 || previous = -1)
+
+let private geographicMeridianTurn referenceSystem flattening ((first, last) as source) =
     let distance = andoyerDistance platformMultiplyAdd false 1.0 flattening
     let bearing = geographicTurnAzimuth flattening
     let orderedSides = geographicOrderedSides distance bearing
+    let orderedLine = geographicSouthFirst source
+    let lineSide = orderedSides orderedLine
+    let side = geographicTurnSide referenceSystem
+
+    // A rounded zero is on the arc for a solved crossing. An endpoint
+    // contact also needs a forward bearing, even at zero distance.
     let along (origin, tip) point =
         distance origin point <= distance origin tip
         && geographicForwardBearing (bearing origin tip) (bearing origin point)
-    let lineSide = orderedSides first last
-    let side = geographicTurnSide referenceSystem
-    let bounds a b =
-        geographicEdgeBoundsRadians flattening (a, b)
-        |> expandGeographicBounds geographicSectionExpansion
-    let sourceBounds = bounds first last
-    let ascending = fst first < fst last
-    let south, north = if ascending then first, last else last, first
-    let atEndpoint point = equalGeographicCoordinates first point || equalGeographicCoordinates last point
 
-    let classify corner =
+    fun corner ->
         let a, b, c = corner.Previous, corner.Vertex, corner.Following
-        let edgeSide = orderedSides a b
+        let (low, high) as edge = geographicSouthFirst (a, b)
+        let edgeSide = orderedSides edge
         let startSide, endSide = edgeSide first, edgeSide last
         let before, atVertex = lineSide a, lineSide b
-        let low, high = if fst a <= fst b then a, b else b, a
-        let sharedEndpoint = atEndpoint a || atEndpoint b
+        let isTip point = equalGeographicCoordinates point a || equalGeographicCoordinates point b
+        let shared = if isTip first then Some first elif isTip last then Some last else None
         let onEdge point = fst low <= fst point && fst point <= fst high
-        let reaches point = sharedEndpoint || (onEdge point && along (low, high) point)
+        let reaches point = shared.IsSome || (onEdge point && along edge point)
 
         let fromInside hit =
             if equalGeographicCoordinates hit b then geographicTurnApproach side (a, hit) (b, c) first
@@ -2492,7 +2499,7 @@ let private geographicMeridianTurn referenceSystem (first, last) meridian =
             // Edges own their terminal vertex. Count the other endpoint
             // with the preceding edge even when the ring wraps there.
             let owns point = fst a <> fst point && onEdge point
-            let sameDirection = ascending = (fst a < fst b)
+            let sameDirection = (fst first < fst last) = (fst a < fst b)
             if owns first then
                 if fst first = fst b && sameDirection then Some(depart ContinuesAtVertex)
                 else Some FollowsEdge
@@ -2511,28 +2518,15 @@ let private geographicMeridianTurn referenceSystem (first, last) meridian =
         elif endSide = 0 then
             if reaches last then Some(Arrives(fromInside last)) else None
         else
-            let hit =
-                if equalGeographicCoordinates first a || equalGeographicCoordinates first b then Some first
-                elif equalGeographicCoordinates last a || equalGeographicCoordinates last b then Some last
-                elif atVertex = 0 then
-                    if along (south, north) b then Some b else None
-                else geographicMeridianCrossing flattening distance bearing (south, north) (low, high)
-            let previous = if ascending then before else -before
-            let toInside =
-                if atVertex <> 0 then previous = -1
-                else
-                    let next = side first last c
-                    if previous * next = -1 then next = 1
-                    else side a b c = 1 && (next <> 0 || previous = -1)
-            hit |> Option.map (fun point -> PassesCorner(fromInside point, toInside))
-
-    fun corner ->
-        let a, b = corner.Previous, corner.Vertex
-        if not (geographicBoundsIntersect sourceBounds (bounds a b)) then None
-        elif snd a = meridian || snd b = meridian then classify corner
-        // A second boundary can cross the segment even when a nearby
-        // meridian spans it. Leave the full polygon to the general test.
-        else Some OtherBoundary
+            let contact =
+                match shared with
+                | Some point -> Some point
+                | None when atVertex <> 0 -> geographicMeridianCrossing flattening distance bearing orderedLine edge
+                | None when along orderedLine b -> Some b
+                | None -> None
+            contact |> Option.map (fun point ->
+                let toInside = geographicMeridianEnters side source corner before atVertex
+                PassesCorner(fromInside point, toInside))
 
 // A departure sets the position of the first open interval. The arrival
 // only decides that position when there was no earlier turn.
@@ -2557,25 +2551,36 @@ let private geographicMeridianRelation turns =
         |> List.tryPick (function Arrives inside -> Some(relation inside) | _ -> None)
         |> Option.defaultValue geographicLineAreaIntersection
 
-let private tryGeographicMeridianTurns referenceSystem ((start, endpoint) as segment) rings =
-    let south, north = geographicLatitudeOrderedSegment segment
-    if snd south <> snd north || fst south = fst north then None
-    else
-        let classify meridian =
-            let source = geographicPointRadians start, geographicPointRadians endpoint
-            let turn = geographicMeridianTurn referenceSystem source meridian
+let private tryGeographicMeridianTurns referenceSystem (start, endpoint) rings =
+    let source = geographicPointRadians start, geographicPointRadians endpoint
+    let south, north = geographicSouthFirst source
+    let classify meridian =
+        let _, flattening = geographicIntersectionSpheroid referenceSystem
+        let bounds edge =
+            geographicEdgeBoundsRadians flattening edge
+            |> expandGeographicBounds geographicSectionExpansion
+        let lineBounds = bounds source
+        let nearby corner = geographicBoundsIntersect lineBounds (bounds (corner.Previous, corner.Vertex))
+        let adjacent corner = snd corner.Previous = meridian || snd corner.Vertex = meridian
+        let candidates =
             orientGeographicPolygonRings referenceSystem rings
-            |> List.collect (List.rev >> geographicRingCorners >> Array.choose turn >> Array.toList)
-            |> function
-                | [] ->
-                    match geographicPointPolygonPosition referenceSystem start [ rings ] with
-                    | GeographicPointPosition.Interior -> Some geographicLineInsideArea
-                    | GeographicPointPosition.Boundary -> Some geographicLineAreaIntersection
-                    | GeographicPointPosition.Outside -> Some { geographicLineAreaIntersection with Intersects = false }
-                | turns when List.contains OtherBoundary turns -> None
-                | turns -> Some(geographicMeridianRelation turns)
+            |> List.collect (List.rev >> geographicRingCorners >> Array.filter nearby >> Array.toList)
 
-        rings |> List.tryPick (trySpanningMeridian south north) |> Option.bind classify
+        // A nearby meridian can span the line while an unrelated hole
+        // or notch crosses it. Leave those polygons to the general test.
+        if not (List.forall adjacent candidates) then None
+        else
+            let turn = geographicMeridianTurn referenceSystem flattening source
+            match List.choose turn candidates with
+            | [] ->
+                match geographicPointPolygonPosition referenceSystem start [ rings ] with
+                | GeographicPointPosition.Interior -> Some geographicLineInsideArea
+                | GeographicPointPosition.Boundary -> Some geographicLineAreaIntersection
+                | GeographicPointPosition.Outside -> Some { geographicLineAreaIntersection with Intersects = false }
+            | turns -> Some(geographicMeridianRelation turns)
+
+    if snd south <> snd north || fst south = fst north then None
+    else rings |> List.tryPick (trySpanningMeridian south north) |> Option.bind classify
 
 let internal geographicLinePolygonTopology referenceSystem lines polygons =
     let sample () = sampleGeographicLinePolygonTopology referenceSystem lines polygons
