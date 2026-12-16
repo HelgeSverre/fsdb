@@ -288,14 +288,16 @@ let private outerViewWaits =
         [ "CREATE TABLE steps(tenant INT,id INT,delta INT,PRIMARY KEY(tenant,id))"
           "INSERT INTO steps VALUES(1,10,1),(1,20,2),(2,10,3),(3,10,5),(4,10,6)" ]
 
-    let uniquePartner driver steps =
+    let secondaryPartner index driver steps =
         [ yield! driver
-          "CREATE TABLE b(pk INT PRIMARY KEY,tenant INT NOT NULL,id INT NOT NULL,y INT,UNIQUE KEY partner(id,tenant))"
+          $"CREATE TABLE b(pk INT PRIMARY KEY,tenant INT NOT NULL,id INT NOT NULL,y INT,{index})"
           "INSERT INTO b VALUES(11,1,10,100),(12,1,20,200),(21,2,10,300),(22,2,20,400),(41,4,10,600)"
           yield! steps
           "CREATE VIEW pairs AS SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON a.tenant=b.tenant AND a.id=b.id" ]
         |> TestSupport.Sql.sessionWith
         |> _.Store
+
+    let uniquePartner = secondaryPartner "UNIQUE KEY partner(id,tenant)"
 
     let updatePair column predicate =
         let amount = if column = "x" then "v.x+COALESCE(v.y,10)" else "v.y+COALESCE(v.x,10)"
@@ -353,6 +355,39 @@ let private outerViewWaits =
             check "REPEATABLE READ" 3 "INSERT INTO steps VALUES(108,3,10,88)" "COMMIT" 1UL "148"
             check "READ COMMITTED" 1 move "COMMIT" 0UL "10"
             check "REPEATABLE READ" 1 move "ROLLBACK" 1UL "111"
+
+        testCase "a secondary miss protects the insertion gap only at stronger isolation" <| fun _ ->
+            let hold = updatePair "x" "v.tenant=3 AND v.id=10"
+            for isolation, protectsGap in [ "REPEATABLE READ", true; "READ COMMITTED", false ] do
+                let store, waited, result =
+                    runContended (uniquePartner primaryDriver primarySteps) isolation
+                        (hold, 1UL) "COMMIT" "INSERT INTO b VALUES(31,3,10,77)"
+                Expect.equal waited protectsGap isolation
+                Expect.equal result (Affected 1UL) isolation
+                Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE tenant=3 AND id=10")
+                    [ [ Some "65" ] ] "the owner used the missing partner before the insert"
+
+        testCase "a longer secondary prefix skips an unrelated row in the first index" <| fun _ ->
+            let keys = "KEY by_id(id),KEY by_match(id,tenant)"
+            let sql = updatePair "x" "v.tenant=1 AND v.id=10"
+            let _, waited, result =
+                runContended (secondaryPartner keys primaryDriver primarySteps) "REPEATABLE READ"
+                    ("UPDATE b SET y=y+7 WHERE pk=21", 1UL) "COMMIT" sql
+            Expect.equal result (Affected 1UL) sql
+            Expect.isFalse waited "the held row has id 10 but a different tenant"
+
+        testCase "a nonunique secondary lookup updates each matching primary key after a wait" <| fun _ ->
+            let keys = "KEY partner(id DESC,tenant)"
+            let steps = "INSERT INTO b VALUES(15,1,10,90)" :: primarySteps
+            let sql = updatePair "y" "v.tenant=1 AND v.id=10"
+            let store, waited, result =
+                runContended (secondaryPartner keys primaryDriver steps) "READ COMMITTED"
+                    ("INSERT INTO b VALUES(16,1,10,66)", 1UL) "COMMIT" sql
+            Expect.isTrue waited "the third matching row was still pending"
+            Expect.equal result (Affected 3UL) sql
+            Expect.equal (TestSupport.Sql.rows store "SELECT pk,y FROM b WHERE tenant=1 AND id=10 ORDER BY pk")
+                [ [ Some "11"; Some "111" ]; [ Some "15"; Some "101" ]; [ Some "16"; Some "77" ] ]
+                "each stored row is updated once"
 
         testCase "both components use the full primary key in physical index order" <| fun _ ->
             for definition in
