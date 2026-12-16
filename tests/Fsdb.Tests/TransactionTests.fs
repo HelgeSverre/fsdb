@@ -231,20 +231,41 @@ let private fullTextWriteWaits =
     ]
 
 let private outerViewWaits =
-    let race definition isolation hold sql =
-        let store = TestSupport.Sql.joinedKeyFixture definition
-        let owner, started = handle (create 2 store) "BEGIN"
+    let runContended store isolation (hold, affected) finish sql =
+        let connection id =
+            let session, configured = handle (create id store) $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
+            TestSupport.Sql.expectOk configured isolation
+            session
+        let owner, started = handle (connection 2) "BEGIN"
         TestSupport.Sql.expectOk started "start the owner"
         let owner, held = handle owner hold
-        Expect.equal held (Affected 1UL) hold
-        let waiter, configured = handle (create 3 store) $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
-        TestSupport.Sql.expectOk configured isolation
+        Expect.equal held (Affected affected) hold
+        let waiter = connection 3
         let writer = Threading.Tasks.Task.Run(fun () -> handle waiter sql |> snd)
         let observed, waited = observeLockWait store writer 3.0
-        TestSupport.Sql.expectOk (handle owner "COMMIT" |> snd) "release the optional row"
+        TestSupport.Sql.expectOk (handle owner finish |> snd) finish
         Expect.isTrue observed sql
         Expect.isTrue (writer.Wait(TimeSpan.FromSeconds 5.)) sql
         store, waited, writer.Result
+
+    let race definition isolation hold =
+        runContended (TestSupport.Sql.joinedKeyFixture definition) isolation (hold, 1UL) "COMMIT"
+
+    let composite definition =
+        let session =
+            TestSupport.Sql.sessionWith
+                [ "CREATE TABLE a(tenant INT,id INT,x INT,PRIMARY KEY(tenant,id))"
+                  "CREATE TABLE b(tenant INT,id INT,y INT,PRIMARY KEY(id,tenant))"
+                  "CREATE TABLE steps(tenant INT,id INT,delta INT,PRIMARY KEY(tenant,id))"
+                  "INSERT INTO a VALUES (1,10,10),(1,20,20),(2,10,30),(2,20,40),(3,10,50)"
+                  "INSERT INTO b VALUES (1,10,100),(1,20,200),(2,10,300),(2,20,400),(4,10,600)"
+                  "INSERT INTO steps VALUES (1,10,1),(1,20,2),(2,10,3),(2,20,4),(3,10,5),(4,10,6)"
+                  $"CREATE VIEW pairs AS {definition}" ]
+        session.Store
+
+    let updatePair column predicate =
+        let amount = if column = "x" then "v.x+COALESCE(v.y,10)" else "v.y+COALESCE(v.x,10)"
+        $"UPDATE pairs v JOIN steps s ON v.tenant=s.tenant AND s.id=v.id SET v.{column}={amount}+s.delta WHERE {predicate}"
 
     let contend definition column predicate heldKey shouldWait =
         let hold = $"UPDATE b SET y=y+7 WHERE id={heldKey}"
@@ -257,6 +278,54 @@ let private outerViewWaits =
             [ [ Some(string expected) ] ] "the update observes the committed value after a wait"
 
     testList "outer view waits" [
+        testCase "both components use the full primary key in physical index order" <| fun _ ->
+            for definition in
+                [ "SELECT tenant,id,x,y FROM a LEFT JOIN b USING(tenant,id)"
+                  "SELECT tenant,id,x,y FROM b NATURAL RIGHT JOIN a"
+                  "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant" ] do
+                for column in [ "x"; "y" ] do
+                    for hold, wait, expected in
+                        [ "UPDATE b SET y=y+7 WHERE tenant=2 AND id=10", false, "111"
+                          "UPDATE a SET x=x+7 WHERE tenant=1 AND id=20", false, "111"
+                          "UPDATE b SET y=y+7 WHERE tenant=1 AND id=10", true, "118" ] do
+                        let sql = updatePair column "v.tenant=1 AND v.id=10"
+                        let store, waited, result = runContended (composite definition) "REPEATABLE READ" (hold, 1UL) "COMMIT" sql
+                        Expect.equal waited wait $"{definition}, {hold}, {sql}"
+                        Expect.equal result (Affected 1UL) sql
+                        let table = if column = "x" then "a" else "b"
+                        Expect.equal (TestSupport.Sql.rows store $"SELECT {column} FROM {table} WHERE tenant=1 AND id=10")
+                            [ [ Some expected ] ] sql
+
+        testCase "a pending composite partner is resolved before assigning either component" <| fun _ ->
+            let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"
+            for isolation in [ "REPEATABLE READ"; "READ COMMITTED" ] do
+                for hold, finish, expectedX, expectedY in
+                    [ "INSERT INTO b VALUES(3,10,500)", "COMMIT", "555", Some "555"
+                      "INSERT INTO b VALUES(3,10,500)", "ROLLBACK", "65", None
+                      "UPDATE b SET tenant=3 WHERE tenant=4 AND id=10", "COMMIT", "655", Some "655" ] do
+                    for column in [ "x"; "y" ] do
+                        let sql = updatePair column "v.tenant=3 AND v.id=10"
+                        let store, waited, result = runContended (composite definition) isolation (hold, 1UL) finish sql
+                        Expect.isTrue waited $"{isolation}, {hold}, {finish}, {sql}"
+                        let affected = if column = "y" && expectedY.IsNone then 0UL else 1UL
+                        Expect.equal result (Affected affected) sql
+                        let table, expected = if column = "x" then "a", Some expectedX else "b", expectedY
+                        Expect.equal (TestSupport.Sql.rows store $"SELECT {column} FROM {table} WHERE tenant=3 AND id=10")
+                            (expected |> Option.toList |> List.map (fun value -> [ Some value ])) sql
+
+        testCase "repeatable read retains the missing composite partner gap and read committed releases it" <| fun _ ->
+            let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"
+            for column, affected in [ "x", 1UL; "y", 0UL ] do
+                let hold = updatePair column "v.tenant=3 AND v.id=10"
+                for isolation, id, expected in
+                    [ "REPEATABLE READ", 10, true
+                      "REPEATABLE READ", 20, false
+                      "READ COMMITTED", 10, false ] do
+                    let sql = $"INSERT INTO b VALUES(3,{id},900)"
+                    let _, waited, result = runContended (composite definition) isolation (hold, affected) "COMMIT" sql
+                    Expect.equal waited expected $"{isolation}, {hold}, {sql}"
+                    Expect.equal result (Affected 1UL) sql
+
         testCase "read and write claims follow the preserved key" <| fun _ ->
             for definition in
                 [ "SELECT id AS rid,x,y FROM a LEFT JOIN b USING(id)"
