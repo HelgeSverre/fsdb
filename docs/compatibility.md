@@ -236,8 +236,12 @@ can take shared locks on the index entries alone. A primary-key lookup
 can then update an unindexed column, while an update using the scanned
 index can wait even if it changes only that column. Supported full scans
 at SERIALIZABLE and REPEATABLE READ with `FOR SHARE` also protect insertions.
-`FOR UPDATE` locks the underlying primary records. A consistent snapshot
-can reject a covering index created later with error 1412.
+`FOR UPDATE` locks the underlying primary records. A scan that times out
+can keep locks on earlier entries until the transaction ends.
+
+A consistent snapshot can reject a covering index created later with error
+1412. Coverage includes outer columns needed by scalar subqueries, even
+when they appear only in `WHERE`, `HAVING` or `ORDER BY`.
 
 Ordinary transactions retain metadata locks on opened permanent tables.
 Conflicting DDL waits for release, and eligible locks acquired after a

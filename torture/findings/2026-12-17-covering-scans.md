@@ -52,6 +52,12 @@ and insert `(3,103,30)`. In A, begin a SERIALIZABLE transaction and run
 `SELECT SUM(k) FROM items`. A waits for B. If B commits, A returns `306`.
 If B rolls back, A returns `203`. The old result after a commit was `203`.
 
+A timeout can leave earlier records locked. Let B update `x` through
+`by_k` for `k=102` and keep the transaction open. A starts a transaction
+and runs `SELECT k FROM items FOR SHARE` with a one-second lock timeout.
+After A receives error 1205, roll back B. A new update through `by_k`
+for `k=101` still waits until A rolls back.
+
 ## Planning and visibility
 
 For a supported full scan the planner considers visible B-tree indexes
@@ -74,10 +80,25 @@ with error 1412. Forcing the existing primary key avoids that index.
 The same check applies when the new key wins automatically over an older,
 wider key.
 
+A subquery can change that decision without changing the selected columns.
+For example, with a lookup table `o(id, flag)`, the following filter needs
+the outer row's `x` even though the result contains only `id`.
+
+```sql
+SELECT items.id FROM items
+HAVING (SELECT flag FROM o WHERE o.id = items.x);
+```
+
+The new index on `k` cannot supply `x`, so this scan can read the earlier
+row versions. Replacing `items.x` with `items.k` makes the index eligible
+and can trigger 1412. The same distinction matters for scalar subqueries
+in a projection, filter or sort expression.
+
 ## Differential results
 
 The reference was [MySQL 8.4.11](../compose.yaml). The baseline used the
-Release engine from `ae91c95f`. Both final modes used `eb75632d`.
+Release engine from `ae91c95f`. Both final modes used the engine changes
+through `364f273a`.
 Each entry counts a schedule once if any observation differed. The checks
 compare waits, both statements' replies, transaction outcomes and final rows.
 Rows are compared without an ordering requirement when SQL does not specify one.
@@ -112,7 +133,9 @@ The following checks overlap with the main comparison.
 - All 12 original index controls matched on the plans and concurrent behavior.
   The [read-view tests](../../tests/Fsdb.Tests/QueryHandlerTests.fs) cover
   index visibility. The separate 160-case schema-change comparison went
-  from 12 differences to zero.
+  from 12 differences to zero. A further 30 cases with scalar subqueries
+  went from 13 differences to zero on rows and errors. Sixteen of these
+  queries still had different diagnostic plans.
 - Five index layouts retained the same results after replacements, rollbacks,
   replay of the live WAL and restart after a clean shutdown.
 - All 127 plan field descriptions and 12 binary prepared-execution samples

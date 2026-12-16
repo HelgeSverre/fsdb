@@ -315,6 +315,24 @@ format are outside this review. The runs use local disposable data.
 | C4 | Plans described a table scan and numeric fields arrived as strings. `c17e3ce6` shares the access choice and descriptor definitions. `7fbf81e3` checks the composite lookup and folded range against MySQL. | R4 |
 | C5 | During review, `HAVING` with an outer reference to an unindexed payload incorrectly returned 1412. `364f273a` includes columns from the entire block when choosing or rejecting the index. | R7 |
 
+### Module decisions
+
+| Owner | Before and after | Decision and checks |
+| --- | --- | --- |
+| Storage lock manager | The primary and secondary cursors repeated weak-key lookup and cleanup. Both now share `keyLockStripes` and the gap ownership check. Insert, update and delete paths use the same secondary record identity as the reader. | Keep ordered destinations separate from stable records. A key move needs both. `lockCoveringRead` owns admission and claims so callers cannot refresh between checking for a writer and registering a gap. R1, R3. |
+| Storage and Executor replacement paths | Direct and prepared replacements had different ways to handle an existing row. Both use `replacementPlan` and `writeInsertCandidate`. | Replace the unchanged-row special case with retain or displace. Storage owns index changes and the event type. The prepared executor still coordinates triggers, views and statement failure. R2, R5. |
+| Executor scan planning | Selection, read-view checks and plan reporting used different lists of expressions and indexes. `scanExpressions` expands outer references, `indexCoversExpressions` checks availability of column values, and `fullScanAccess` ranks permitted keys. | Share the rules. Keep join conditions separate from clauses local to one block. Keep the snapshot check so callers cannot omit the subquery dependencies. R3, R4, R7. |
+| QueryHandler | Transactional and scalar reads assumed a primary cursor. `tryLockingRead` and `openLockingRead` handle each plan. `singleWriteAccess` distinguishes a secondary lookup from an unindexed scan before autocommit chooses a path. | Keep session timeout, refresh and strength as inputs. Storage cannot infer them from a key. Retire the primary-only dispatch and the old unindexed write probe. R1, R2. |
+| ExplainRendering and Value | One list of names represented both chosen and possible keys. The renderer now owns both lists and the schema shared by the executor and wire handler. | Keep `ExplainInput` to identify the statement, and keep typed fields together. Only the handler knows the connection settings. The shared `TypeMediumBlob` protocol constant is additive. R4. |
+| First-party tests and consumers | Transaction and query-handler tests use the SQL entry points. Executor tests check selected and possible keys independently. | Keep the wait graph, row results, plan and packet assertions separate. Each catches a distinct failure. The package consumer needs no migration. R1–R7. |
+
+The renamed and removed helpers were internal or private at the baseline.
+The new plan and lock types are internal implementation details. The public
+library entry points, CLI options and WAL formats remain available. The
+locking change spans the reader and its competing writes in one commit
+because the two sides must name the same record. The key-cache extraction
+and subsequent expression and key-encoding cleanup are separate commits.
+
 ### Evidence
 
 Release and Debug checks ran on macOS 15.6 arm64 with .NET SDK 10.0.401.
@@ -323,6 +341,9 @@ The baseline Release DLL was built at `ae91c95f` with SHA-256 prefix
 The first Release comparison used `eb75632d` (`68fb60f73ab4`). The
 second Release CLI and torture runner both used the engine changes from
 `364f273a` (`6f2705b0384d`). Only a timeout test changed in `ed030fcd`.
+The Release package check ran at `ed030fcd` (`845915b1a294`). The full
+Debug run and the four focused reruns used `652ab4c6`, with Fsdb.dll
+`0e518769afe4` and Fsdb.Tests.dll `06e1b01ce9d6`.
 
 | ID | Checks | Result |
 | --- | --- | --- |
