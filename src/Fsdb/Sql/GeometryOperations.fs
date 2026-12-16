@@ -2392,42 +2392,105 @@ let private tryGeographicLineAreaTurns referenceSystem ((start, endpoint) as seg
         if hasInterior then Some geographicLineAreaCrossing else None
     | _ -> None
 
-// A partial overlap in latitude can round to a shared corner. Resolve
-// only a distinct side at both ends of the meridian, leaving coincident
-// bearings and contacts at both corners to the ordinary turn checks.
-let private tryGeographicMeridianCorner referenceSystem segment rings =
-    let (south, longitude), (north, other) = geographicLatitudeOrderedSegment segment
-    let azimuth = geographicTurnAzimuth (1.0 / referenceSystem.InverseFlattening.Value)
-    let aligned first last = geographicAzimuthSide (azimuth first last) 0.0 = 0
-    let classify role ((first, last) as edge) =
-        let (low, edgeLongitude), (high, endLongitude) = geographicLatitudeOrderedSegment edge
-        let lowerCorner = south = low && north < high
-        let upperCorner = south > low && north = high
-        if edgeLongitude <> endLongitude || longitude = edgeLongitude
-           || not (longitudeEqualRadians longitude edgeLongitude)
-           || not (lowerCorner || upperCorner) then None
+type private GeographicMeridianTurn =
+    | DepartsInside
+    | DepartsOutside
+    | FollowsEdge
+    | PassesCorner of fromInside: bool * toInside: bool
+    | Arrives of fromInside: bool
+
+// The intersection strategy measures sides from the southern endpoint.
+// A point can align with the opposite tip yet have a distinct bearing.
+let private geographicOrderedSides azimuth first last =
+    let origin, tip = if fst first <= fst last then first, last else last, first
+    let baseline = azimuth origin tip
+    fun point ->
+        if equalGeographicCoordinates origin point then 0
+        else geographicAzimuthSide (azimuth origin point) baseline
+
+let private geographicMeridianTurn referenceSystem first last =
+    let _, flattening = geographicIntersectionSpheroid referenceSystem
+    let orderedSides = geographicOrderedSides (geographicTurnAzimuth flattening)
+    let lineSide = orderedSides first last
+    let side = geographicTurnSide referenceSystem
+    let atEndpoint point = equalGeographicCoordinates first point || equalGeographicCoordinates last point
+
+    let classify corner =
+        let a, b, c = corner.Previous, corner.Vertex, corner.Following
+        let edgeSide = orderedSides a b
+        let startSide, endSide = edgeSide first, edgeSide last
+        let before, atVertex = lineSide a, lineSide b
+        let fromInside hit =
+            // The incoming edge ends at the computed contact. The outgoing
+            // edge still starts at the stored vertex, even after rounding.
+            if equalGeographicCoordinates hit b then
+                let incoming = side a hit first
+                if incoming * side a hit c = -1 then incoming = -1
+                else side b c first = -1
+            else geographicTurnArrivesFromInside side a b hit first
+
+        if startSide * endSide > 0 || before * atVertex > 0 then None
+        elif (startSide = 0 && endSide = 0) || (before = 0 && atVertex = 0) then
+            if fst first = fst a then Some(Arrives(fromInside last)) else Some FollowsEdge
+        elif before = 0 then
+            // The preceding edge owns a turn at their shared vertex.
+            None
+        elif startSide = 0 then
+            if atVertex <> 0 then Some(if side a b last = -1 then DepartsInside else DepartsOutside)
+            elif side b c last = 0 && side a b last = side a b c then Some FollowsEdge
+            elif geographicTurnArrivesFromInside side a c b last then Some DepartsInside
+            else Some DepartsOutside
+        elif endSide = 0 then Some(Arrives(fromInside last))
         else
-            let corner, opposite =
-                if lowerCorner then (south, longitude), (high, edgeLongitude)
-                else (north, longitude), (low, edgeLongitude)
-            if aligned corner opposite || aligned opposite corner then None
-            else
-                let inPolygon = (fst first < fst last) = (longitude < edgeLongitude)
-                // At the upper end the northbound turn is absent on the
-                // outside of the ring, even when winding finds contact.
-                match role, inPolygon with
-                | GeographicRingRole.Shell, false
-                | GeographicRingRole.Hole, true when upperCorner -> Some geographicLineAreaIntersection
-                | _, true -> Some geographicLineInsideArea
-                | _, false -> None
-    let tryRing role ring = List.pairwise ring |> List.tryPick (classify role)
+            let hit = if equalGeographicCoordinates first a || equalGeographicCoordinates first b then first else last
+            let previous = if fst first > fst last then -before else before
+            let toInside =
+                if atVertex <> 0 then previous = -1
+                else
+                    let next = side first last c
+                    if previous * next = -1 then next = 1
+                    else side a b c = 1 && (next <> 0 || previous = -1)
+            Some(PassesCorner(fromInside hit, toInside))
+
+    fun corner ->
+        if atEndpoint corner.Previous || atEndpoint corner.Vertex then classify corner else None
+
+// A departure sets the position of the first open interval. The arrival
+// only decides that position when there was no earlier turn.
+let private geographicMeridianRelation turns =
+    let passage = turns |> List.tryPick (function PassesCorner(before, after) -> Some(before, after) | _ -> None)
+    let relation inside = if inside then geographicLineInsideArea else geographicLineAreaTouch
+    match passage with
+    | Some(before, after) ->
+        let inside =
+            if List.contains DepartsInside turns then true
+            elif List.contains DepartsOutside turns then false
+            elif List.contains FollowsEdge turns then after
+            else before
+        if inside <> after then geographicLineAreaCrossing else relation after
+    | None ->
+        if List.contains DepartsInside turns then geographicLineInsideArea
+        elif List.contains DepartsOutside turns || List.contains FollowsEdge turns then geographicLineAreaTouch
+        else
+            turns
+            |> List.tryPick (function Arrives inside -> Some(relation inside) | _ -> None)
+            |> Option.defaultValue geographicLineAreaIntersection
+
+let private tryGeographicMeridianCorner referenceSystem ((start, endpoint) as segment) rings =
+    let (south, longitude), (north, other) = geographicLatitudeOrderedSegment segment
+    let covers edge =
+        let (low, west), (high, east) = geographicLatitudeOrderedSegment edge
+        west = east && longitude <> west && longitudeEqualRadians longitude west
+        && low <= south && north <= high && (low = south || high = north)
+
     if longitude <> other || south = north then None
-    else
-        match orientGeographicPolygonRings referenceSystem rings with
-        | [] -> None
-        | shell :: holes ->
-            tryRing GeographicRingRole.Shell shell
-            |> Option.orElseWith (fun () -> List.tryPick (tryRing GeographicRingRole.Hole) holes)
+    elif rings |> List.exists (List.pairwise >> List.exists covers) then
+        let turn = geographicMeridianTurn referenceSystem (geographicPointRadians start) (geographicPointRadians endpoint)
+        orientGeographicPolygonRings referenceSystem rings
+        |> List.collect (List.rev >> geographicRingCorners >> Array.choose turn >> Array.toList)
+        |> geographicMeridianRelation
+        |> Some
+    else None
 
 let internal geographicLinePolygonTopology referenceSystem lines polygons =
     let sampled = sampleGeographicLinePolygonTopology referenceSystem lines polygons
@@ -2435,12 +2498,10 @@ let internal geographicLinePolygonTopology referenceSystem lines polygons =
         match lines, polygons with
         | [ [ start; endpoint ] ], [ rings ] ->
             let segment = start, endpoint
-            let contact =
-                if sampled.Touches then tryGeographicMeridianCorner referenceSystem segment rings
-                elif sampled.LineWithinPolygon then tryGeographicPairedTurns referenceSystem segment rings
-                else None
-            contact |> Option.orElseWith (fun () ->
-                if sampled.Crosses || not sampled.Intersects then tryGeographicLineAreaTurns referenceSystem segment rings sampled
+            tryGeographicMeridianCorner referenceSystem segment rings
+            |> Option.orElseWith (fun () ->
+                if sampled.LineWithinPolygon then tryGeographicPairedTurns referenceSystem segment rings
+                elif sampled.Crosses || not sampled.Intersects then tryGeographicLineAreaTurns referenceSystem segment rings sampled
                 else None)
         | _ -> None
     Option.defaultValue sampled refined

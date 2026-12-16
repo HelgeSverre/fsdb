@@ -20423,6 +20423,34 @@ let tests =
                     check "0.50000000000001" meridianHole Touching Touching
                     check "0.50000000000001" meridianShell Inside Inside
 
+                testCase "geographic corner contacts distinguish the incoming line from the outgoing line"
+                <| fun _ ->
+                    let store = newStore ()
+                    let check area longitude first last forward reverse =
+                        let a, b = $"{first} {longitude}", $"{last} {longitude}"
+                        expectGeographicTurn store area a b forward
+                        expectGeographicTurn store area b a reverse
+                    check meridianHole "0.499999999999999" "0.5" "2" Touching Inside
+                    check meridianHole "0.499999999999999" "2" "3.5" IntersectionOnly IntersectionOnly
+                    check meridianShell "0.499999999999999" "2" "3.5" IntersectionOnly IntersectionOnly
+                    check meridianShell "0.500000000000001" "0.5" "2" Inside Inside
+                    check meridianShell "0.500000000000001" "2" "3.5" Inside Inside
+                    check meridianHole "0.500000000000001" "2" "3.5" Touching Touching
+                    check meridianShell "0.500000000000001" "0.5" "3.5" Touching Inside
+
+                testCase "geographic corner contacts can cross the sloping edge beside a meridian"
+                <| fun _ ->
+                    let store = newStore ()
+                    let edge = "(0.5 0.5,3.5 0.5,3 -2,0 -2,0.5 0.5)"
+                    let shell = $"POLYGON({edge})"
+                    let hole = $"POLYGON((-1 -3,4 -3,4 2,-1 2,-1 -3),{edge})"
+                    let a, b = "2 0.49999999999999", "3.5 0.49999999999999"
+                    expectGeographicTurn store shell a b Crossing
+                    expectGeographicTurn store shell b a Crossing
+                    expectGeographicTurn store hole a b Crossing
+                    expectGeographicTurn store hole b a Touching
+                    expectGeographicTurn store hole "2 0.5" "3.5 0.5" Touching
+
                 testCase "geographic meridians can align at high latitudes despite different input longitudes"
                 <| fun _ ->
                     let store = newStore ()
