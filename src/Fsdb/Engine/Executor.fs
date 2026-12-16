@@ -1353,8 +1353,9 @@ type private CommittedStatement =
 
 let private committedStatement = System.Threading.AsyncLocal<CommittedStatement option>()
 let private lockingReadStore = System.Threading.AsyncLocal<(Store option * (unit -> Store)) option>()
-let private insertSourcePrimaryRead =
-    System.Threading.AsyncLocal<(Store -> Registry -> string -> SelectStmt -> (Store * SelectStmt) option) option>()
+type private PrepareSharedRead = Store -> Registry -> string -> SelectStmt -> (Store * SelectStmt) option
+let private insertSourcePrimaryRead = System.Threading.AsyncLocal<PrepareSharedRead option>()
+let private expressionPrimaryRead = new System.Threading.ThreadLocal<(SelectStmt -> PrepareSharedRead) option>()
 let private readingInsertSource = System.Threading.AsyncLocal<bool>()
 let private lockingReadTimeout = System.Threading.AsyncLocal<System.TimeSpan option>()
 let private releaseLockingReadOffsetRows = System.Threading.AsyncLocal<bool>()
@@ -1536,6 +1537,9 @@ let internal withLockingReadOffsetRelease release body =
 
 let internal withInsertSourceLocks preparePrimary body =
     DynamicScope.withValue insertSourcePrimaryRead preparePrimary body
+
+let internal withExpressionReadLocks prepare body =
+    DynamicScope.withThreadValue expressionPrimaryRead (Some prepare) body
 
 type private StoredView =
     { Name: string
@@ -4797,7 +4801,7 @@ let private requiresFullTextScores predicate =
 // Raw index rows lack the scores prepared by the full-text SELECT path.
 let private canProbeCorrelatedRows (ctx: EvalContext) (select: SelectStmt) =
     select.Locking.IsEmpty
-    && not readingInsertSource.Value
+    && not readingInsertSource.Value && expressionPrimaryRead.Value.IsNone
     && not (hasReadViewRestrictions ctx.Store)
     && not (select.Where |> Option.exists requiresFullTextScores)
 
@@ -10979,6 +10983,24 @@ and private existsEarlyExitSelect (select: SelectStmt) : SelectStmt =
     else
         select
 
+and private lockExpressionSource (ctx: EvalContext) outer original (select: SelectStmt) =
+    match expressionPrimaryRead.Value, select.From with
+    | Some prepare, Some(FromTable source) when
+        select.Locking.IsEmpty && select.Joins.IsEmpty && select.Ctes.IsEmpty
+        && not (readingInsertSource.Value || metadataProbe.Value || planningProbe.Value || suppressReadRowLocks.Value) ->
+        // Bind the seek to this outer row without changing projection or predicate evaluation.
+        let lookup =
+            match outer, select.Where, physicalFastPathTable ctx.Store ctx.DbName source with
+            | Some context, Some predicate, Some (table: Table) ->
+                let probe = correlatedProbeSource (defaultArg source.Alias source.Table) table.Columns
+                let bind = function
+                    | Col _ | QualifiedCol _ as column -> tryCorrelatedOuterValue probe context column |> Option.map Lit
+                    | _ -> None
+                { select with Where = Some(Expression.rewrite bind predicate) }
+            | _ -> select
+        prepare original ctx.Store ctx.Registry ctx.DbName lookup |> Option.map fst |> Option.defaultValue ctx.Store
+    | _ -> ctx.Store
+
 and private runExpressionSubquery
     (ctx: EvalContext)
     (cacheKey: SelectStmt)
@@ -11029,7 +11051,8 @@ and private runExpressionSubquery
             rowsWithKeys [] false rows
 
     let execute outer =
-        let result, metadata, rows = runSelectStmt ctx.Store ctx.Registry ctx.DbName select outer
+        let store = lockExpressionSource ctx outer cacheKey select
+        let result, metadata, rows = runSelectStmt store ctx.Registry ctx.DbName select outer
 
         { Result = result
           Rows = rows
@@ -11041,7 +11064,8 @@ and private runExpressionSubquery
     match memo.TryGetValue cacheKey with
     | _ when not cacheKey.Locking.IsEmpty || readingInsertSource.Value -> execute (Some ctx)
     // A probe may skip read-view checks that execution must enforce.
-    | _ when (metadataProbe.Value || planningProbe.Value) && hasReadViewRestrictions ctx.Store -> execute (Some ctx)
+    | _ when (metadataProbe.Value || planningProbe.Value)
+             && (expressionPrimaryRead.Value.IsSome || hasReadViewRestrictions ctx.Store) -> execute (Some ctx)
     | true, MemoizedSubquery result -> result
     | true, UnmemoizedSubquery -> execute (Some ctx)
     | _ when isStatementStableSelect ctx.Store ctx.Registry ctx.DbName emptySubqueryScope cacheKey ->
@@ -43549,13 +43573,20 @@ let internal independentRead registry = function
 let internal hasIndependentReads registry statement =
     Expression.statementExists (independentRead registry) statement
 
+let internal requiresSnapshot registry requireRead = function
+    | Subquery select when not (hasIndependentReads registry (Select select)) ->
+        requireRead select
+        false
+    | expression -> independentRead registry expression
+
 type internal MutationReadLocks =
-    { ScannedTable: bool
+    { RequireRead: SelectStmt -> unit
+      ScannedTable: bool
       PointSearches: (string * string * string) list
       Targets: (string * string * WriteLockTargets) list
       JoinedReads: unit -> (string * string * WriteReadDependencies) list option }
 
-let private localWriteTable store database name events =
+let private localWriteTable store database name =
     let plainColumn (column: ColumnDef) =
         match column.Generated, column.Default with
         | Some _, _ | _, Some(DExpression _) -> false
@@ -43565,8 +43596,29 @@ let private localWriteTable store database name events =
     | Ok table ->
         table.ForeignKeys.IsEmpty
         && not (Storage.hasReferencingForeignKeys store database name)
-        && not (events |> List.exists (hasMutationTriggers store database name))
         && List.forall plainColumn table.Columns
+
+let private isolatedWrite store database name events =
+    localWriteTable store database name && not (events |> List.exists (hasMutationTriggers store database name))
+
+let private lockedUpdateExpressions store registry database name (locks: MutationReadLocks) update =
+    let untracked = requiresSnapshot registry locks.RequireRead
+    let assignment expression = not (Expression.exists untracked expression)
+    let simpleTrigger (trigger: StoredTrigger) =
+        match StoredProgram.parseTrigger (SqlMode.parserOptionsFor trigger.SqlMode) trigger.Body with
+        | Ok [ StoredProgram.Sql(SetTriggerNew(_, expression)) ] -> assignment expression
+        | _ -> false
+    // An absent target never evaluates its assignments or fires a trigger.
+    let missed =
+        not locks.PointSearches.IsEmpty &&
+        locks.PointSearches |> List.forall (fun (db, table, key) ->
+            Storage.rowsAtClaimedUniqueKeys store db table [ key ] |> List.isEmpty)
+    localWriteTable store database name
+    && not (hasIndependentReads registry (Update { update with Assignments = [] }))
+    && (missed ||
+        ((triggersFor store database name "AFTER" "UPDATE").IsEmpty
+         && triggersFor store database name "BEFORE" "UPDATE" |> List.forall simpleTrigger
+         && update.Assignments |> List.forall (fun change -> assignment change.Value)))
 
 let private lockedDependency store (database, name, claim: WriteReadDependencies) =
     let point (probe: PrimaryWriteReadProbe) =
@@ -43591,7 +43643,7 @@ let private lockedViewInputs store registry dbName (source: TableRef) outer lock
     | Some view, [ db, name, _ ] when
         view.Definition.Ctes.IsEmpty && (singleOuterViewJoin view).IsSome
         && not (hasIndependentReads registry (Select view.Definition))
-        && localWriteTable store db name [ "UPDATE" ] ->
+        && isolatedWrite store db name [ "UPDATE" ] ->
         match view.Definition.From, view.Definition.Joins with
         | Some(FromTable first), [ { Table = FromTable second } ] ->
             let inputs = [ physical database first; physical database second; physical dbName outer ]
@@ -43606,23 +43658,23 @@ let private lockedViewInputs store registry dbName (source: TableRef) outer lock
 let internal writeReadsAreLocked store registry dbName statement (locks: MutationReadLocks) =
     let pointCovered (database, table, key) = Storage.holdsPointRead store database table key
     let points () = not locks.PointSearches.IsEmpty && List.forall pointCovered locks.PointSearches
-    let direct (source: TableRef) event =
-        (locks.ScannedTable || points ()) && localWriteTable store (Option.defaultValue dbName source.Database) source.Table [ event ]
+    let searched () = locks.ScannedTable || points ()
     let insert events =
         match locks.Targets with
-        | [ database, table, claims ] when not claims.Keys.IsEmpty -> localWriteTable store database table events
+        | [ database, table, claims ] when not claims.Keys.IsEmpty -> isolatedWrite store database table events
         | _ -> false
 
-    if hasIndependentReads registry statement then false
-    else
-        match statement with
-        | Update { Ctes = []; Joins = []; From = source } -> direct source "UPDATE"
-        | Update { Ctes = []; From = source; Joins = [ { Table = FromTable outer } ] } ->
-            points () && lockedViewInputs store registry dbName source outer locks
-        | Delete { Ctes = []; Source = SingleDeleteTable source } -> direct source "DELETE"
-        | Insert(_, _, _, [], false) -> insert [ "INSERT" ]
-        | Replace _ | ReplaceSet _ -> insert [ "INSERT"; "DELETE" ]
-        | _ -> false
+    match statement with
+    | Update ({ Ctes = []; Joins = []; From = source } as update) ->
+        searched () && lockedUpdateExpressions store registry (defaultArg source.Database dbName) source.Table locks update
+    | _ when hasIndependentReads registry statement -> false
+    | Update { Ctes = []; From = source; Joins = [ { Table = FromTable outer } ] } ->
+        points () && lockedViewInputs store registry dbName source outer locks
+    | Delete { Ctes = []; Source = SingleDeleteTable source } ->
+        searched () && isolatedWrite store (defaultArg source.Database dbName) source.Table [ "DELETE" ]
+    | Insert(_, _, _, [], false) -> insert [ "INSERT" ]
+    | Replace _ | ReplaceSet _ -> insert [ "INSERT"; "DELETE" ]
+    | _ -> false
 
 let transactionWriteReadTargets store registry dbName statement =
     transactionWriteReadClaims WriteReadScope.LockingPartners None store registry dbName statement

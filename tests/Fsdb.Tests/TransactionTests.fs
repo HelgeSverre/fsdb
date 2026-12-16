@@ -260,6 +260,8 @@ let private sharedReadWaits =
     let update = "UPDATE other SET x=x+100 WHERE id=1"
     let insert = "INSERT INTO other VALUES(2,200)"
     let write = "UPDATE items SET x=x+1 WHERE id=2"
+    let point = "(SELECT x FROM other WHERE id=1)"
+    let trigger = $"CREATE TRIGGER trg BEFORE UPDATE ON items FOR EACH ROW SET NEW.x={point}"
 
     testList "shared read waits" [
         testCase "aggregate scans lock the input range before applying output limits" <| fun _ ->
@@ -299,6 +301,47 @@ let private sharedReadWaits =
             run survivor "COMMIT" |> ignore
             Expect.equal (TestSupport.Sql.rows initial.Store "SELECT id FROM tx_serial") [ [ Some "1" ] ] "one writer survives"
 
+        testCase "nested reads respect the statement and isolation level" <| fun _ ->
+            for isolation in [ "SERIALIZABLE"; "REPEATABLE READ"; "READ COMMITTED" ] do
+                let lockingWrite = isolation <> "READ COMMITTED"
+                for setup, sql, waits in
+                    [ [], "SELECT " + point, isolation = "SERIALIZABLE"
+                      [], "SET @n=" + point, true
+                      [], "UPDATE items SET x=" + point + " WHERE id=1", lockingWrite
+                      [ trigger ], write, lockingWrite ] do
+                    check isolation setup [ sql ] update waits |> ignore
+
+        testCase "SET subqueries lock a gap before or between protected writes" <| fun _ ->
+            let query = "SET @n=(SELECT COUNT(*) FROM other)"
+            for statements in [ [ query; write ]; [ write; query ]; [ write; query; write ] ] do
+                check "SERIALIZABLE" [] statements insert true |> ignore
+
+        testCase "nested lookups lock only the requested key or the missing key's gap" <| fun _ ->
+            for sql, change, waits in
+                [ "SELECT (SELECT x FROM other o WHERE o.id=items.id) FROM items WHERE id=1", update, true
+                  "SELECT (SELECT x FROM other WHERE id=2)", insert, true
+                  "UPDATE items SET x=" + point + " WHERE id=1", insert, false
+                  "UPDATE items SET x=" + point + " WHERE id=88", update, false ] do
+                check "SERIALIZABLE" [] [ sql ] change waits |> ignore
+
+        testCase "a waiting scalar read sees the committed source in SET, assignments and triggers" <| fun _ ->
+            for setup, sql, select in
+                [ [], "SET @n=" + point, "SELECT @n"
+                  [], "UPDATE items SET x=" + point + " WHERE id=1", "SELECT x FROM items WHERE id=1"
+                  [ trigger ], write, "SELECT x FROM items WHERE id=2" ] do
+                let initial = TestSupport.Sql.sessionWith (fixture @ setup)
+                let reader = beginReader "SERIALIZABLE" initial
+                let writer = List.fold run (create 2 initial.Store) [ "BEGIN"; update ]
+                let pending = Threading.Tasks.Task.Run(fun () -> handle reader sql)
+                let _, waited = observeLockWait initial.Store pending 3.0
+                run writer "COMMIT" |> ignore
+                let reader, result = pending.GetAwaiter().GetResult()
+                Expect.isTrue waited sql
+                TestSupport.Sql.expectOk result sql
+                let reader = run reader "COMMIT"
+                match handle reader select |> snd with
+                | ResultSet(_, [ [ Some "111" ] ]) -> ()
+                | rows -> failtestf "%s returned %A after %s" select rows sql
     ]
 
 let private outerViewWaits =
