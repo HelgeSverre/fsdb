@@ -41,3 +41,19 @@ with the dedicated waiter after this change. The extra dedicated thread was
 then removed, and a third full parallel-suite run passed 3,870/3,870 with
 the original task-based waiter. Production locking was not changed. The
 separate write-scheduling gaps in `GAPS.md` remain open.
+
+## Observing the lock directly
+
+A later sequenced run classified a pending `NULL` as blocking
+`UPDATE ... WHERE rank_value>'a000' ORDER BY CONCAT(rank_value,'') LIMIT 2`
+while other workloads were running. The test counted any writer still
+running after 100 ms as blocked. The same case passed in isolation.
+
+With the insert held open and a one-second lock timeout, MySQL 8.4.11
+and fsdb both updated IDs 1 and 2 for pending `NULL` and `'a000'`. Both
+returned 1205 for a pending `'z999'`. The controls used `utf8mb4_bin`
+and `utf8mb4_0900_ai_ci` with an unhinted update.
+
+The test now observes the writer finishing or entering the lock wait
+graph before committing the insert. A deadline with neither outcome
+fails the test. The affected counts and final rows are still checked.

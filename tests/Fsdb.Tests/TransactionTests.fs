@@ -4709,14 +4709,10 @@ let tests =
                               else "DELETE FROM tx_keyless_filesort" + hint
                           let statement = action + " WHERE " + predicate + " ORDER BY " + orderExpression + " LIMIT 2"
                           let case = statement + " pending " + literal pendingRank + " at " + ownerTimeZone + "/" + waiterTimeZone
-                          use started = new Threading.ManualResetEventSlim(false)
-                          let waiting =
-                              Threading.Tasks.Task.Run(fun () ->
-                                  started.Set()
-                                  handle waiter statement)
-                          Expect.isTrue (started.Wait(TimeSpan.FromSeconds 1.0)) (case + " keyless writer starts")
-                          let blocked = not (waiting.Wait(TimeSpan.FromMilliseconds 100.0))
+                          let waiting = Threading.Tasks.Task.Run(fun () -> handle waiter statement)
+                          let observed, blocked = observeLockWait store waiting 3.0
                           Expect.equal (handle owner "COMMIT" |> snd) (Affected 0UL) "owner commits"
+                          Expect.isTrue observed (case + " keyless writer finishes or enters a lock wait")
                           Expect.isTrue (waiting.Wait(TimeSpan.FromSeconds 5.0)) (case + " keyless writer resumes")
                           let waiter, result = waiting.Result
                           Expect.equal blocked shouldWait (case + " wait behavior")
