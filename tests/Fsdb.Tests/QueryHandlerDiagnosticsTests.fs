@@ -27,7 +27,7 @@ let private expectAffectedWithConditions context expected (session, result) =
 
 // Each mark is one bit, so the sum identifies the matching rows even
 // when two plans find the same number of adjacent keys.
-let private correlatedMarks extraSetup =
+let private correlatedMarkSession extraSetup =
     let setup =
         [ "CREATE TABLE o(id INT PRIMARY KEY)"
           "INSERT INTO o VALUES(1),(2)"
@@ -36,12 +36,20 @@ let private correlatedMarks extraSetup =
                                (1,2,9007199254740993,9007199254740993,9007199254740993),
                                (1,4,9007199254740994,9007199254740994,9007199254740994),
                                (2,8,1,1,1),(2,16,0,0,0)" ]
-    let session = TestSupport.Sql.sessionWith (setup @ extraSetup)
+    TestSupport.Sql.sessionWith (setup @ extraSetup)
+
+let private correlatedMarks extraSetup =
+    let session = correlatedMarkSession extraSetup
     fun source predicate first second warnings ->
         let sql = $"SELECT (SELECT SUM(i.mark) FROM {source} WHERE i.owner=o.id AND {predicate}) AS n FROM o ORDER BY o.id"
         let current, result = handle session sql
         Expect.equal result (ResultSet([ "n" ], [ [ first ]; [ second ] ])) sql
         Expect.equal (conditionTriples current) warnings sql
+
+let private indexedMarks () =
+    correlatedMarks
+        [ "INSERT INTO i VALUES(2,32,-1,-1,18446744073709551615),(2,64,-2,-2,18446744073709551614)"
+          "ALTER TABLE i ADD KEY by_k(k), ADD KEY by_d(d), ADD KEY by_u(u)" ]
 
 let private promoteParent =
     "CREATE FUNCTION promote_parent() RETURNS INT DETERMINISTIC MODIFIES SQL DATA BEGIN UPDATE parent SET n=3 WHERE n=2; RETURN 3; END"
@@ -1893,6 +1901,31 @@ let tests =
               check "i.d='1e-81'" None None
               expect "i" "i.d='1e-82'" None (Some "16") [ truncatedDecimal "1e-82" ]
 
+          testCase "correlated BETWEEN compares the whole interval in one numeric domain"
+          <| fun _ ->
+              let check = correlatedMarks [] "i"
+              let range = "BETWEEN '9007199254740993.00000000000001' AND '9007199254740994.01'"
+              check $"i.k {range}" (Some "4") None []
+              check $"i.k NOT {range}" (Some "3") (Some "24") []
+              check "i.u BETWEEN '9007199254740993.1' AND '9007199254740993.10'" (Some "4") None []
+              check "i.k BETWEEN '9007199254740993' AND '9007199254740994'" (Some "6") None []
+              check "i.k+0 BETWEEN '9007199254740993' AND '9007199254740994'" (Some "7") None []
+              check "i.k+0 NOT BETWEEN '9007199254740993' AND '9007199254740993'" (Some "4") (Some "24") []
+
+          testCase "correlated numeric intervals separate key warnings from row conversions"
+          <| fun _ ->
+              let check = correlatedMarks [] "i"
+              let pair lower upper = [ truncatedDouble lower; truncatedDouble upper ]
+              let repeats count warnings = List.replicate count warnings |> List.concat
+              check "i.k BETWEEN '1x' AND '3y'" None (Some "8") (pair "1x" "3y")
+              check "i.k NOT BETWEEN '1.1x' AND '3y'" (Some "7") (Some "24")
+                  (pair "1.1x" "3y" @ List.replicate 5 (truncatedDouble "1.1x"))
+              check "i.u BETWEEN '1.1x' AND '3.1y'" None None (repeats 6 (pair "1.1x" "3.1y"))
+              check "i.k+0 BETWEEN '1.1x' AND '3y'" None None (repeats 5 (pair "1.1x" "3y"))
+              check "i.d BETWEEN '1x' AND '3y'" None (Some "8") (repeats 5 (pair "1x" "3y"))
+              check "i.d+0 NOT BETWEEN '1.1x' AND '1.1x'" (Some "7") (Some "24")
+                  (List.replicate 10 (truncatedDouble "1.1x"))
+
           testCase "materialized correlated lookups retain candidates in the comparison domain"
           <| fun _ ->
               let check = correlatedMarks [] "(SELECT * FROM i LIMIT 999) i"
@@ -1902,10 +1935,7 @@ let tests =
 
           testCase "correlated quoted IN keeps the stored index key separate from list comparison"
           <| fun _ ->
-              let expect =
-                  correlatedMarks
-                      [ "INSERT INTO i VALUES(2,32,-1,-1,18446744073709551615),(2,64,-2,-2,18446744073709551614)"
-                        "ALTER TABLE i ADD KEY by_k(k), ADD KEY by_d(d), ADD KEY by_u(u)" ]
+              let expect = indexedMarks ()
               let check predicate indexed scanned =
                   for source, (first, second) in
                       [ "i", indexed
@@ -1917,6 +1947,68 @@ let tests =
               check "i.k IN ('9007199254740993','1.1')" (Some "2", None) (Some "3", None)
               check "i.u IN ('18446744073709551616','9')" (None, None) (None, Some "96")
               check "i.u IN ('18446744073709551615','1.1')" (None, None) (None, None)
+
+          testCase "correlated BETWEEN probes the stored index range before applying its comparison"
+          <| fun _ ->
+              let expect = indexedMarks ()
+              let wide = "i.d BETWEEN '9007199254740993' AND '9007199254740994'"
+              expect "i FORCE INDEX(by_d)" wide (Some "6") None []
+              expect "i IGNORE INDEX(by_d)" wide (Some "7") None []
+              let fractional = "i.k BETWEEN '9007199254740993.1' AND '9007199254740993.10'"
+              expect "i FORCE INDEX(by_k)" fractional None None []
+              expect "i IGNORE INDEX(by_k)" fractional (Some "4") None []
+              let unsigned = "i.u BETWEEN '18446744073709551615' AND '18446744073709551616'"
+              expect "i FORCE INDEX(by_u)" unsigned None (Some "32") []
+              expect "i FORCE INDEX(by_u)" "i.u NOT BETWEEN '2.9' AND '-1.3'" (Some "7") (Some "120") []
+
+          testCase "correlated COUNT skips nulls after probing the stored interval"
+          <| fun _ ->
+              let session =
+                  correlatedMarkSession
+                      [ "INSERT INTO i VALUES(1,NULL,4,9007199254740994,4)"
+                        "ALTER TABLE i ADD KEY by_d(d)" ]
+              let _, counts =
+                  handle session
+                      "SELECT (SELECT COUNT(i.mark) FROM i FORCE INDEX(by_d)
+                               WHERE i.owner=o.id AND i.d BETWEEN '9007199254740993' AND '9007199254740994') AS n
+                       FROM o ORDER BY o.id"
+              Expect.equal counts (ResultSet([ "n" ], [ [ Some "2" ]; [ Some "0" ] ])) "the index excludes the adjacent key"
+
+          testCase "correlated aggregate interval keys warn even on an empty outer scan"
+          <| fun _ ->
+              let session = correlatedMarkSession []
+              let check predicate warnings =
+                  let sql = $"SELECT (SELECT SUM(i.k {predicate}) FROM i WHERE i.owner=o.id) AS n FROM o WHERE 0"
+                  let current, rows = handle session sql
+                  Expect.equal rows (ResultSet([ "n" ], [])) sql
+                  Expect.equal (conditionTriples current) (List.map truncatedDouble warnings) sql
+              check "BETWEEN '1.1x' AND '3y'" [ "1.1x"; "3y" ]
+              check "BETWEEN '1.1x' AND '1.1x'" [ "1.1x"; "1.1x"; "1.1x" ]
+              check "NOT BETWEEN '1.1x' AND '1.1x'" [ "1.1x"; "1.1x" ]
+
+          testCase "correlated numeric range warnings follow both index scans and owner filters"
+          <| fun _ ->
+              let expect = indexedMarks ()
+              let keyWarnings n = truncatedDouble "1x" :: List.replicate n (truncatedDouble "3.1y")
+              expect "i FORCE INDEX(by_k)" "i.k BETWEEN '1x' AND '3.1y'" None (Some "8") (keyWarnings 4)
+              expect "i FORCE INDEX(by_k)" "i.k NOT BETWEEN '1x' AND '3.1y'" (Some "7") (Some "112") (keyWarnings 14)
+              let pair = [ truncatedDouble "1x"; truncatedDouble "3x" ]
+              expect "i FORCE INDEX(by_d)" "i.d BETWEEN '1x' AND '3x'" None (Some "8") (List.replicate 3 pair |> List.concat)
+
+          testCase "a broad correlated interval retains setup warnings when a scan is cheaper"
+          <| fun _ ->
+              let expect =
+                  correlatedMarks
+                      [ "INSERT INTO i VALUES(3,32,2,2,2),(3,64,5,5,5),(3,128,6,6,6),(3,256,7,7,7),(3,512,8,8,8)"
+                        "ALTER TABLE i ADD KEY by_k(k)" ]
+                      "i"
+              // Eight candidates use two index seeks for each owner.
+              expect "i.k NOT BETWEEN '1x' AND '3.1y'" (Some "7") (Some "16")
+                  (truncatedDouble "1x" :: List.replicate 18 (truncatedDouble "3.1y"))
+              // With nine candidates the scan checks the owner first.
+              let pair = [ truncatedDouble "1.1x"; truncatedDouble "3.1y" ]
+              expect "i.k NOT BETWEEN '1.1x' AND '3.1y'" (Some "7") (Some "24")
+                  (List.replicate 7 pair |> List.concat)
 
           testCase "decorrelated nullable counts retain conversion warning cardinality"
           <| fun _ ->

@@ -52,6 +52,14 @@ let chooseRange tableRows candidateRows =
         RowLookups = max 0 candidateRows } ]
     |> choose rangePreference
 
+/// A non-covering secondary range pays for each seek, then each row fetch.
+/// MySQL 8.4 optimizer traces on small correlated scans give these costs
+/// in hundredths. The choice determines which rows evaluate the predicate.
+let internal chooseCorrelatedInterval tableRows seeks candidateRows =
+    let scan = 235L + 10L * int64 tableRows
+    let range = 1L + 25L * int64 seeks + 35L * int64 candidateRows
+    if range < scan then IndexRange else TableScan
+
 let shouldSortRangeBeforeIndexOrder orderedRows candidateRows =
     int64 (max 0 candidateRows) * sortReduction <= int64 (max 0 orderedRows)
 
