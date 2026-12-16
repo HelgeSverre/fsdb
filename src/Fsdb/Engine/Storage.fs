@@ -4941,6 +4941,71 @@ let private registerIndexGap (cache: KeyLockCache) (context: TransactionLockCont
     cache.Gaps.Add(WeakReference<RowLockStripe>(stripe))
     lock context.HeldStripes (fun () -> context.HeldStripes.Add stripe |> ignore)
 
+let private keyLockStripes (store: Store) tableKey keys =
+    match keys with
+    | [] -> []
+    | _ ->
+        let cache = keyLockCache store tableKey
+        let locks = cache.Entries
+        let mutable sweep = false
+
+        let checksIntervals key = primaryLockKey key || secondaryOrderedLockKey key
+        let newStripe key =
+            // Key ownership and interval claims must be admitted atomically.
+            let monitor = if checksIntervals key then cache.SyncRoot else obj ()
+            createKeyLockStripe monitor cache.Activity
+
+        let rec stripe key =
+            let mutable existing = Unchecked.defaultof<WeakReference<RowLockStripe>>
+
+            if locks.TryGetValue(key, &existing) then
+                let mutable target = Unchecked.defaultof<RowLockStripe>
+
+                if existing.TryGetTarget(&target) then
+                    target
+                else
+                    let target = newStripe key
+
+                    if locks.TryUpdate(key, WeakReference<RowLockStripe>(target), existing) then
+                        target
+                    else
+                        stripe key
+            else
+                let target = newStripe key
+
+                if locks.TryAdd(key, WeakReference<RowLockStripe>(target)) then
+                    if Threading.Interlocked.Increment(&cache.Insertions) % 8192L = 0L then
+                        sweep <- true
+
+                    target
+                else
+                    stripe key
+
+        // Claim multiple keys in one stable order, as the old sorted stripe
+        // set did, so opposite input orders cannot create an avoidable cycle.
+        let build key = stripe key, if checksIntervals key then Some(cache, key) else None
+        let result =
+            match keys with
+            | [ key ] -> [ build key ]
+            | _ ->
+                keys
+                |> List.distinct
+                |> List.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
+                |> List.map build
+
+        // Removing only the observed dead weak reference cannot discard a
+        // replacement installed by a concurrent claimant.
+        if sweep then
+            let entries = locks :> ICollection<KeyValuePair<string, WeakReference<RowLockStripe>>>
+
+            for entry in locks do
+                let mutable target = Unchecked.defaultof<RowLockStripe>
+
+                if not (entry.Value.TryGetTarget(&target)) then
+                    entries.Remove(entry) |> ignore
+
+        result
+
 let private withWriteLocksForContextUsing
     (transactionLocks: TransactionLockContext option)
     (timeout: TimeSpan)
@@ -4974,70 +5039,7 @@ let private withWriteLocksForContextUsing
             | _ -> values |> List.map indexOf |> Set.ofList |> Seq.map stripe |> List.ofSeq
 
     let rowStripes = stripesFor store.RowLocks stripeIndex rowIds
-    let keyStripes =
-        match keys with
-        | [] -> []
-        | _ ->
-            let cache = keyLockCache store tableKey
-            let locks = cache.Entries
-            let mutable sweep = false
-
-            let checksIntervals key = primaryLockKey key || secondaryOrderedLockKey key
-            let newStripe key =
-                // Key ownership and interval claims must be admitted atomically.
-                let monitor = if checksIntervals key then cache.SyncRoot else obj ()
-                createKeyLockStripe monitor cache.Activity
-
-            let rec stripe key =
-                let mutable existing = Unchecked.defaultof<WeakReference<RowLockStripe>>
-
-                if locks.TryGetValue(key, &existing) then
-                    let mutable target = Unchecked.defaultof<RowLockStripe>
-
-                    if existing.TryGetTarget(&target) then
-                        target
-                    else
-                        let target = newStripe key
-
-                        if locks.TryUpdate(key, WeakReference<RowLockStripe>(target), existing) then
-                            target
-                        else
-                            stripe key
-                else
-                    let target = newStripe key
-
-                    if locks.TryAdd(key, WeakReference<RowLockStripe>(target)) then
-                        if Threading.Interlocked.Increment(&cache.Insertions) % 8192L = 0L then
-                            sweep <- true
-
-                        target
-                    else
-                        stripe key
-
-            // Claim multiple keys in one stable order, as the old sorted stripe
-            // set did, so opposite input orders cannot create an avoidable cycle.
-            let build key = stripe key, if checksIntervals key then Some(cache, key) else None
-            let result =
-                match keys with
-                | [ key ] -> [ build key ]
-                | _ ->
-                    keys
-                    |> List.distinct
-                    |> List.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
-                    |> List.map build
-
-            // Removing only the observed dead weak reference cannot discard a
-            // replacement installed by a concurrent claimant.
-            if sweep then
-                let entries = locks :> ICollection<KeyValuePair<string, WeakReference<RowLockStripe>>>
-
-                for entry in locks do
-                    let mutable target = Unchecked.defaultof<RowLockStripe>
-
-                    if not (entry.Value.TryGetTarget(&target)) then
-                        entries.Remove(entry) |> ignore
-
-            result
+    let keyStripes = keyLockStripes store tableKey keys
 
     let context, releaseAfter =
         match transactionLocks with
