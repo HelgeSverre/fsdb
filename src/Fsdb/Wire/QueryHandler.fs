@@ -997,8 +997,12 @@ let private tableDefinitionChanged before after database table =
         |> Result.toOption |> Option.map _.SchemaRevision
     revision before <> revision after
 
+let private protectsReadGaps = function
+    | RepeatableRead | Serializable -> true
+    | ReadCommitted | ReadUncommitted -> false
+
 let private withExpressionReadLocks (session: Session) (transaction: Transaction) onUnprotected body =
-    let protectGaps = transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable
+    let protectGaps = protectsReadGaps transaction.Isolation
     let refresh () =
         if transaction.Seeded then rebaseTransactionSnapshot session transaction |> snd
         else
@@ -3138,7 +3142,7 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                 { transaction with Snapshot = snapshot; BaseCatalog = baseCatalog; Seeded = true }
             else refreshCommitted transaction
 
-        let protectGaps = transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable
+        let protectGaps = protectsReadGaps transaction.Isolation
         let scanWithRefresh initial scan =
             let mutable current = initial
             let refreshScan () =
@@ -3342,7 +3346,7 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                 else Some(database, table, claims.PrimaryProbes, Set.ofList claims.RetainedRows))
 
         let retainPrimaryGaps remaining (transaction: Transaction) database table values =
-            if transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable then
+            if protectGaps then
                 for probe: Executor.PrimaryWriteReadProbe in values do
                     if probe.ProtectGap then
                         Storage.acquireMissingPrimaryGap remaining session.Store transaction.Snapshot database table probe.Values
@@ -3480,7 +3484,7 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
             if canRefresh then
                 let refreshed = refreshReadRows transaction
                 // Take the shared gap before dropping the short-lived probe key.
-                if writeSearch && (transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable) then
+                if writeSearch && protectGaps then
                     for database, table, key in pointSearches do
                         Storage.protectMissingPrimaryWriteKey timeout session.Store refreshed.Snapshot database table key
                 pendingProbes |> List.iter (fun release -> release refreshed.Snapshot)
@@ -3804,6 +3808,64 @@ let private primaryLockingSelect isolation (select: SelectStmt) =
         else None
     | _ -> None
 
+type private OpenedSelect =
+    { ReadStore: Store
+      Query: SelectStmt
+      ConsumedOffset: int
+      ReadsLocked: bool }
+
+let private openSelect (session: Session) store registry dbName consistentReadStore (select: SelectStmt) =
+    let unchanged current =
+        { ReadStore = current; Query = select; ConsumedOffset = 0; ReadsLocked = false }
+
+    let openTable (tx: Transaction) (source: TableRef) strength wait (query: SelectStmt) =
+        let database = defaultArg source.Database dbName
+        let key = CatalogOverlay.tableKey database source.Table
+        if (CatalogOverlay.tryTable session.TemporaryCatalog key).IsSome then unchanged store
+        else
+            let refresh () = rebaseTransactionSnapshot session tx |> snd
+            // Current indexes determine whether a clustered cursor is appropriate.
+            let needsCurrentDefinition =
+                query.Joins.IsEmpty && query.Ctes.IsEmpty
+                && (not select.Locking.IsEmpty || (query.OrderBy.IsEmpty && query.Limit.IsSome))
+            let planningStore =
+                if needsCurrentDefinition && tableDefinitionChanged store session.Store database source.Table then refresh ()
+                else store
+            match Executor.tryPrimaryRead (protectsReadGaps tx.Isolation) wait planningStore registry dbName query with
+            | None -> unchanged planningStore
+            | Some prepared ->
+                let current, selected, consumed = openPrimaryRead session refresh strength planningStore source prepared
+                let locked =
+                    match prepared with
+                    | Executor.NoPrimaryScan _ -> true
+                    | Executor.LockPrimaryRead _ | Executor.LockAggregateInput _ ->
+                        wait = WaitForLocks && tx.Isolation = Serializable
+                        && not (tableDefinitionChanged planningStore current database source.Table)
+                { ReadStore = current; Query = selected; ConsumedOffset = consumed; ReadsLocked = locked }
+
+    let needsCursor =
+        match select.Locking with
+        | [ { Wait = (NoWait | SkipLocked) } ] -> true
+        | _ -> retainsTransactionAfterStatement session
+
+    match session.Tx with
+    | Some tx when needsCursor ->
+        match primaryLockingSelect tx.Isolation select with
+        | Some(strength, wait, ({ From = Some(FromTable source) } as query)) -> openTable tx source strength wait query
+        | Some _ -> unchanged store
+        | None -> unchanged (consistentReadStore ())
+    | _ -> unchanged (consistentReadStore ())
+
+let private lockProjectionPoints (session: Session) registry dbName (current: Store) select =
+    match session.Tx with
+    | Some tx when tx.Isolation = Serializable && retainsTransactionAfterStatement session ->
+        let refresh () = rebaseTransactionSnapshot session tx |> snd
+        for plan in Executor.projectionPointReads current registry dbName select do
+            let key = CatalogOverlay.tableKey plan.ReadDatabase plan.ReadTableName
+            if not (current.TableShadows.ContainsKey key) then
+                openBlockingRead session refresh ShareLock plan |> ignore
+    | _ -> ()
+
 let private isConsistentRead statement =
     match statement with
     | Select _ | Union _ -> not (statementContainsLockingRead statement)
@@ -4109,65 +4171,19 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
             | None, _, ResultSet _ -> Err(1172, "Result consisted of more than one row"), []
             | None, _, _ -> result, types
 
-        let lockProjectionPoints (current: Store) select =
-            match session.Tx with
-            | Some tx when tx.Isolation = Serializable && retainsTransactionAfterStatement session ->
-                let refresh () = rebaseTransactionSnapshot session tx |> snd
-                for plan in Executor.projectionPointReads current registry dbName select do
-                    let key = CatalogOverlay.tableKey plan.ReadDatabase plan.ReadTableName
-                    if not (current.TableShadows.ContainsKey key) then
-                        openBlockingRead session refresh ShareLock plan |> ignore
-            | _ -> ()
-
         let evaluate () =
             Executor.withSynchronousVariableContext variables (fun () ->
                 match stmt with
                 | Select select ->
                     let result, types, calculatedFoundRows, rows =
                         withExecutionLimits (fun () ->
-                            let mutable consumedOffset = 0
-                            let readStore, readSelect =
-                                match session.Tx with
-                                | Some transaction when
-                                    (match select.Locking with
-                                     | [ { Wait = (NoWait | SkipLocked) } ] -> true
-                                     | _ -> retainsTransactionAfterStatement session) ->
-                                    let protectGaps = transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable
-                                    primaryLockingSelect transaction.Isolation select
-                                    |> Option.map (fun (strength, wait, readSelect) ->
-                                        match readSelect.From with
-                                        | Some(FromTable source) ->
-                                            let database = source.Database |> Option.defaultValue dbName
-                                            let key = database.ToLowerInvariant(), source.Table.ToLowerInvariant()
-                                            if (CatalogOverlay.tryTable session.TemporaryCatalog key).IsSome then store, select
-                                            else
-                                                let refresh () = rebaseTransactionSnapshot session transaction |> snd
-                                                let planningStore =
-                                                    if (not select.Locking.IsEmpty || (readSelect.OrderBy.IsEmpty && readSelect.Limit.IsSome))
-                                                       && readSelect.Joins.IsEmpty && readSelect.Ctes.IsEmpty then
-                                                        // Current index definitions determine whether a clustered read is appropriate.
-                                                        if tableDefinitionChanged store session.Store database source.Table then refresh () else store
-                                                    else store
-                                                Executor.tryPrimaryRead protectGaps wait planningStore registry dbName readSelect
-                                                |> Option.map (fun prepared ->
-                                                    let current, selected, consumed = openPrimaryRead session refresh strength planningStore source prepared
-                                                    readsLocked <-
-                                                        match prepared with
-                                                        | Executor.LockPrimaryRead _ | Executor.LockAggregateInput _ ->
-                                                            wait = WaitForLocks && transaction.Isolation = Serializable
-                                                            && not (tableDefinitionChanged planningStore current database source.Table)
-                                                        | Executor.NoPrimaryScan _ -> true
-                                                    consumedOffset <- consumed
-                                                    current, selected)
-                                                |> Option.defaultValue (planningStore, select)
-                                        | _ -> store, select)
-                                    |> Option.defaultWith (fun () -> consistentReadStore (), select)
-                                | _ -> consistentReadStore (), select
-                            lockProjectionPoints readStore readSelect
-                            let result, types, count, values = Executor.runTopLevelSelect readStore registry dbName readSelect
+                            let opened = openSelect session store registry dbName consistentReadStore select
+                            readsLocked <- opened.ReadsLocked
+                            lockProjectionPoints session registry dbName opened.ReadStore opened.Query
+                            let result, types, count, values = Executor.runTopLevelSelect opened.ReadStore registry dbName opened.Query
                             match result with
-                            | ResultSet(_, rows) when consumedOffset > 0 ->
-                                result, types, Some(uint64 consumedOffset + uint64 rows.Length), values
+                            | ResultSet(_, rows) when opened.ConsumedOffset > 0 ->
+                                result, types, Some(uint64 opened.ConsumedOffset + uint64 rows.Length), values
                             | _ -> result, types, count, values)
 
                     let result, types = consumeSelectDestination select result types rows
@@ -4194,7 +4210,7 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                             match safety with
                             | Ok() ->
                                 match stmt with
-                                | Explain(_, Select select) -> lockProjectionPoints store select
+                                | Explain(_, Select select) -> lockProjectionPoints session registry dbName store select
                                 | _ -> ()
                                 Executor.executeAs store registry dbName ids foundRows (accountOf session) stmt
                             | Error(code, message) -> ids, Err(code, message))
@@ -4591,7 +4607,7 @@ let private autocommitExecution (session: Session) dbName statement =
             | Insert(_, _, _, _ :: _, _) -> TrackStatement
             | Update _ | Delete _ ->
                 let isolation = configuredIsolation session
-                let protectGaps = isolation = RepeatableRead || isolation = Serializable
+                let protectGaps = protectsReadGaps isolation
                 let registry = registryFor session
                 match Executor.tryUnindexedWriteScan protectGaps store registry dbName statement with
                 | None ->

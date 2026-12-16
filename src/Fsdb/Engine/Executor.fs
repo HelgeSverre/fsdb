@@ -40750,7 +40750,45 @@ type internal PrimaryReadPreparation =
     | LockPrimaryRead of Storage.PrimaryReadPlan * SelectStmt * string list
     | LockAggregateInput of Storage.PrimaryReadPlan list * SelectStmt
 
-let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (select: SelectStmt) =
+let private aggregateInput registry (projection: Projection) =
+    match projection.Expression with
+    | FuncCall(name, [ argument ]) when Functions.isUnmodifiedBuiltinAggregate name registry ->
+        match name.ToUpperInvariant(), argument with
+        | "COUNT", (Star None | Lit _)
+        | ("COUNT" | "SUM" | "AVG" | "MIN" | "MAX"), (Col _ | QualifiedCol _) ->
+            Some { projection with Expression = argument }
+        | _ -> None
+    | _ -> None
+
+// MIN and MAX can visit opposite ends of the same ascending key. Any
+// aggregate that needs the intervening rows forces the complete scan.
+let private aggregateScans (select: SelectStmt) keys keyDirection (plan: Storage.PrimaryReadPlan) =
+    let edge key (projection: Projection) =
+        let onKey = function Col name | QualifiedCol(_, name) -> equalsIgnoreCase key name | _ -> false
+        match projection.Expression with
+        | NamedFunction "MIN" [ column ] when onKey column -> Some Storage.ForwardScan
+        | NamedFunction "MAX" [ column ] when onKey column -> Some Storage.ReverseScan
+        | _ -> None
+    match keys, select.Where, plan.ReadAccess with
+    | key :: _, None, Storage.PrimaryRange(None, None) when keyDirection key = Asc ->
+        match select.Projections |> List.map (edge key) |> tryAllSome with
+        | Some ends ->
+            ends |> List.distinct |> List.map (fun direction -> { plan with ReadRangeLimit = Some(direction, 1) })
+        | None -> [ plan ]
+    | _ -> [ plan ]
+
+let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (output: SelectStmt) =
+    let aggregate =
+        if wait <> WaitForLocks || not output.OrderBy.IsEmpty || output.CalculateFoundRows then None
+        else output.Projections |> List.map (aggregateInput registry) |> tryAllSome
+    // LIMIT and OFFSET apply to the single aggregate output, never to its input.
+    let select =
+        match aggregate with
+        | Some inputs -> { output with Projections = inputs; Limit = None; Offset = None }
+        | None -> output
+    // An aggregate may need the whole input even at an isolation level that
+    // locks records without retaining the gaps between them.
+    let scanInput = protectGaps || aggregate.IsSome
     let fullScanShape = select.OrderBy.IsEmpty && select.Limit.IsNone && select.Offset.IsNone
     let forcedIndex = function
         | [ { Kind = ForceIndex; Scope = (None | Some IndexJoin); Indexes = [ index ] } ] -> Some index
@@ -40760,6 +40798,7 @@ let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (sele
         | [] -> true
         | hints -> forcedIndex hints |> Option.exists (fun name -> isPrimary name || fullScanShape)
     match select.From with
+    | _ when aggregate.IsSome && hasZeroRowLimit output -> Some(NoPrimaryScan output)
     | Some(FromTable source) when
         select.Joins.IsEmpty && select.Ctes.IsEmpty && select.Locking.IsEmpty
         && select.GroupBy.IsEmpty && select.Having.IsNone && select.Windows.IsEmpty
@@ -40806,7 +40845,7 @@ let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (sele
             let keys = Storage.primaryKeyColumns table
             let conditions =
                 optionalConjuncts select.Where |> List.map (foldTablePredicate BareOrQualifiedColumn table source)
-            let primaryIndex = table.Indexes |> List.tryFind (fun index -> equalsIgnoreCase "PRIMARY" index.Name)
+            let primaryIndex = table.Indexes |> List.tryFind Storage.isPrimaryIndex
             let keyDirection key =
                 primaryIndex
                 |> Option.bind (fun index -> index.KeyColumns |> List.tryFind (fun column -> equalsIgnoreCase key column.Name))
@@ -40831,7 +40870,7 @@ let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (sele
 
             let canOrderRange = function
                 | Some limit -> canStopAtLimit limit
-                | None -> select.Offset.IsNone && protectGaps && wait = WaitForLocks
+                | None -> select.Offset.IsNone && scanInput && wait = WaitForLocks
 
             let rangeLimit prefixLength =
                 match select.Limit, select.OrderBy with
@@ -41057,7 +41096,7 @@ let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (sele
                         |> List.forall (predicateColumn >> Option.exists (secondaryStoresColumn >> not)))
                 | _ -> false
             let fullClusteredScan () =
-                if not protectGaps || not fullScanShape || not orderedRangeKeys then false
+                if not scanInput || not fullScanShape || not orderedRangeKeys then false
                 elif primaryIsOnlyChoice && select.Where.IsNone then true
                 else
                     let isPrimaryKey column = List.exists (equalsIgnoreCase column) keys
@@ -41080,13 +41119,14 @@ let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (sele
                       ReadWait = wait
                       ReadOffset = if limit.IsSome then select.Offset |> Option.map rowCount |> Option.defaultValue 0 else 0
                       ReadRangeLimit = limit }
-                let readSelect =
-                    if select.OrderBy.IsEmpty && limit.IsSome then
-                        // Evaluate OFFSET and LIMIT in the same physical order used to acquire locks.
-                        let order = keys |> List.map (fun key -> QualifiedCol(qualifier, key), keyDirection key)
-                        { select with OrderBy = order }
-                    else select
-                LockPrimaryRead(plan, readSelect, keys)
+                if aggregate.IsSome then
+                    LockAggregateInput(aggregateScans output keys keyDirection plan, output)
+                elif select.OrderBy.IsEmpty && limit.IsSome then
+                    // Evaluate OFFSET and LIMIT in the same physical order used to acquire locks.
+                    let order = keys |> List.map (fun key -> QualifiedCol(qualifier, key), keyDirection key)
+                    LockPrimaryRead(plan, { select with OrderBy = order }, keys)
+                else LockPrimaryRead(plan, select, keys)
+
             let exactRead = lazy (if forcedSecondary || keys.IsEmpty then None else exact ())
             let supportedProjection (projection: Projection) =
                 simpleProjection projection
@@ -41102,68 +41142,17 @@ let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (sele
                 |> Option.orElseWith (fun () ->
                     if fullScanShape && select.Where.IsSome && knownHint ()
                        && (hasUnboundPredicateColumn () || simplifiedPredicate.Value = Some(Lit(VInt 0L))) then
-                        Some(NoPrimaryScan select)
+                        Some(NoPrimaryScan output)
                     elif keys.IsEmpty then None
                     elif fullClusteredScan () then Some(prepare (Storage.PrimaryRange(None, None), None))
                     elif forcedSecondary || (conditions.IsEmpty && not boundedClusteredScan) then None
                     else
                         match wait with
-                        | WaitForLocks when protectGaps && orderedRangeKeys -> range () |> Option.map prepare
+                        | WaitForLocks when scanInput && orderedRangeKeys -> range () |> Option.map prepare
                         | _ when orderedRangeKeys && primaryIsOnlyChoice -> range () |> Option.map prepare
                         | NoWait | SkipLocked when orderedRangeKeys && uncontestedPrimaryRange () -> range () |> Option.map prepare
                         | _ -> None))
     | _ -> None
-
-let private aggregateInput registry (projection: Projection) =
-    match projection.Expression with
-    | FuncCall(name, [ argument ]) when Functions.isUnmodifiedBuiltinAggregate name registry ->
-        match name.ToUpperInvariant(), argument with
-        | "COUNT", (Star None | Lit _)
-        | ("COUNT" | "SUM" | "AVG" | "MIN" | "MAX"), (Col _ | QualifiedCol _) ->
-            Some { projection with Expression = argument }
-        | _ -> None
-    | _ -> None
-
-// MIN and MAX can visit opposite ends of the same ascending key. Any
-// aggregate that needs the intervening rows forces the complete scan.
-let private aggregateScans store (select: SelectStmt) keys (plan: Storage.PrimaryReadPlan) =
-    let edge key (projection: Projection) =
-        let onKey = function Col name | QualifiedCol(_, name) -> equalsIgnoreCase key name | _ -> false
-        match projection.Expression with
-        | NamedFunction "MIN" [ column ] when onKey column -> Some Storage.ForwardScan
-        | NamedFunction "MAX" [ column ] when onKey column -> Some Storage.ReverseScan
-        | _ -> None
-    match keys, select.Where, plan.ReadAccess with
-    | key :: _, None, Storage.PrimaryRange(None, None) ->
-        let ascending =
-            Storage.tableSnapshot store plan.ReadDatabase plan.ReadTableName
-            |> Result.toOption
-            |> Option.bind (fun table -> table.Indexes |> List.tryFind (fun index -> equalsIgnoreCase "PRIMARY" index.Name))
-            |> Option.bind (fun index -> List.tryHead index.KeyColumns)
-            |> Option.forall (fun column -> column.Direction = Asc)
-        match select.Projections |> List.map (edge key) |> tryAllSome with
-        | Some ends when ascending ->
-            ends |> List.distinct |> List.map (fun direction -> { plan with ReadRangeLimit = Some(direction, 1) })
-        | _ -> [ plan ]
-    | _ -> [ plan ]
-
-let internal tryPrimaryRead protectGaps wait store registry dbName (select: SelectStmt) =
-    let rows = tryPrimaryRows protectGaps wait store registry dbName
-    let aggregate =
-        if wait <> WaitForLocks || not select.OrderBy.IsEmpty || select.CalculateFoundRows then None
-        else select.Projections |> List.map (aggregateInput registry) |> tryAllSome
-    match aggregate with
-    | None -> rows select
-    | Some _ when hasZeroRowLimit select -> Some(NoPrimaryScan select)
-    | Some projections ->
-        // LIMIT and OFFSET apply to the single output row, never to its input.
-        let input = { select with Projections = projections; Limit = None; Offset = None }
-        tryPrimaryRows true wait store registry dbName input
-        |> Option.map (function
-            | LockPrimaryRead(plan, _, keys) ->
-                let scans = aggregateScans store select keys { plan with ReadGaps = protectGaps }
-                LockAggregateInput(scans, select)
-            | _ -> NoPrimaryScan select)
 
 // A constant table is resolved during optimization, before IF or CASE chooses
 // a branch. A zero limit, an impossible filter or a missing outer const row
