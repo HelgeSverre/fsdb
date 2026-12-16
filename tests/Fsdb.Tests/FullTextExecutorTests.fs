@@ -212,6 +212,13 @@ let private seedCjkDocuments execute extraColumns =
 let private seedObservedCjkDocuments execute =
     seedCjkDocuments execute [ "observed INT AS (TOUCH(id)) VIRTUAL" ]
 
+let private seedCjkProbes execute =
+    seedObservedCjkDocuments execute
+    for sql in
+        [ "CREATE TABLE probes(pos INT PRIMARY KEY,id INT,high_id INT,ref INT,str_id VARCHAR(14))"
+          "INSERT INTO probes VALUES (1,42,44,42,'042'),(2,43,45,43,'43'),(3,45,47,45,'045'),(4,999,1001,999,'999'),(5,NULL,NULL,NULL,NULL)" ] do
+        TestSupport.Sql.expectOk (execute sql) sql
+
 let private relevanceCutoffs =
     testCase "ngram reads and writes compare the same relevance as MySQL" <| fun _ ->
         let execute = run (create ())
@@ -263,11 +270,7 @@ let private correlatedBounds =
     testCase "ngram probes bind each outer key without shadowing local columns" <| fun _ ->
         let mutable calls = 0
         let execute = observeVirtualRows (fun () -> calls <- calls + 1)
-        seedObservedCjkDocuments execute
-        for sql in
-            [ "CREATE TABLE probes(pos INT PRIMARY KEY,id INT,high_id INT,ref INT,str_id VARCHAR(14))"
-              "INSERT INTO probes VALUES (1,42,44,42,'042'),(2,43,45,43,'43'),(3,45,47,45,'045'),(4,999,1001,999,'999'),(5,NULL,NULL,NULL,NULL)" ] do
-            TestSupport.Sql.expectOk (execute sql) sql
+        seedCjkProbes execute
 
         let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
         let verify key expected =
@@ -286,6 +289,44 @@ let private correlatedBounds =
         verify "owner_id=id" [ 80; 80; 80; 80; 80 ]
         verify "d.owner_id=r.str_id" counts
         verify "(d.owner_id=r.id OR d.id+0=43)" [ 11; 10; 1; 1; 1 ]
+
+let private correlatedJoinBounds =
+    testCase "correlated ngram joins narrow documents through the owner key" <| fun _ ->
+        let mutable calls = 0
+        let execute = observeVirtualRows (fun () -> calls <- calls + 1)
+        seedCjkProbes execute
+        for sql in
+            [ "CREATE TABLE owners(id INT PRIMARY KEY)"
+              "INSERT INTO owners VALUES(42),(43),(45),(97),(999)"
+              "CREATE TABLE maps(id INT PRIMARY KEY,ref INT)"
+              "INSERT INTO maps VALUES(42,43),(43,42),(45,45),(97,43),(98,99)" ] do
+            TestSupport.Sql.expectOk (execute sql) sql
+
+        let score = "MATCH(d.body,d.title) AGAINST('生日' IN BOOLEAN MODE)"
+        let inner = "cjk_docs d JOIN owners o ON o.id=d.owner_id"
+        let optional = "owners o LEFT JOIN cjk_docs d ON d.owner_id=o.id"
+        let verify source predicate expected =
+            let sql = $"SELECT (SELECT COUNT(*) FROM {source} WHERE ({predicate}) AND {score}) FROM probes r ORDER BY r.pos"
+            calls <- 0
+            Expect.equal (ids (execute sql)) (List.map string expected) sql
+        let check source predicate expected =
+            verify source predicate expected
+            Expect.isLessThan calls 100 (source + " WHERE " + predicate)
+
+        let hits = [ 10; 10; 0; 0; 0 ]
+        for source in [ inner; optional; "cjk_docs d RIGHT JOIN owners o ON d.owner_id=o.id" ] do
+            check source "o.id=r.id" hits
+        check inner "r.id=o.id" hits
+        check inner "o.id=ref" hits
+        check inner "d.id>=r.id AND d.id<=r.high_id" [ 2; 1; 0; 0; 0 ]
+        check inner "o.id=r.id OR d.id=43" [ 11; 10; 1; 1; 1 ]
+        check (optional + " OR d.id=43") "o.id=r.id" [ 11; 10; 1; 1; 0 ]
+        check (optional + " AND o.id=r.id") "TRUE" hits
+
+        verify inner "o.id=r.str_id" hits
+        verify inner "o.id=r.id OR d.id+0=43" [ 11; 10; 1; 1; 1 ]
+        verify (inner + " JOIN maps m ON m.id=43") "d.owner_id=ref AND r.pos>0" [ 10; 10; 10; 10; 10 ]
+        verify "cjk_docs d JOIN owners r ON d.owner_id=r.id" "d.owner_id=r.id" [ 30; 30; 30; 30; 30 ]
 
 let private outerJoinBounds =
     testCase "ngram bounds follow only the required matches of a join graph" <| fun _ ->
@@ -360,6 +401,7 @@ let tests =
           outerJoinBounds
           correlatedCounts
           correlatedBounds
+          correlatedJoinBounds
 
           testCase "equality join bounds restrict fulltext row preparation"
           <| fun _ ->

@@ -6638,7 +6638,7 @@ let private inferredFullTextBounds qualifier path =
 
 /// Infer only bounds required for a document to take part in the result.
 /// The original predicates still decide membership and ranking uses the full corpus.
-let private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins whereExpression =
+let private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins whereExpression outer =
     let key (name: string) = name.ToLowerInvariant()
     let qualifiers = sources |> List.map (fun source -> key source.Qualifier)
     let columns =
@@ -6656,16 +6656,27 @@ let private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins
             |> Seq.filter (fun ((qualifier, column), _) -> column = key name && Set.contains qualifier visible)
             |> Seq.tryExactlyOne
         | _ -> None
+    let completeScope, scopedJoins =
+        foldJoinScopes (fun scopes visible optional join -> (visible, optional, join) :: scopes) [] from joins
+    // Resolve an outer name against the entire local query block first.
+    // An ambiguous column or a sibling outside this ON scope is not a probe key.
+    let isOuterColumn expression =
+        match outer, expression with
+        | Some context, QualifiedCol(owner, _) when not (Set.contains (key owner) completeScope) ->
+            tryColumnDefForExpr context expression |> Option.isSome
+        | Some context, Col name when (tryRoutineVariable name).IsNone ->
+            let name = key name
+            not (columns |> Map.exists (fun (_, column) _ -> column = name))
+            && (tryColumnDefForExpr context expression).IsSome
+        | _ -> false
     let validReferences visible expression =
         not (
             Expression.exists
                 (function
-                | (Col _ | QualifiedCol _) as column -> ownedColumn visible column |> Option.isNone
+                | (Col _ | QualifiedCol _) as column -> (ownedColumn visible column).IsNone && not (isOuterColumn column)
                 | _ -> false)
                 expression
         )
-    let completeScope, scopedJoins =
-        foldJoinScopes (fun scopes visible optional join -> (visible, optional, join) :: scopes) [] from joins
     let eligible =
         not scopedJoins.IsEmpty
         && completeScope.Count = qualifiers.Length
@@ -6701,10 +6712,12 @@ let private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins
             | _ -> None
         | None ->
             match predicate with
-            | BinOp(Eq, left, right) ->
+            | BinOp((Eq | Lt | Lte | Gt | Gte as op), left, right) ->
                 match ownedColumn visible left, ownedColumn visible right with
-                | Some(a, leftColumn), Some(b, rightColumn) when compatibleEqualityColumns leftColumn rightColumn ->
+                | Some(a, leftColumn), Some(b, rightColumn) when op = Eq && compatibleEqualityColumns leftColumn rightColumn ->
                     Some(JoinKeyEquality(a, b))
+                | Some(identity, _), None when isOuterColumn right -> Some(JoinKeyBound(identity, left, predicate))
+                | None, Some(identity, _) when isOuterColumn left -> Some(JoinKeyBound(identity, right, predicate))
                 | _ -> None
             | _ -> None
 
@@ -28223,7 +28236,7 @@ and private runFullTextSelect
             let fromItem = select.From |> Option.defaultValue originalFromItem
             let nullableSources, joinBounds =
                 if select.Joins.IsEmpty then Set.empty, (fun _ -> [])
-                else fullTextJoinBounds sources fromItem select.Joins select.Where
+                else fullTextJoinBounds sources fromItem select.Joins select.Where outer
             let joinConsumption = joinConsumptionFor select.Limit
             let sourcePredicates, remainingWhere =
                 sourcePredicatesForInnerJoins fromItem select.Joins joinConsumption select.Where
@@ -28242,7 +28255,7 @@ and private runFullTextSelect
                         tryPhysicalReadCandidatesInTable store registry source.Table tableRef (Some bound)
                         |> Option.map snd
                     match outer with
-                    | Some context when select.Joins.IsEmpty ->
+                    | Some context ->
                         match bindFullTextProbe source context filter with
                         | Some bound -> lookup bound
                         | None -> Some []
