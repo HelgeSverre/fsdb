@@ -3860,6 +3860,12 @@ let private bindMutationReadView accesses (session: Session) statement =
 
 let private openPrimaryRead (session: Session) refresh strength planningStore (source: TableRef) = function
     | Executor.NoPrimaryScan select -> planningStore, select, 0
+    | Executor.LockAggregateInput(scans, select) ->
+        let acquire _ plan =
+            match Storage.lockPrimaryRead (lockWaitTimeout session) session.Store refresh strength plan with
+            | Storage.ReadPrimary current -> current
+            | _ -> invalidOp "Aggregate inputs require a blocking cursor"
+        List.fold acquire planningStore scans, select, 0
     | Executor.LockPrimaryRead(plan, select, keys) ->
         match Storage.lockPrimaryRead (lockWaitTimeout session) session.Store refresh strength plan with
         | Storage.ReadPrimary current -> current, select, 0
@@ -4099,10 +4105,10 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                                                     let current, selected, consumed = openPrimaryRead session refresh strength planningStore source prepared
                                                     readsLocked <-
                                                         match prepared with
-                                                        | Executor.LockPrimaryRead _ ->
+                                                        | Executor.LockPrimaryRead _ | Executor.LockAggregateInput _ ->
                                                             wait = WaitForLocks && transaction.Isolation = Serializable
                                                             && not (tableDefinitionChanged planningStore current database source.Table)
-                                                        | Executor.NoPrimaryScan _ -> false
+                                                        | Executor.NoPrimaryScan _ -> true
                                                     consumedOffset <- consumed
                                                     current, selected)
                                                 |> Option.defaultValue (planningStore, select)

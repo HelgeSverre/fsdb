@@ -40720,8 +40720,9 @@ let private simplifyLockingScanPredicate (context: Lazy<EvalContext>) (column: E
 type internal PrimaryReadPreparation =
     | NoPrimaryScan of SelectStmt
     | LockPrimaryRead of Storage.PrimaryReadPlan * SelectStmt * string list
+    | LockAggregateInput of Storage.PrimaryReadPlan list * SelectStmt
 
-let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (select: SelectStmt) =
+let private tryPrimaryRows protectGaps wait (store: Store) registry dbName (select: SelectStmt) =
     let fullScanShape = select.OrderBy.IsEmpty && select.Limit.IsNone && select.Offset.IsNone
     let forcedIndex = function
         | [ { Kind = ForceIndex; Scope = (None | Some IndexJoin); Indexes = [ index ] } ] -> Some index
@@ -41077,6 +41078,57 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (sel
                         | NoWait | SkipLocked when orderedRangeKeys && uncontestedPrimaryRange () -> range () |> Option.map prepare
                         | _ -> None))
     | _ -> None
+
+let private aggregateInput registry (projection: Projection) =
+    match projection.Expression with
+    | FuncCall(name, [ argument ]) when Functions.isUnmodifiedBuiltinAggregate name registry ->
+        match name.ToUpperInvariant(), argument with
+        | "COUNT", (Star None | Lit _)
+        | ("COUNT" | "SUM" | "AVG" | "MIN" | "MAX"), (Col _ | QualifiedCol _) ->
+            Some { projection with Expression = argument }
+        | _ -> None
+    | _ -> None
+
+// MIN and MAX can visit opposite ends of the same ascending key. Any
+// aggregate that needs the intervening rows forces the complete scan.
+let private aggregateScans store (select: SelectStmt) keys (plan: Storage.PrimaryReadPlan) =
+    let edge key (projection: Projection) =
+        let onKey = function Col name | QualifiedCol(_, name) -> equalsIgnoreCase key name | _ -> false
+        match projection.Expression with
+        | NamedFunction "MIN" [ column ] when onKey column -> Some Storage.ForwardScan
+        | NamedFunction "MAX" [ column ] when onKey column -> Some Storage.ReverseScan
+        | _ -> None
+    match keys, select.Where, plan.ReadAccess with
+    | key :: _, None, Storage.PrimaryRange(None, None) ->
+        let ascending =
+            Storage.tableSnapshot store plan.ReadDatabase plan.ReadTableName
+            |> Result.toOption
+            |> Option.bind (fun table -> table.Indexes |> List.tryFind (fun index -> equalsIgnoreCase "PRIMARY" index.Name))
+            |> Option.bind (fun index -> List.tryHead index.KeyColumns)
+            |> Option.forall (fun column -> column.Direction = Asc)
+        match select.Projections |> List.map (edge key) |> tryAllSome with
+        | Some ends when ascending ->
+            ends |> List.distinct |> List.map (fun direction -> { plan with ReadRangeLimit = Some(direction, 1) })
+        | _ -> [ plan ]
+    | _ -> [ plan ]
+
+let internal tryPrimaryRead protectGaps wait store registry dbName (select: SelectStmt) =
+    let rows = tryPrimaryRows protectGaps wait store registry dbName
+    let aggregate =
+        if wait <> WaitForLocks || select.OrderBy.Length > 0 || select.CalculateFoundRows then None
+        else select.Projections |> List.map (aggregateInput registry) |> tryAllSome
+    match aggregate with
+    | None -> rows select
+    | Some _ when hasZeroRowLimit select -> Some(NoPrimaryScan select)
+    | Some projections ->
+        // LIMIT and OFFSET apply to the single output row, never to its input.
+        let input = { select with Projections = projections; Limit = None; Offset = None }
+        tryPrimaryRows true wait store registry dbName input
+        |> Option.map (function
+            | LockPrimaryRead(plan, _, keys) ->
+                let scans = aggregateScans store select keys { plan with ReadGaps = protectGaps }
+                LockAggregateInput(scans, select)
+            | _ -> NoPrimaryScan select)
 
 let internal selectLockedPrimaryKeys consumedInIndexOrder qualifier keys values (select: SelectStmt) =
     let scalarOrRow = function [ value ] -> value | values -> Row values
@@ -43491,6 +43543,7 @@ let internal transactionWriteReadClaims
 // A subquery or stored function can read beyond the rows claimed by the mutation.
 let internal independentRead registry = function
     | Exists _ | Subquery _ | InSubquery _ | QuantifiedComparison _ | MatchAgainst _ -> true
+    | FuncCall(name, _) when Functions.isUnmodifiedBuiltinAggregate name registry -> false
     | expression -> callsCustomFunction registry expression
 
 let internal hasIndependentReads registry statement =

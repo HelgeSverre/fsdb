@@ -233,6 +233,74 @@ let private fullTextWriteWaits =
                 contend "body='生日快乐' WHERE id=2" "ROLLBACK" source predicate wait affected
     ]
 
+let private sharedReadWaits =
+    let run = TestSupport.Sql.runOk
+    let fixture =
+        [ "CREATE TABLE items(id INT PRIMARY KEY,x INT)"
+          "CREATE TABLE other(id INT PRIMARY KEY,x INT)"
+          "INSERT INTO items VALUES(1,10),(2,20)"
+          "INSERT INTO other VALUES(1,11),(4,44)" ]
+    let beginReader isolation session =
+        [ $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"; "SET SESSION innodb_lock_wait_timeout=4"; "BEGIN" ]
+        |> List.fold run session
+
+    let check isolation setup statements change shouldWait =
+        let initial = TestSupport.Sql.sessionWith (fixture @ setup)
+        let owner = List.fold run (beginReader isolation initial) statements
+        let pending = Threading.Tasks.Task.Run(fun () -> handle (create 2 initial.Store) change |> snd)
+        let observed, blocked = observeLockWait initial.Store pending 3.0
+        let _, committed = handle owner "COMMIT"
+        Expect.isTrue observed change
+        Expect.equal blocked shouldWait (sprintf "%s after %A at %s" change statements isolation)
+        Expect.equal committed (Affected 0UL) "the reader commits"
+        Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 5.0)) "commit wakes the writer"
+        Expect.equal pending.Result (Affected 1UL) change
+        initial.Store
+
+    let update = "UPDATE other SET x=x+100 WHERE id=1"
+    let insert = "INSERT INTO other VALUES(2,200)"
+    let write = "UPDATE items SET x=x+1 WHERE id=2"
+
+    testList "shared read waits" [
+        testCase "aggregate scans lock the input range before applying output limits" <| fun _ ->
+            for query, change, waits in
+                [ "COUNT(*) FROM other", insert, true
+                  "SUM(x) FROM other", update, true
+                  "COUNT(*) FROM other LIMIT 1 OFFSET 1", insert, true
+                  "COUNT(*) FROM other LIMIT 0", insert, false
+                  "COUNT(*) FROM other WHERE id BETWEEN 1 AND 2", insert, true
+                  "COUNT(*) FROM other WHERE id=1", insert, false ] do
+                check "SERIALIZABLE" [] [ "SELECT " + query; write ] change waits |> ignore
+
+        testCase "index extrema protect the probed ends while a count reads the whole key" <| fun _ ->
+            for expression, change, waits in
+                [ "MIN(id)", insert, false
+                  "MIN(id)", update, true
+                  "MAX(id)", update, false
+                  "MAX(id)", insert, true
+                  "MIN(id),MAX(id)", "INSERT INTO other VALUES(6,60)", true
+                  "COUNT(*),MAX(id)", update, true ] do
+                check "SERIALIZABLE" [] [ "SELECT " + expression + " FROM other" ] change waits |> ignore
+
+        testCase "counting an empty table prevents write skew at insertion" <| fun _ ->
+            let initial = TestSupport.Sql.sessionWith [ "CREATE TABLE tx_serial (id INT PRIMARY KEY)" ]
+            let reader session =
+                let tx = beginReader "SERIALIZABLE" session
+                run tx "SELECT COUNT(*) FROM tx_serial"
+            let first, second = reader initial, reader (create 2 initial.Store)
+            let pending = Threading.Tasks.Task.Run(fun () -> handle first "INSERT INTO tx_serial VALUES (1)")
+            let _, blocked = observeLockWait initial.Store pending 3.0
+            let victim, result = handle second "INSERT INTO tx_serial VALUES (2)"
+            let survivor, insert = pending.GetAwaiter().GetResult()
+            Expect.isTrue blocked "the first insert waits for the second reader's gap"
+            TestSupport.Sql.expectError 1213 result "the second insert closes the cycle"
+            Expect.isNone victim.Tx "the deadlock rolls back the second transaction"
+            Expect.equal insert (Affected 1UL) "the first insert resumes"
+            run survivor "COMMIT" |> ignore
+            Expect.equal (TestSupport.Sql.rows initial.Store "SELECT id FROM tx_serial") [ [ Some "1" ] ] "one writer survives"
+
+    ]
+
 let private outerViewWaits =
     let run = TestSupport.Sql.runOk
 
@@ -906,6 +974,7 @@ let tests =
                       query "ROLLBACK" |> ignore
 
           fullTextWriteWaits
+          sharedReadWaits
           outerViewWaits
 
           testCase "BEGIN defers the private catalog until the first database statement"
@@ -1366,23 +1435,7 @@ let tests =
                   Expect.equal (TestSupport.Sql.rows initial.Store "SELECT x FROM items ORDER BY id")
                       [ for x in [ "10"; "22"; "30"; "47"; "50" ] -> [ Some x ] ] read
 
-          testCase "SERIALIZABLE keeps validation for a subquery between protected writes" <| fun _ ->
-              let query = "SET @n=(SELECT COUNT(*) FROM other)"
-              for before, after in [ [], [ query ]; [ query ], [] ] do
-                  let owner =
-                      TestSupport.Sql.sessionWith
-                          ([ "CREATE TABLE items(id INT PRIMARY KEY,x INT)"
-                             "CREATE TABLE other(id INT PRIMARY KEY)"
-                             "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"; "BEGIN" ]
-                           @ before @ [ "INSERT INTO items VALUES(1,10)" ] @ after
-                           @ [ "UPDATE items SET x=x+1 WHERE id=1" ])
-                  let writer = TestSupport.Sql.runOk (create 2 owner.Store) "SET SESSION innodb_lock_wait_timeout=1"
-                  let _, insert = handle writer "INSERT INTO other VALUES(2)"
-                  match insert, handle owner "COMMIT" |> snd with
-                  | Affected 1UL, Err(1205, _) | Err(1205, _), Affected 0UL -> ()
-                  | result -> failtestf "the subquery must remain protected, got %A" result
-
-          testCase "SERIALIZABLE rejects write skew after a concurrent commit"
+          testCase "SERIALIZABLE validates uncovered grouped reads against write skew"
           <| fun _ ->
               let store = Fsdb.Storage.create ()
               let first = create 1 store
@@ -1392,8 +1445,8 @@ let tests =
               let second, _ = handle second "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"
               let first, _ = handle first "BEGIN"
               let second, _ = handle second "BEGIN"
-              let first, _ = handle first "SELECT COUNT(*) FROM tx_serial"
-              let second, _ = handle second "SELECT COUNT(*) FROM tx_serial"
+              let first, _ = handle first "SELECT COUNT(*) FROM tx_serial GROUP BY id"
+              let second, _ = handle second "SELECT COUNT(*) FROM tx_serial GROUP BY id"
               let first, _ = handle first "INSERT INTO tx_serial VALUES (1)"
               let second, _ = handle second "INSERT INTO tx_serial VALUES (2)"
               let _, committed = handle first "COMMIT"
