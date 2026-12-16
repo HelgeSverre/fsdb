@@ -8167,6 +8167,90 @@ let private indexCoversExpressions (table: Table) qualifier expressions name =
 let private snapshotIndexCovers table select name =
     indexCoversExpressions table None (indexReadExpressions select) name
 
+let private indexHintsFor scope (tref: TableRef) =
+    tref.IndexHints
+    |> List.filter (fun hint -> hint.Scope |> Option.forall ((=) scope))
+
+let private indexAllowedBy (hints: TableIndexHint list) name =
+    let included =
+        hints |> List.filter (fun hint -> hint.Kind = UseIndex || hint.Kind = ForceIndex)
+    let named (hint: TableIndexHint) = hint.Indexes |> List.exists (equalsIgnoreCase name)
+    (included.IsEmpty || included |> List.exists named)
+    && not (hints |> List.exists (fun hint -> hint.Kind = IgnoreIndex && named hint))
+
+// MySQL counts bytes in the declared key part, including length and NULL flags.
+let private explainKeyLen (col: ColumnDef) : int option =
+    let characterBytes = Collation.maxBytesPerCharacter col.Charset
+
+    let baseLen =
+        match col.Type with
+        | TTinyInt _
+        | TBool -> Some 1
+        | TSmallInt _ -> Some 2
+        | TMediumInt _ -> Some 3
+        | TInt _ -> Some 4
+        | TBigInt _ -> Some 8
+        | TChar n -> Some(n * characterBytes)
+        | TVarchar n -> Some(n * characterBytes + 2)
+        | TBinary n -> Some n
+        | TVarBinary n -> Some(n + 2)
+        | TFloat _ -> Some 4
+        | TDouble _ -> Some 8
+        | TDecimal(precision, scale, _) -> Some(Storage.decimalKeyBytes precision scale)
+        | TDate -> Some 3
+        | TTime fsp -> Some(3 + (fsp + 1) / 2)
+        | TDateTime fsp -> Some(5 + (fsp + 1) / 2)
+        | TTimestamp fsp -> Some(4 + (fsp + 1) / 2)
+        | TEnum values -> Some(if List.length values <= 255 then 1 else 2)
+        | _ -> None
+
+    // A PRIMARY KEY column is implicitly NOT NULL in MySQL even when the
+    // DDL never said so (and this engine's ColumnDef keeps `Nullable = true`
+    // for it), so only a genuinely nullable unique column pays the null flag.
+    baseLen |> Option.map (fun n -> if col.Nullable && not col.PrimaryKey then n + 1 else n)
+
+let private explainPrefixKeyLen (column: ColumnDef) (prefixLength: int option) =
+    let narrowed =
+        match prefixLength, column.Type with
+        | Some length, TChar _ -> { column with Type = TChar length }
+        | Some length, TVarchar _
+        | Some length, TTinyText
+        | Some length, TText
+        | Some length, TMediumText
+        | Some length, TLongText -> { column with Type = TVarchar length }
+        | Some length, TBinary _ -> { column with Type = TBinary length }
+        | Some length, TVarBinary _
+        | Some length, TTinyBlob
+        | Some length, TBlob
+        | Some length, TMediumBlob
+        | Some length, TLongBlob -> { column with Type = TVarBinary length }
+        | _ -> column
+
+    explainKeyLen narrowed
+
+type private FullScanAccess =
+    | ClusteredScan
+    | CoveringScan of index: string * keyBytes: int
+
+// MySQL favors the shortest covering secondary key. The implicit primary
+// suffix can supply projected columns, but is not part of the declared length.
+let private fullScanAccess (source: TableRef) (table: Table) expressions =
+    let allowed = indexAllowedBy (indexHintsFor IndexJoin source)
+    let candidate (index: IndexDef) =
+        if not (isSecondaryBtree index && allowed index.Name && indexCoversExpressions table None expressions index.Name) then None
+        else
+            index.KeyColumns
+            |> List.map (fun part ->
+                resolveColumn table.Columns part.Name
+                |> Result.toOption
+                |> Option.bind (fun i -> explainPrefixKeyLen table.Columns.[i] part.PrefixLength))
+            |> tryAllSome
+            |> Option.map (fun widths -> index.Name, List.sum widths)
+
+    match table.Indexes |> List.choose candidate |> List.sortBy snd with
+    | (name, width) :: _ -> CoveringScan(name, width)
+    | [] -> ClusteredScan
+
 // The evaluator belongs to the recursive execution group below; its builtin
 // allowlist is fixed across statements and should not be rebuilt per probe.
 let private plannerFoldableBuiltins =
@@ -17688,16 +17772,7 @@ and private prepareLockingRead
                             || snapshotIndexCovers table select plan.KeyName
                             || (select.Limit.IsSome && isForcedIndex IndexOrderBy source.Reference plan.KeyName))
                         |> Option.map (fun plan -> [ plan.KeyName ])
-                        |> Option.defaultWith (fun () ->
-                            let forced = forcedCoveringSnapshotIndex table source.Reference select
-                            if not forced.IsEmpty || select.Where.IsSome || not select.OrderBy.IsEmpty then forced
-                            else
-                                let allowed = indexAllowedBy (indexHintsFor IndexJoin source.Reference)
-                                match table.Indexes |> List.filter (fun index ->
-                                    index.Visible && index.Kind = BTree && not (equalsIgnoreCase index.Name "PRIMARY")
-                                    && allowed index.Name && snapshotIndexCovers table select index.Name) with
-                                | [ index ] -> [ index.Name ]
-                                | _ -> []))
+                        |> Option.defaultWith (fun () -> snapshotScanIndexes store dbName table source.Reference select))
                     |> Option.defaultValue []
 
             let ordered =
@@ -18251,10 +18326,38 @@ and private isForcedIndex scope (tref: TableRef) name =
     indexHintsFor scope tref |> List.exists (fun hint ->
         hint.Kind = ForceIndex && hint.Indexes |> List.exists (equalsIgnoreCase name))
 
-and private forcedCoveringSnapshotIndex (table: Table) (tref: TableRef) select : string list =
-    match table.Indexes |> List.filter (fun index -> index.Kind = BTree && isForcedIndex IndexJoin tref index.Name) with
-    | [ index ] when snapshotIndexCovers table select index.Name -> [ index.Name ]
-    | _ -> []
+// A nested query can use an outer column absent from the projection text
+// of its parent. Only columns that resolve outside the inner source matter.
+and private scalarOuterColumns store dbName (query: SelectStmt) =
+    match expressionReadSource query |> Option.bind (fun source ->
+        physicalFastPathTable store dbName source
+        |> Option.map (fun table -> correlatedProbeSource (defaultArg source.Alias source.Table) table.Columns)) with
+    | None -> [ Star None ]
+    | Some inner ->
+        selectBlockExpressions query
+        |> List.collect (Expression.collect (function
+            | (Col _ | QualifiedCol _) as column when (tryCorrelatedInnerColumn inner column).IsNone -> Some column
+            | Subquery _ | Exists _ | InSubquery _ | QuantifiedComparison _ -> Some(Star None)
+            | _ -> None))
+
+and private scanExpressions store dbName (select: SelectStmt) =
+    let outerColumns =
+        select.Projections
+        |> List.collect (fun projection -> Expression.collectSubqueries projection.Expression)
+        |> List.collect (scalarOuterColumns store dbName)
+    indexReadExpressions select @ outerColumns
+
+// The read view restricts the selected index, even when an older index also
+// covers the query. A forced index still applies to a filtered or limited scan.
+and private snapshotScanIndexes store dbName (table: Table) (tref: TableRef) (select: SelectStmt) =
+    if select.Where.IsNone && select.OrderBy.IsEmpty && select.Limit.IsNone && select.GroupBy.IsEmpty then
+        match fullScanAccess tref table (scanExpressions store dbName select) with
+        | CoveringScan(index, _) -> [ index ]
+        | ClusteredScan -> []
+    else
+        match table.Indexes |> List.filter (fun index -> index.Kind = BTree && isForcedIndex IndexJoin tref index.Name) with
+        | [ index ] when snapshotIndexCovers table select index.Name -> [ index.Name ]
+        | _ -> []
 
 and private filterSnapshotIndexCandidates (table: Table) (tref: TableRef) select candidates =
     if table.UnavailableReadIndexes.IsEmpty || not (QueryPlanner.preferScanForSmallSecondaryRead table.RowsArray.Count) then
@@ -18543,7 +18646,7 @@ and private runUnlockedSelectStmt
                                     | None ->
                                         let fullScanIndex () =
                                             restrictedTable
-                                            |> Option.map (fun table -> forcedCoveringSnapshotIndex table tref select)
+                                            |> Option.map (fun table -> snapshotScanIndexes store dbName table tref select)
                                             |> Option.defaultValue []
                                         let names = physicalAccess |> Option.map physicalAccessKeyNames |> Option.defaultWith fullScanIndex
                                         withIndexes names (fun () ->
@@ -23176,17 +23279,6 @@ and private directPhysicalAccessCandidatesInTableWith
       tryRangeAccessInTableWith policy BareOrQualifiedColumn store registry table tref whereExpr
       |> Option.map RangeAccess ]
     |> List.choose id
-
-and private indexHintsFor scope (tref: TableRef) =
-    tref.IndexHints
-    |> List.filter (fun hint -> hint.Scope |> Option.forall ((=) scope))
-
-and private indexAllowedBy (hints: TableIndexHint list) name =
-    let included =
-        hints |> List.filter (fun hint -> hint.Kind = UseIndex || hint.Kind = ForceIndex)
-    let named (hint: TableIndexHint) = hint.Indexes |> List.exists (equalsIgnoreCase name)
-    (included.IsEmpty || included |> List.exists named)
-    && not (hints |> List.exists (fun hint -> hint.Kind = IgnoreIndex && named hint))
 
 and private indexAllowedForOrderedAccess scope (tref: TableRef) name =
     let allowedForPurpose = indexAllowedBy (indexHintsFor scope tref) name
@@ -31739,47 +31831,6 @@ let private explainTableStats (store: Store) (registry: Registry) (dbName: strin
         |> Result.map (fun _ -> None, "ALL")
     | Error error -> Error error
 
-/// One `EXPLAIN` block's table rows (`from` plus every `join`, in order),
-/// recursing into a `FROM (SELECT ...) AS alias`'s own block (`DERIVED`)
-/// and every subquery `subqueryExprs` embeds (`SUBQUERY`/`DEPENDENT
-/// SUBQUERY`) — the shared plumbing `explainSelectBlock` (a real `SELECT`)
-/// and `execute`'s `UPDATE`/`DELETE ... JOIN` explain handling both drive,
-/// since neither `Ast.UpdateStmt` nor `Ast.DeleteStmt` has a `SelectStmt` to
-/// hand this the way a `SELECT`/derived table does.
-/// MySQL's `key_len` for a one-column unique key: the key part's byte
-/// length as real MySQL reports it (utf8mb4 chars are 4 bytes each, `VAR*`
-/// adds a 2-byte length prefix, a nullable column adds 1 for the null
-/// flag); `None` for a type MySQL wouldn't report a fixed length on.
-let private explainKeyLen (col: ColumnDef) : int option =
-    let characterBytes = Collation.maxBytesPerCharacter col.Charset
-
-    let baseLen =
-        match col.Type with
-        | TTinyInt _
-        | TBool -> Some 1
-        | TSmallInt _ -> Some 2
-        | TMediumInt _ -> Some 3
-        | TInt _ -> Some 4
-        | TBigInt _ -> Some 8
-        | TChar n -> Some(n * characterBytes)
-        | TVarchar n -> Some(n * characterBytes + 2)
-        | TBinary n -> Some n
-        | TVarBinary n -> Some(n + 2)
-        | TFloat _ -> Some 4
-        | TDouble _ -> Some 8
-        | TDecimal(precision, scale, _) -> Some(Storage.decimalKeyBytes precision scale)
-        | TDate -> Some 3
-        | TTime fsp -> Some(3 + (fsp + 1) / 2)
-        | TDateTime fsp -> Some(5 + (fsp + 1) / 2)
-        | TTimestamp fsp -> Some(4 + (fsp + 1) / 2)
-        | TEnum values -> Some(if List.length values <= 255 then 1 else 2)
-        | _ -> None
-
-    // A PRIMARY KEY column is implicitly NOT NULL in MySQL even when the
-    // DDL never said so (and this engine's ColumnDef keeps `Nullable = true`
-    // for it), so only a genuinely nullable unique column pays the null flag.
-    baseLen |> Option.map (fun n -> if col.Nullable && not col.PrimaryKey then n + 1 else n)
-
 let private explainViewExpansion (store: Store) (root: StoredView) =
     let rec expand seen (view: StoredView) =
         let key = view.Schema.ToLowerInvariant(), view.Name.ToLowerInvariant()
@@ -31859,25 +31910,6 @@ let private explainViewDeleteSource store registry account dbName (delete: Delet
             | Some _ -> Ok(store, delete)
     | _ -> Ok(store, delete)
 
-let private explainPrefixKeyLen (column: ColumnDef) (prefixLength: int option) =
-    let narrowed =
-        match prefixLength, column.Type with
-        | Some length, TChar _ -> { column with Type = TChar length }
-        | Some length, TVarchar _
-        | Some length, TTinyText
-        | Some length, TText
-        | Some length, TMediumText
-        | Some length, TLongText -> { column with Type = TVarchar length }
-        | Some length, TBinary _ -> { column with Type = TBinary length }
-        | Some length, TVarBinary _
-        | Some length, TTinyBlob
-        | Some length, TBlob
-        | Some length, TMediumBlob
-        | Some length, TLongBlob -> { column with Type = TVarBinary length }
-        | _ -> column
-
-    explainKeyLen narrowed
-
 let private explainIndexKeyLen
     (table: Table option)
     keyName
@@ -31914,50 +31946,6 @@ let private explainIndexKeyLen
         | None -> Error())
     |> Result.toOption
     |> Option.map List.sum
-
-type private FullScanAccess =
-    | ClusteredScan
-    | CoveringScan of index: string * keyBytes: int
-
-// A nested query can use an outer column absent from the projection text
-// of its parent. Only columns that resolve outside the inner source matter.
-let private scalarOuterColumns store dbName (query: SelectStmt) =
-    match expressionReadSource query |> Option.bind (fun source ->
-        physicalFastPathTable store dbName source
-        |> Option.map (fun table -> correlatedProbeSource (defaultArg source.Alias source.Table) table.Columns)) with
-    | None -> [ Star None ]
-    | Some inner ->
-        selectBlockExpressions query
-        |> List.collect (Expression.collect (function
-            | (Col _ | QualifiedCol _) as column when (tryCorrelatedInnerColumn inner column).IsNone -> Some column
-            | Subquery _ | Exists _ | InSubquery _ | QuantifiedComparison _ -> Some(Star None)
-            | _ -> None))
-
-let private scanExpressions store dbName (select: SelectStmt) =
-    let outerColumns =
-        select.Projections
-        |> List.collect (fun projection -> collectSubqueries projection.Expression)
-        |> List.collect (scalarOuterColumns store dbName)
-    indexReadExpressions select @ outerColumns
-
-// MySQL favors the shortest covering secondary key. The implicit primary
-// suffix can supply projected columns, but is not part of the declared length.
-let private fullScanAccess (source: TableRef) (table: Table) expressions =
-    let allowed = indexAllowedBy (indexHintsFor IndexJoin source)
-    let candidate (index: IndexDef) =
-        if not (isSecondaryBtree index && allowed index.Name && indexCoversExpressions table None expressions index.Name) then None
-        else
-            index.KeyColumns
-            |> List.map (fun part ->
-                resolveColumn table.Columns part.Name
-                |> Result.toOption
-                |> Option.bind (fun i -> explainPrefixKeyLen table.Columns.[i] part.PrefixLength))
-            |> tryAllSome
-            |> Option.map (fun widths -> index.Name, List.sum widths)
-
-    match table.Indexes |> List.choose candidate |> List.sortBy snd with
-    | (name, width) :: _ -> CoveringScan(name, width)
-    | [] -> ClusteredScan
 
 let private tryExplainBoundViewUpdate (store: Store) registry account dbName id (update: UpdateStmt) =
     let displayName (source: TableRef) = source.Alias |> Option.defaultValue source.Table
@@ -41260,7 +41248,9 @@ let internal tryLockingRead protectGaps wait (store: Store) registry dbName (out
                     match fullScanAccess source table (scanExpressions store dbName output) with
                     | ClusteredScan when orderedRangeKeys && knownHint () -> primary ()
                     | CoveringScan(index, _) when
-                        Storage.orderedSecondaryLockKeys table |> List.exists (fst >> equalsIgnoreCase index) ->
+                        Storage.orderedSecondaryLockKeys table |> List.exists (fst >> equalsIgnoreCase index)
+                        && not (Storage.lockingReadUnavailableIndexes store database source.Table table
+                                |> Set.contains (index.ToLowerInvariant())) ->
                         let plan: Storage.CoveringReadPlan =
                             { Database = database
                               TableName = source.Table

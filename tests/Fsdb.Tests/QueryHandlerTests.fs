@@ -17127,6 +17127,26 @@ let tests =
               let reader = run reader "SELECT id FROM t FORCE INDEX(ix) WHERE k=10 FOR UPDATE" (ResultSet([ "id" ], [ [ Some "1" ] ]))
               run reader "ROLLBACK" (Affected 0UL) |> ignore
 
+          testCase "the read view checks the chosen covering index even when an older index also covers"
+          <| fun _ ->
+              let initial =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT,payload BIGINT,KEY old_k(payload))"
+                        "INSERT INTO t VALUES(1,10,100),(2,20,200)" ]
+              let reader = TestSupport.Sql.runOk (create 2 initial.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+              TestSupport.Sql.runOk initial "ALTER TABLE t ADD INDEX ix(k), ALGORITHM=INPLACE" |> ignore
+              let run = handle reader >> snd
+              for query in
+                  [ "SELECT id FROM t FOR UPDATE"
+                    "SELECT k FROM t FOR SHARE"
+                    "SELECT COUNT(*) FROM t"
+                    "SELECT COUNT(*) FROM t FOR SHARE"
+                    "SELECT COUNT(*) FROM t FORCE INDEX(ix) FOR SHARE" ] do
+                  TestSupport.Sql.expectError 1412 (run query) query
+              for query in [ "SELECT COUNT(*) FROM t FORCE INDEX(PRIMARY)"; "SELECT COUNT(*) FROM t IGNORE INDEX(ix) FOR SHARE" ] do
+                  Expect.equal (run query) (ResultSet([ "COUNT(*)" ], [ [ Some "2" ] ])) query
+              TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
+
           testCase "locking reads cannot scan layouts created after their read view"
           <| fun _ ->
               for evolution in [ "create"; "replace"; "copy" ] do
