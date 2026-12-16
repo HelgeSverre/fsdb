@@ -3569,21 +3569,51 @@ let private insertionLockTargets
                     |> Option.bind (Map.tryFind key)
 
                 let groups = uniqueKeyGroups table
-                let orderGroups = insertOrderKeyGroups table
+                let orderGroups =
+                    insertOrderKeyGroups table |> List.filter (fun group ->
+                        not (isPrimary group.Name)
+                        || group.Indices |> List.exists (fun index ->
+                            match table.Columns.[index].Type with
+                            | TEnum _ | TSet _ -> true
+                            | _ -> false))
+
                 // A conflict on the last unique key can be handled in place.
-                // A secondary entry can survive only if the primary key also stays put.
+                // Only an unchanged primary key can preserve the secondary suffix.
                 let retainedRow keys =
                     match action, groups, keys with
-                    | ReplaceDuplicates canKeep, [ primary ], [ Some key ] when isPrimary primary.Name ->
+                    | ReplaceDuplicates canKeep, [ primary ], [ key ] when isPrimary primary.Name ->
                         existing key
                         |> Option.filter (fun _ -> canKeep.Value)
                         |> Option.bind table.RowsArray.TryFind
                     | _ -> None
 
-                rows
-                |> traverse (fun values ->
-                    let provided = List.zip indices values |> Map.ofList
+                let orderValue index value =
+                    match table.Columns.[index].Type, value with
+                    | TEnum members, VString label -> VEnumOrdinal(enumOrdinal members label)
+                    | TSet members, VString labels -> VUInt(setBits members labels)
+                    | _ -> value
 
+                let orderClaims keyParts keys =
+                    let primaryKey = keys |> List.tryPick (fun (name, key, _) -> if isPrimary name then Some key else None)
+                    let retained = retainedRow keys
+                    let displaced =
+                        match action with
+                        | ReplaceDuplicates _ -> keys |> List.choose existing |> List.distinct
+                        | _ -> []
+                    let unchanged indices values =
+                        retained |> Option.exists (fun row ->
+                            List.forall2 (fun index value -> row.[index] = value) indices values)
+                    orderGroups |> List.collect (fun group ->
+                        match keyParts group with
+                        | Ok(Some values) when not (unchanged group.Indices values) ->
+                            let ordered = List.map2 orderValue group.Indices values
+                            let encoded = encodeEqualityValues table.Columns group.Indices ordered
+                            if isPrimary group.Name then [ "ORDERED\u0000PRIMARY\u0000" + encoded ]
+                            else secondaryOrderLockName group encoded primaryKey :: secondaryRecordKeys group.Name displaced
+                        | _ -> [])
+
+                let encodeRow values =
+                    let provided = List.zip indices values |> Map.ofList
                     let keyValue index =
                         match Map.tryFind index provided with
                         | Some(Some value) ->
@@ -3591,83 +3621,29 @@ let private insertionLockTargets
                             |> Result.map Some
                         | _ -> Ok omittedKeyValues.[index]
 
-                    groups
-                    |> traverse (fun group ->
-                        group.Indices
-                        |> traverse keyValue
-                        |> Result.map (fun values ->
-                            let resolved = values |> List.choose id
+                    let keyParts (group: IndexKeyGroup) =
+                        group.Indices |> traverse keyValue |> Result.map tryAllSome
+                    let uniqueKey group =
+                        keyParts group |> Result.map (Option.bind (fun parts ->
+                            let candidate = Array.create table.Columns.Length VNull
+                            List.iter2 (fun index value -> candidate.[index] <- value) group.Indices parts
+                            encodeUniqueKey table.Columns group candidate
+                            |> Option.map (fun key -> group.Name, key, uniqueKeyLockName group key)))
 
-                            if resolved.Length <> values.Length then
-                                None
-                            else
-                                let candidate = Array.create table.Columns.Length VNull
+                    groups |> traverse uniqueKey |> Result.map (fun results ->
+                        let keys = List.choose id results
+                        // A duplicate INSERT reaches the existing record before
+                        // it can insert a secondary entry.
+                        match action with
+                        | CheckDuplicate | UpdateDuplicate when List.exists (existing >> Option.isSome) keys -> keys, []
+                        | _ -> keys, orderClaims keyParts keys)
 
-                                List.zip group.Indices resolved
-                                |> List.iter (fun (index, value) -> candidate.[index] <- value)
-
-                                encodeUniqueKey table.Columns group candidate
-                                |> Option.map (fun key -> group.Name, key, uniqueKeyLockName group key)))
-                    |> Result.map (fun uniqueKeys ->
-                        let retained = retainedRow uniqueKeys
-                        let unchanged indices values =
-                            retained |> Option.exists (fun row ->
-                                List.forall2 (fun index value -> row.[index] = value) indices values)
-                        let orderedKeys =
-                            let primaryKey =
-                                uniqueKeys
-                                |> List.choose id
-                                |> List.tryPick (fun (name, key, _) ->
-                                    if name.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase) then Some key else None)
-                            orderGroups
-                            |> List.filter (fun group ->
-                                not (isPrimary group.Name)
-                                || group.Indices |> List.exists (fun index ->
-                                    match table.Columns.[index].Type with
-                                    | TEnum _ | TSet _ -> true
-                                    | _ -> false))
-                            |> List.choose (fun group ->
-                                group.Indices
-                                |> traverse keyValue
-                                |> Result.toOption
-                                |> Option.bind (fun values ->
-                                    let resolved = values |> List.choose id
-                                    if resolved.Length <> values.Length || unchanged group.Indices resolved then None
-                                    else
-                                        let orderedValues =
-                                            List.zip group.Indices resolved
-                                            |> List.map (fun (index, value) ->
-                                                match table.Columns.[index].Type, value with
-                                                | TEnum members, VString label ->
-                                                    VEnumOrdinal(enumOrdinal members label)
-                                                | TSet members, VString labels ->
-                                                    VUInt(setBits members labels)
-                                                | _ -> value)
-                                        let encoded = encodeEqualityValues table.Columns group.Indices orderedValues
-                                        if isPrimary group.Name then
-                                            Some("ORDERED\u0000PRIMARY\u0000" + encoded)
-                                        else
-                                            Some(secondaryOrderLockName group encoded primaryKey)))
-                        List.choose id uniqueKeys, orderedKeys))
+                rows
+                |> traverse encodeRow
                 |> Result.toOption
                 |> Option.map (fun encodedRows ->
                     let encodedKeys = encodedRows |> List.collect fst |> List.distinct
-                    let orderedKeys =
-                        encodedRows |> List.collect (fun (uniqueKeys, orderKeys) ->
-                            match action with
-                            | ReplaceDuplicates _ ->
-                                let displaced = uniqueKeys |> List.choose existing |> List.distinct
-                                let records =
-                                    orderGroups |> List.collect (fun group ->
-                                        let prefix = secondaryOrderPrefix group.Name
-                                        if orderKeys |> List.exists (fun key -> key.StartsWith(prefix, StringComparison.Ordinal)) then
-                                            secondaryRecordKeys group.Name displaced
-                                        else [])
-                                records @ orderKeys
-                            // A duplicate INSERT reaches the existing record
-                            // before it can insert a secondary index entry.
-                            | _ when List.exists (existing >> Option.isSome) uniqueKeys -> []
-                            | _ -> orderKeys)
+                    let orderedKeys = encodedRows |> List.collect snd
                     let unavailable = lazy (conflictUnavailable table)
                     let matchingRow ((name, _, _) as key) =
                         existing key |> Option.map (fun rowId -> name, rowId)
@@ -4950,6 +4926,14 @@ let private visitLiveIndexGaps (cache: KeyLockCache) visit =
             false
         | _ -> true)
     |> ignore
+
+let private holdsIndexGap cache owner identity =
+    let mutable found = false
+    visitLiveIndexGaps cache (fun stripe ->
+        if stripe.SharedOwners.Contains owner
+           && stripe.Gap |> Option.exists (fun (key, _) -> key = identity) then
+            found <- true)
+    found
 
 let private indexGapBlockers (cache: KeyLockCache) owner key =
     if cache.Gaps.Count = 0 then []
@@ -7597,12 +7581,7 @@ let private acquirePrimaryGap timeout (live: Store) (snapshot: Store) (database:
                         if skippedPoint then "skipped:" + probe
                         elif scan = WritePointGap || scan = WriteRangeGap then writeGapPrefix + probe
                         else probe
-                    let mutable alreadyHeld = false
-                    visitLiveIndexGaps cache (fun stripe ->
-                        if stripe.SharedOwners.Contains context.Owner
-                           && (stripe.Gap |> Option.exists (fun (key, _) -> key = gapIdentity)) then
-                            alreadyHeld <- true)
-                    if not alreadyHeld then
+                    if not (holdsIndexGap cache context.Owner gapIdentity) then
                         let boundary key = { Values = key; LockKey = primaryLockKeyPrefix + encode key }
                         let lowerAnchor =
                             // The cursor advances past the skipped row and locks the gap before its successor.
@@ -8256,13 +8235,8 @@ let internal lockCoveringRead timeout (store: Store) (refresh: unit -> Store) st
                             if entry pair.Key && exactKeyOwner cache pair.Key |> Option.exists ((<>) context.Owner) then Some pair.Key
                             else None)
                         |> List.ofSeq
-                if held.IsEmpty && plan.ProtectGaps then
-                    let mutable retained = false
-                    visitLiveIndexGaps cache (fun stripe ->
-                        if stripe.SharedOwners.Contains context.Owner
-                           && stripe.Gap |> Option.exists (fun (identity, _) -> identity = prefix) then
-                            retained <- true)
-                    if not retained then registerIndexGap cache context prefix entry
+                if held.IsEmpty && plan.ProtectGaps && not (holdsIndexGap cache context.Owner prefix) then
+                    registerIndexGap cache context prefix entry
                 held)
         if not pending.IsEmpty then
             waitForTransactionReadDependencies (remaining ()) store database name pending []
@@ -15312,9 +15286,10 @@ let private deleteRowsCore
             |> Option.bind (fun table ->
                 let deleted = Map.tryFind address removed |> Option.defaultValue []
                 let changed = Map.tryFind address blanked |> Option.defaultValue []
+                let deletedIds = List.map _.RowId deleted
                 let records =
                     orderedSecondaryLockKeys table
-                    |> List.collect (fun (index, _) -> secondaryRecordKeys index (List.map _.RowId deleted))
+                    |> List.collect (fun (index, _) -> secondaryRecordKeys index deletedIds)
                 let keys = secondaryUniqueKeysForRows table deleted @ releasedSecondaryUniqueKeysInTable table changed
                 match records @ keys @ orderedUpdateKeys table changed with
                 | [] -> None

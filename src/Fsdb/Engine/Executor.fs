@@ -1354,8 +1354,8 @@ type private CommittedStatement =
 let private committedStatement = System.Threading.AsyncLocal<CommittedStatement option>()
 let private lockingReadStore = System.Threading.AsyncLocal<(Store option * (unit -> Store)) option>()
 type private PrepareSharedRead = Store -> Registry -> string -> SelectStmt -> (Store * SelectStmt) option
-let private insertSourcePrimaryRead = System.Threading.AsyncLocal<PrepareSharedRead option>()
-let private expressionPrimaryRead = new System.Threading.ThreadLocal<PrepareSharedRead option>()
+let private insertSourceRead = System.Threading.AsyncLocal<PrepareSharedRead option>()
+let private expressionSharedRead = new System.Threading.ThreadLocal<PrepareSharedRead option>()
 let private readingInsertSource = System.Threading.AsyncLocal<bool>()
 let private lockingReadTimeout = System.Threading.AsyncLocal<System.TimeSpan option>()
 let private releaseLockingReadOffsetRows = System.Threading.AsyncLocal<bool>()
@@ -1535,11 +1535,11 @@ let internal withLiveLockingReadStore live refresh timeout body =
 let internal withLockingReadOffsetRelease release body =
     DynamicScope.withValue releaseLockingReadOffsetRows release body
 
-let internal withInsertSourceLocks preparePrimary body =
-    DynamicScope.withValue insertSourcePrimaryRead preparePrimary body
+let internal withInsertSourceLocks prepareSource body =
+    DynamicScope.withValue insertSourceRead prepareSource body
 
 let internal withExpressionReadLocks prepare body =
-    DynamicScope.withThreadValue expressionPrimaryRead (Some prepare) body
+    DynamicScope.withThreadValue expressionSharedRead (Some prepare) body
 
 type private StoredView =
     { Name: string
@@ -4801,7 +4801,7 @@ let private requiresFullTextScores predicate =
 // Raw index rows lack the scores prepared by the full-text SELECT path.
 let private canProbeCorrelatedRows (ctx: EvalContext) (select: SelectStmt) =
     select.Locking.IsEmpty
-    && not readingInsertSource.Value && expressionPrimaryRead.Value.IsNone
+    && not readingInsertSource.Value && expressionSharedRead.Value.IsNone
     && not (hasReadViewRestrictions ctx.Store)
     && not (select.Where |> Option.exists requiresFullTextScores)
 
@@ -8133,6 +8133,38 @@ let private tryStoredInterval store (table: Table) allowed forced predicate (col
                    SourceRows = if useIndex then intervalRows table slices else List.ofSeq table.RowsArray
                    RangeAccesses = if hasWarnings then [ NumericIntervalProbe(pushed, report) ] else [] })
 
+// JOIN conditions belong to their respective sources and are handled separately.
+let private selectBlockExpressions (select: SelectStmt) : Expr list =
+    (select.Projections |> List.map _.Expression)
+    @ (select.Where |> Option.toList)
+    @ (select.Having |> Option.toList)
+    @ select.GroupBy
+    @ (select.OrderBy |> List.map fst)
+
+let private indexReadExpressions (select: SelectStmt) =
+    selectBlockExpressions select @ (select.Joins |> List.map _.On)
+
+let private isSecondaryBtree (index: IndexDef) =
+    index.Visible && index.Kind = BTree && not (Storage.isPrimaryIndex index)
+
+let private indexCoversExpressions (table: Table) qualifier expressions name =
+    let indexed =
+        table.Indexes |> List.tryFind (fun index -> equalsIgnoreCase index.Name name)
+        |> Option.map (fun index -> index.KeyColumns |> List.choose (fun part ->
+            if part.PrefixLength.IsNone && part.Transform.IsNone then Some part.Name else None))
+        |> Option.defaultValue []
+    let covered = (primaryKeyColumns table @ indexed) |> List.map (fun name -> name.ToLowerInvariant()) |> Set.ofList
+    expressions |> List.forall (function
+        | NamedFunction "COUNT" [ Star None ] -> true
+        | expression -> not (Expression.exists (function
+            | QualifiedCol(owner, _) when qualifier |> Option.exists (equalsIgnoreCase owner >> not) -> false
+            | Col name | QualifiedCol(_, name) -> not (Set.contains (name.ToLowerInvariant()) covered)
+            | Star _ -> table.Columns |> List.exists (fun column -> not (Set.contains (column.Name.ToLowerInvariant()) covered))
+            | _ -> false) expression))
+
+let private snapshotIndexCovers table select name =
+    indexCoversExpressions table None (indexReadExpressions select) name
+
 // The evaluator belongs to the recursive execution group below; its builtin
 // allowlist is fixed across statements and should not be rebuilt per probe.
 let private plannerFoldableBuiltins =
@@ -10989,7 +11021,7 @@ and private expressionReadSource (select: SelectStmt) =
     | _ -> None
 
 and private lockExpressionSource (ctx: EvalContext) outer (select: SelectStmt) =
-    match expressionPrimaryRead.Value, expressionReadSource select with
+    match expressionSharedRead.Value, expressionReadSource select with
     | Some prepare, Some source when
         not (readingInsertSource.Value || metadataProbe.Value || planningProbe.Value || suppressReadRowLocks.Value) ->
         // Bind the seek to this outer row without changing projection or predicate evaluation.
@@ -11069,7 +11101,7 @@ and private runExpressionSubquery
     | _ when not cacheKey.Locking.IsEmpty || readingInsertSource.Value -> execute (Some ctx)
     // A probe may skip read-view checks that execution must enforce.
     | _ when (metadataProbe.Value || planningProbe.Value)
-             && (expressionPrimaryRead.Value.IsSome || hasReadViewRestrictions ctx.Store) -> execute (Some ctx)
+             && (expressionSharedRead.Value.IsSome || hasReadViewRestrictions ctx.Store) -> execute (Some ctx)
     | true, MemoizedSubquery result -> result
     | true, UnmemoizedSubquery -> execute (Some ctx)
     | _ when isStatementStableSelect ctx.Store ctx.Registry ctx.DbName emptySubqueryScope cacheKey ->
@@ -17689,8 +17721,8 @@ and private prepareLockingRead
                             |> Option.defaultWith (fun () -> source.Table.RowsArray.Indexed |> Seq.map fst |> List.ofSeq)
                         let timeout = lockingReadTimeout.Value |> Option.defaultValue (Limits.lockWaitTimeout ())
                         let acquired =
-                            match access, rowIds with
-                            | Some(EqualityAccess plan), _ when
+                            match access with
+                            | Some(EqualityAccess plan) when
                                 store.TransactionLocks.IsSome && locking.Strength = UpdateLock
                                 && not (equalsIgnoreCase plan.KeyName "PRIMARY")
                                 && (locking.Wait = WaitForLocks || (plan.Unique && plan.UsesFullKey)) ->
@@ -17739,7 +17771,7 @@ and private runSelectStmtWithOutput output store registry dbName (select: Select
                 if outer.IsSome || metadataProbe.Value || planningProbe.Value || suppressReadRowLocks.Value
                    || (not select.CalculateFoundRows && zeroLimitWithoutOffset select.Limit select.Offset) then None
                 else
-                    insertSourcePrimaryRead.Value
+                    insertSourceRead.Value
                     |> Option.bind (fun prepare -> prepare store registry dbName select)
             prepared |> Option.defaultWith (fun () ->
                 store, { select with Locking = [ { Strength = ShareLock; Tables = []; Wait = WaitForLocks } ] })
@@ -18187,27 +18219,6 @@ and private snapshotIndexReadError store registry dbName (table: Table) tref (se
         if impossible || impossibleIndexRange then None
         else Some(readDefinitionOrBindingError store registry dbName select outer)
 
-and private indexCoversSource (table: Table) (select: SelectStmt) qualifier outerColumns name =
-    let indexed =
-        table.Indexes |> List.tryFind (fun index -> equalsIgnoreCase index.Name name)
-        |> Option.map (fun index -> index.KeyColumns |> List.choose (fun part ->
-            if part.PrefixLength.IsNone && part.Transform.IsNone then Some part.Name else None))
-        |> Option.defaultValue []
-    let covered = (primaryKeyColumns table @ indexed) |> List.map (fun name -> name.ToLowerInvariant()) |> Set.ofList
-    let expressions =
-        (select.Projections |> List.map _.Expression) @ Option.toList select.Where
-        @ (select.OrderBy |> List.map fst) @ select.GroupBy @ Option.toList select.Having
-        @ (select.Joins |> List.map _.On) @ outerColumns
-    expressions |> List.forall (function
-        | NamedFunction "COUNT" [ Star None ] -> true
-        | expression -> not (Expression.exists (function
-            | QualifiedCol(owner, _) when qualifier |> Option.exists (equalsIgnoreCase owner >> not) -> false
-            | Col name | QualifiedCol(_, name) -> not (Set.contains (name.ToLowerInvariant()) covered)
-            | Star _ -> table.Columns |> List.exists (fun column -> not (Set.contains (column.Name.ToLowerInvariant()) covered))
-            | _ -> false) expression))
-
-and private snapshotIndexCovers table select name = indexCoversSource table select None [] name
-
 /// Warning order follows the driving scan. A probe join preserves the
 /// requested index order while a hash join sorts after filtering.
 and private numericJoinScanRows store registry select (source: TableRef) table scan =
@@ -18215,7 +18226,7 @@ and private numericJoinScanRows store registry select (source: TableRef) table s
     let available name = not (Storage.readIndexUnavailable table name)
     let covering =
         scan.DrivingIndex
-        |> Option.filter (fun name -> available name && indexCoversSource table select (Some qualifier) [] name)
+        |> Option.filter (fun name -> available name && indexCoversExpressions table (Some qualifier) (indexReadExpressions select) name)
     let allowed name =
         if equalsIgnoreCase name "PRIMARY" then available name
         else covering |> Option.exists (equalsIgnoreCase name)
@@ -30004,12 +30015,12 @@ let private insertSelectSourceReferences (assignments: (string * Expr) list) : E
     references |> Seq.distinct |> List.ofSeq
 
 let private insertSourceStore store =
-    if insertSourcePrimaryRead.Value.IsSome then
+    if insertSourceRead.Value.IsSome then
         lockingReadStore.Value |> Option.map (fun (_, refresh) -> refresh ()) |> Option.defaultValue store
     else store
 
 let private runInsertSourceSelect store registry dbName select =
-    DynamicScope.withValue readingInsertSource insertSourcePrimaryRead.Value.IsSome (fun () ->
+    DynamicScope.withValue readingInsertSource insertSourceRead.Value.IsSome (fun () ->
         runSelectStmt store registry dbName select None)
 
 let private prepareInsertSelectSourceBindings
@@ -31705,18 +31716,6 @@ let private collectSubqueries = Expression.collectSubqueries
 /// already does, asked as a yes/no, for `EXPLAIN`'s `SIMPLE` vs. `PRIMARY`.
 let private containsSubqueryExpr (expr: Expr) : bool = not (collectSubqueries expr).IsEmpty
 
-/// Every expression position a `SELECT` can hide a subquery in — one list,
-/// read both by `explainSelectBlock` (which blocks to emit for each
-/// embedded subquery) and by the `SIMPLE`-vs-`PRIMARY` check in
-/// `explainStatement`, so the two can't drift out of sync the way a second
-/// hand-written copy of this list did (missing `GroupBy`/`OrderBy`).
-let private selectSubqueryExprs (select: SelectStmt) : Expr list =
-    (select.Projections |> List.map _.Expression)
-    @ (select.Where |> Option.toList)
-    @ (select.Having |> Option.toList)
-    @ select.GroupBy
-    @ (select.OrderBy |> List.map fst)
-
 /// `EXPLAIN`'s `type`/`rows` pair for one real (or `information_schema`
 /// virtual) table: `system` for a table with at most one row, `ALL`
 /// otherwise, and the table's actual current row count. `EXPLAIN` still
@@ -31927,7 +31926,7 @@ let private scalarOuterColumns store dbName (query: SelectStmt) =
         |> Option.map (fun table -> correlatedProbeSource (defaultArg source.Alias source.Table) table.Columns)) with
     | None -> [ Star None ]
     | Some inner ->
-        selectSubqueryExprs query
+        selectBlockExpressions query
         |> List.collect (Expression.collect (function
             | (Col _ | QualifiedCol _) as column when (tryCorrelatedInnerColumn inner column).IsNone -> Some column
             | Subquery _ | Exists _ | InSubquery _ | QuantifiedComparison _ -> Some(Star None)
@@ -31941,9 +31940,9 @@ let private fullScanAccess store dbName (source: TableRef) (table: Table) (selec
         select.Projections
         |> List.collect (fun projection -> collectSubqueries projection.Expression)
         |> List.collect (scalarOuterColumns store dbName)
+    let expressions = indexReadExpressions select @ outerColumns
     let candidate (index: IndexDef) =
-        if not index.Visible || index.Kind <> BTree || Storage.isPrimaryIndex index || not (allowed index.Name)
-           || not (indexCoversSource table select None outerColumns index.Name) then None
+        if not (isSecondaryBtree index && allowed index.Name && indexCoversExpressions table None expressions index.Name) then None
         else
             index.KeyColumns
             |> List.map (fun part ->
@@ -32827,7 +32826,7 @@ and private explainSelectBlock
             joins
             select.Where
             extra
-            (selectSubqueryExprs select)
+            (selectBlockExpressions select)
             (select.Projections |> List.sumBy (fun projection -> collectSubqueries projection.Expression |> List.length))
             selectedIndexOrderPlan
             consumption
@@ -32990,7 +32989,7 @@ let rec private selectSupportsJsonDerived (select: SelectStmt) =
 let private simpleJsonSubquery (subquery: SelectStmt) =
     (match subquery.From with None | Some(FromTable _) -> true | _ -> false)
     && subquery.Joins.IsEmpty
-    && (selectSubqueryExprs subquery |> List.forall (collectSubqueries >> List.isEmpty))
+    && (selectBlockExpressions subquery |> List.forall (collectSubqueries >> List.isEmpty))
 
 let private simpleJsonSubqueryParent (select: SelectStmt) =
     (match select.From with
@@ -33000,7 +32999,7 @@ let private simpleJsonSubqueryParent (select: SelectStmt) =
          nested.Limit.IsSome
          && nested.Joins.IsEmpty
          && (match nested.From with None | Some(FromTable _) -> true | _ -> false)
-         && (selectSubqueryExprs nested |> List.forall (collectSubqueries >> List.isEmpty))
+         && (selectBlockExpressions nested |> List.forall (collectSubqueries >> List.isEmpty))
      | _ -> false)
     && select.Joins.IsEmpty
 
@@ -33141,7 +33140,7 @@ let private selectJsonMixedPlacements (select: SelectStmt) =
         |> Some
 
 let private unionBranchJsonSubqueries (select: SelectStmt) =
-    let count = selectSubqueryExprs select |> List.sumBy (collectSubqueries >> List.length)
+    let count = selectBlockExpressions select |> List.sumBy (collectSubqueries >> List.length)
 
     if count = 0 then ExplainRendering.AuditedUnionBranch []
     else
@@ -33333,7 +33332,7 @@ let rec private explainStatement (format: ExplainFormat) (store: Store) (registr
             let hasLateral =
                 SelectStmt.sourceLeaves select
                 |> List.exists (function FromLateral _ -> true | _ -> false)
-            if (selectSubqueryExprs select |> List.exists containsSubqueryExpr) || isDerived || hasLateral then "PRIMARY" else "SIMPLE"
+            if (selectBlockExpressions select |> List.exists containsSubqueryExpr) || isDerived || hasLateral then "PRIMARY" else "SIMPLE"
 
         if select.Limit |> Option.exists (fun limit -> rowCount limit = 0) then
             match checkSelect select with
@@ -40795,8 +40794,8 @@ let private simplifyLockingScanPredicate (context: Lazy<EvalContext>) (column: E
             |> Option.defaultValue other
     simplify (boundPlanningExpression predicate)
 
-type internal PrimaryReadPreparation =
-    | NoPrimaryScan of SelectStmt
+type internal LockingReadPreparation =
+    | NoReadScan of SelectStmt
     | LockPrimaryRead of Storage.PrimaryReadPlan * SelectStmt * string list
     | LockAggregateInput of Storage.PrimaryReadPlan list * SelectStmt
     | LockCoveringIndex of Storage.CoveringReadPlan * SelectStmt
@@ -40828,7 +40827,7 @@ let private aggregateScans (select: SelectStmt) keys keyDirection (plan: Storage
         | None -> [ plan ]
     | _ -> [ plan ]
 
-let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (output: SelectStmt) =
+let internal tryLockingRead protectGaps wait (store: Store) registry dbName (output: SelectStmt) =
     let aggregate =
         if wait <> WaitForLocks || not output.OrderBy.IsEmpty || output.CalculateFoundRows then None
         else output.Projections |> List.map (aggregateInput registry) |> tryAllSome
@@ -40850,7 +40849,7 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (out
         | [ { Kind = UseIndex | IgnoreIndex; Scope = (None | Some IndexJoin) } ] when fullScanShape && select.Where.IsNone -> true
         | hints -> forcedIndex hints |> Option.exists (fun name -> isPrimary name || fullScanShape)
     match select.From with
-    | _ when aggregate.IsSome && hasZeroRowLimit output -> Some(NoPrimaryScan output)
+    | _ when aggregate.IsSome && hasZeroRowLimit output -> Some(NoReadScan output)
     | Some(FromTable source) when
         select.Joins.IsEmpty && select.Ctes.IsEmpty && select.Locking.IsEmpty
         && select.GroupBy.IsEmpty && select.Having.IsNone && select.Windows.IsEmpty
@@ -40872,12 +40871,6 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (out
             let isSourceColumn expression =
                 columnName expression
                 |> Option.exists (fun column -> resolveColumn table.Columns column |> Result.isOk)
-
-            let simpleProjection (projection: Projection) =
-                match projection.Expression with
-                | Lit _ | Star None -> true
-                | Star(Some owner) -> equalsIgnoreCase owner qualifier
-                | expression -> isSourceColumn expression
 
             let literalRowCount = function
                 | Lit(VInt count) -> count >= 0L
@@ -40905,7 +40898,6 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (out
                 |> Option.defaultValue Asc
 
             let forced = forcedIndex source.IndexHints
-            let isSecondaryBtree (index: IndexDef) = index.Visible && index.Kind = BTree && not (isPrimary index.Name)
             let primaryIsOnlyChoice =
                 match forced with
                 | Some index -> isPrimary index
@@ -41124,18 +41116,8 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (out
                         tryClosedNumericValue context.Value (boundPlanningExpression predicate)
                         |> Option.map (fun value -> Lit(boolToValue (truthy value = Some true)))))
             let projectionCoveredBySecondary () =
-                let projectedColumns =
-                    select.Projections |> List.collect (fun projection ->
-                        match projection.Expression with
-                        | Star _ -> List.map (fun (column: ColumnDef) -> column.Name) table.Columns
-                        | expression -> columnName expression |> Option.toList)
-                let covers (index: IndexDef) =
-                    let stores column =
-                        List.exists (equalsIgnoreCase column) keys
-                        || (index.KeyColumns |> List.exists (fun key ->
-                            key.PrefixLength.IsNone && key.Transform.IsNone && equalsIgnoreCase column key.Name))
-                    List.forall stores projectedColumns
-                List.exists covers secondaries.Value
+                let expressions = select.Projections |> List.map _.Expression
+                secondaries.Value |> List.exists (fun index -> indexCoversExpressions table None expressions index.Name)
             let secondaryStoresColumn column =
                 secondaries.Value |> List.exists (fun index ->
                     index.KeyColumns |> List.exists (fun key -> equalsIgnoreCase column key.Name))
@@ -41183,17 +41165,18 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (out
             let fullInput =
                 fullScanShape && select.Where.IsNone && wait = WaitForLocks && not keys.IsEmpty
                 && not select.Distinct && not select.CalculateFoundRows
+            let simpleOperand = function Lit _ -> true | expression -> isSourceColumn expression
             let supportedProjection (projection: Projection) =
-                simpleProjection projection
-                || (protectGaps && wait = WaitForLocks && select.OrderBy.IsEmpty
-                    && (primaryIsOnlyChoice || exactRead.Value.IsSome || fullInput)
-                    && containsSubqueryExpr projection.Expression && onlyScalarSubqueries projection.Expression
-                    && not (containsAggregate registry projection.Expression))
-                || (fullInput && (match projection.Expression with
-                                  | BinOp(_, left, right) ->
-                                      let simple = function Lit _ -> true | value -> isSourceColumn value
-                                      simple left && simple right
-                                  | _ -> false))
+                match projection.Expression with
+                | Lit _ | Star None -> true
+                | Star(Some owner) -> equalsIgnoreCase owner qualifier
+                | expression when isSourceColumn expression -> true
+                | BinOp(_, left, right) when fullInput && simpleOperand left && simpleOperand right -> true
+                | expression ->
+                    protectGaps && wait = WaitForLocks && select.OrderBy.IsEmpty
+                    && (primaryIsOnlyChoice || fullInput || exactRead.Value.IsSome)
+                    && containsSubqueryExpr expression && onlyScalarSubqueries expression
+                    && not (containsAggregate registry expression)
 
             let fullScan () =
                 let primary () = Some(prepare (Storage.PrimaryRange(None, None), None))
@@ -41226,7 +41209,7 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (out
                 |> Option.orElseWith (fun () ->
                     if fullScanShape && select.Where.IsSome && knownHint ()
                        && (hasUnboundPredicateColumn () || simplifiedPredicate.Value = Some(Lit(VInt 0L))) then
-                        Some(NoPrimaryScan output)
+                        Some(NoReadScan output)
                     elif keys.IsEmpty then None
                     elif fullClusteredScan () then Some(prepare (Storage.PrimaryRange(None, None), None))
                     elif forcedSecondary || (conditions.IsEmpty && not boundedClusteredScan) then None
@@ -41254,7 +41237,7 @@ let internal projectionPointReads store registry dbName (select: SelectStmt) =
         | _ -> false
 
     let point query =
-        match tryPrimaryRead true WaitForLocks store registry dbName query with
+        match tryLockingRead true WaitForLocks store registry dbName query with
         | Some(LockPrimaryRead(plan, _, _))
         | Some(LockAggregateInput([ plan ], _)) ->
             match plan.ReadAccess with

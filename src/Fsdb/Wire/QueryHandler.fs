@@ -964,8 +964,8 @@ let private openBlockingRead (session: Session) refresh strength plan =
     | Storage.ReadPrimary current -> current
     | _ -> invalidOp "A blocking cursor cannot skip locked rows"
 
-let private openPrimaryRead (session: Session) refresh strength planningStore (source: TableRef) = function
-    | Executor.NoPrimaryScan select -> planningStore, select, 0
+let private openLockingRead (session: Session) refresh strength planningStore (source: TableRef) = function
+    | Executor.NoReadScan select -> planningStore, select, 0
     | Executor.LockCoveringIndex(plan, select) ->
         Storage.lockCoveringRead (lockWaitTimeout session) planningStore refresh strength plan, select, 0
     | Executor.LockAggregateInput(scans, select) ->
@@ -981,15 +981,15 @@ let private openPrimaryRead (session: Session) refresh strength planningStore (s
             let selected = Executor.selectLockedPrimaryKeys plan.ReadRangeLimit.IsSome qualifier keys rows select
             current, selected, consumed
 
-let private prepareSharedPrimaryRead protectGaps session refresh (store: Store) registry dbName (select: SelectStmt) =
+let private prepareSharedRead protectGaps session refresh (store: Store) registry dbName (select: SelectStmt) =
     match select.From with
     | Some(FromTable source) ->
         let key = CatalogOverlay.tableKey (source.Database |> Option.defaultValue dbName) source.Table
         if store.TableShadows.ContainsKey key then None
         else
-            Executor.tryPrimaryRead protectGaps WaitForLocks store registry dbName select
+            Executor.tryLockingRead protectGaps WaitForLocks store registry dbName select
             |> Option.map (fun prepared ->
-                let current, selected, _ = openPrimaryRead session refresh ShareLock store source prepared
+                let current, selected, _ = openLockingRead session refresh ShareLock store source prepared
                 current, selected)
     | _ -> None
 
@@ -1012,7 +1012,7 @@ let private withExpressionReadLocks (session: Session) (transaction: Transaction
             Storage.beginTransactionSnapshotWithBase session.Store
             |> snd |> Storage.carryTransactionLocks transaction.Snapshot
     let prepare store registry dbName (lookup: SelectStmt) =
-        let access = prepareSharedPrimaryRead protectGaps session refresh store registry dbName lookup
+        let access = prepareSharedRead protectGaps session refresh store registry dbName lookup
         match access, lookup.From with
         | Some(current, _), Some(FromTable source) ->
             if transaction.Isolation = Serializable && tableDefinitionChanged store current (defaultArg source.Database dbName) source.Table then
@@ -3793,7 +3793,7 @@ let private retainsTransactionAfterStatement (session: Session) =
 let private retainsTransactionMetadata session =
     retainsTransactionAfterStatement session && session.Tx.IsSome
 
-let private primaryLockingSelect isolation (select: SelectStmt) =
+let private lockingSelect isolation (select: SelectStmt) =
     match isolation, select.Locking, select.From with
     | Serializable, [], _ -> Some(ShareLock, WaitForLocks, select)
     | _, [ locking ], Some(FromTable source) ->
@@ -3804,7 +3804,7 @@ let private primaryLockingSelect isolation (select: SelectStmt) =
             | [ target ] -> String.Equals(target, qualifier, StringComparison.OrdinalIgnoreCase)
             | _ -> false
 
-        // The primary-key path already acquires the requested locks.
+        // The cursor already acquires the requested locks.
         // Evaluate its rows without preparing a second locking scan.
         if targetsSource then Some(locking.Strength, locking.Wait, { select with Locking = [] })
         else None
@@ -3826,20 +3826,20 @@ let private openSelect (session: Session) store registry dbName consistentReadSt
         if (CatalogOverlay.tryTable session.TemporaryCatalog key).IsSome then unchanged store
         else
             let refresh () = rebaseTransactionSnapshot session tx |> snd
-            // Current indexes determine whether a clustered cursor is appropriate.
+            // Plan the locking cursor against the current indexes.
             let needsCurrentDefinition =
                 query.Joins.IsEmpty && query.Ctes.IsEmpty
                 && (not select.Locking.IsEmpty || (query.OrderBy.IsEmpty && query.Limit.IsSome))
             let planningStore =
                 if needsCurrentDefinition && tableDefinitionChanged store session.Store database source.Table then refresh ()
                 else store
-            match Executor.tryPrimaryRead (protectsReadGaps tx.Isolation) wait planningStore registry dbName query with
+            match Executor.tryLockingRead (protectsReadGaps tx.Isolation) wait planningStore registry dbName query with
             | None -> unchanged planningStore
             | Some prepared ->
-                let current, selected, consumed = openPrimaryRead session refresh strength planningStore source prepared
+                let current, selected, consumed = openLockingRead session refresh strength planningStore source prepared
                 let locked =
                     match prepared with
-                    | Executor.NoPrimaryScan _ -> true
+                    | Executor.NoReadScan _ -> true
                     | Executor.LockPrimaryRead _ | Executor.LockAggregateInput _ | Executor.LockCoveringIndex _ ->
                         wait = WaitForLocks && tx.Isolation = Serializable
                         && not (tableDefinitionChanged planningStore current database source.Table)
@@ -3852,7 +3852,7 @@ let private openSelect (session: Session) store registry dbName consistentReadSt
 
     match session.Tx with
     | Some tx when needsCursor ->
-        match primaryLockingSelect tx.Isolation select with
+        match lockingSelect tx.Isolation select with
         | Some(strength, wait, ({ From = Some(FromTable source) } as query)) -> openTable tx source strength wait query
         | Some _ -> unchanged store
         | None -> unchanged (consistentReadStore ())
@@ -3986,14 +3986,14 @@ let private usesLockingInsertSources transaction statement =
     (transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable)
     && isInsertSourceStatement statement
 
-let private withStatementLockingReadView session refresh preparePrimary releaseOffset body =
+let private withStatementLockingReadView session refresh prepareSource releaseOffset body =
     Executor.withLiveLockingReadStore session.Store refresh (lockWaitTimeout session) (fun () ->
-        Executor.withInsertSourceLocks preparePrimary (fun () ->
+        Executor.withInsertSourceLocks prepareSource (fun () ->
             Executor.withLockingReadOffsetRelease releaseOffset body))
 
 let private withInsertSourceReadView session refresh body =
-    let preparePrimary = prepareSharedPrimaryRead true session refresh
-    withStatementLockingReadView session refresh (Some preparePrimary) false body
+    let prepareSource = prepareSharedRead true session refresh
+    withStatementLockingReadView session refresh (Some prepareSource) false body
 
 let private withTransactionLockingReads (session: Session) statement onUnprotected body =
     let refresh transaction () = rebaseTransactionSnapshot session transaction |> snd
