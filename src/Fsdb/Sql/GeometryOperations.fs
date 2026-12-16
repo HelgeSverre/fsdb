@@ -975,16 +975,12 @@ type private GeographicRingRole =
 let private geographicRingPosition referenceSystem role point ring =
     let flattening = referenceSystem.InverseFlattening |> Option.map (fun value -> 1.0 / value) |> Option.defaultValue 0.0
     let area = geographicRingAreaSign referenceSystem ring
-    // Boost corrects polygon winding by role: exterior and hole rings have
-    // opposite traversal directions even when their input WKT does not.
-    let ring = if (area < 0.0) <> (role = GeographicRingRole.Hole) then List.rev ring else ring
-    // Boost traverses a counterclockwise polygon's stored exterior ring in
-    // reverse when applying its point-in-ring winding strategy.
-    let windingRing = ring |> List.rev |> List.map (fun (latitude, longitude) -> mysqlRadians latitude, mysqlRadians longitude)
-    let pointLatitude, pointLongitude =
-        let latitude, longitude = point
-        mysqlRadians latitude, mysqlRadians longitude
-    let windingPoint = pointLatitude, pointLongitude
+    // Boost traverses each ring opposite its corrected storage order.
+    // Shells and holes have opposite winding even with identical input.
+    let followsStorageOrder = (area < 0.0) = (role = GeographicRingRole.Hole)
+    let windingRing = (if followsStorageOrder then List.rev ring else ring) |> List.map geographicPointRadians
+    let windingPoint = geographicPointRadians point
+    let pointLatitude, pointLongitude = windingPoint
     let mutable count = 0
     let mutable southCount = 0
     let mutable rawCount = 0
@@ -2022,56 +2018,72 @@ let private geographicMeridianSide referenceSystem segment edge =
 // A meridian can run past both ends of a nearby edge while point
 // winding rounds every intermediate sample onto that edge. Oriented
 // shells and holes keep the polygon interior strictly on the left.
-let private geographicMeridianPassages referenceSystem polygons (((start, lon), (finish, other)) as segment) =
+let private geographicMeridianPassages referenceSystem polygons edges segment =
+    let (start, lon), (finish, other) = segment
     let longitude = mysqlRadians lon
     let passesEdge ((first, west), (last, east)) =
         first <> last && west = east
         && min start finish < min first last && max start finish > max first last
         && longitude <> mysqlRadians west && longitudeEqualRadians longitude (mysqlRadians west)
-    let passage (((first, _), (last, _)) as edge) =
+    let passage edge =
+        let (first, _), (last, _) = edge
         let side = geographicMeridianSide referenceSystem segment edge
         let inside = if first < last then side > 0 else side < 0
         let position = if inside then GeographicPointPosition.Interior else GeographicPointPosition.Outside
         min first last, max first last, position
     match polygons with
-    | [ rings ] when lon = other && rings |> List.exists (List.pairwise >> List.exists passesEdge) ->
+    | [ rings ] when lon = other && List.exists passesEdge edges ->
         orientGeographicPolygonRings referenceSystem rings
-        |> List.collect List.pairwise
+        |> geographicLineSegments
         |> List.filter passesEdge
         |> List.map passage
     | _ -> []
 
+let private geographicCoordinateOverlap referenceSystem ((start, endpoint) as segment) ((first, last) as edge) =
+    let x, y = start
+    let dx, dy = fst endpoint - x, snd endpoint - y
+    let lengthSquared = dx * dx + dy * dy
+    let tolerance = 1e-12 * max 1.0 lengthSquared
+    let cross (px, py) = dx * (py - y) - dy * (px - x)
+    let atCorner latitude = latitude = fst first || latitude = fst last
+    if lengthSquared = 0.0 || abs (cross first) > tolerance || abs (cross last) > tolerance then None
+    // On distinct meridians only a rounded corner can contribute a turn.
+    elif dy = 0.0 && snd first = snd last
+         && not (atCorner x || atCorner (fst endpoint))
+         && geographicMeridianSide referenceSystem segment edge <> 0 then None
+    else
+        let position (px, py) = ((px - x) * dx + (py - y) * dy) / lengthSquared
+        let fromEdge, toEdge = position first, position last
+        let lower, upper = max 0.0 (min fromEdge toEdge), min 1.0 (max fromEdge toEdge)
+        if lower < upper then Some(lower, upper) else None
+
+// Boundary events split the segment into intervals. Test their midpoints
+// as well, so short intervals between samples count.
+let private geographicIntervalMidpoints referenceSystem edges ((start, endpoint) as segment) =
+    match geographicBoundaryEvents referenceSystem edges segment with
+    | [] -> []
+    | events ->
+        let length = geographicPointDistance referenceSystem start endpoint
+        let cuts = 0.0 :: (List.map _.Fraction events @ [ 1.0 ])
+        cuts
+        |> List.pairwise
+        |> List.choose (fun (lower, upper) ->
+            if lower >= upper then None
+            else Some(geographicPointAlong referenceSystem start endpoint (length * (lower + upper) / 2.0)))
+
 let private sampleGeographicLinePolygonTopology referenceSystem lines polygons =
-    let boundarySegments = polygons |> List.collect id |> List.collect List.pairwise
-    let exteriorBoundarySegments = polygons |> List.choose List.tryHead |> List.collect List.pairwise
-    let lineSegments = lines |> List.collect List.pairwise
-    let coordinateOverlap (start, endpoint) (boundaryStart, boundaryEnd) =
-        let x, y = start
-        let endX, endY = endpoint
-        let dx, dy = endX - x, endY - y
-        let lengthSquared = dx * dx + dy * dy
-        let cross (px, py) = dx * (py - y) - dy * (px - x)
-        if lengthSquared = 0.0 then None
-        elif abs (cross boundaryStart) > 1e-12 * max 1.0 lengthSquared
-             || abs (cross boundaryEnd) > 1e-12 * max 1.0 lengthSquared then None
-        // On distinct meridians only a rounded corner can contribute a turn.
-        elif dy = 0.0 && snd boundaryStart = snd boundaryEnd
-             && x <> fst boundaryStart && x <> fst boundaryEnd
-             && endX <> fst boundaryStart && endX <> fst boundaryEnd
-             && geographicMeridianSide referenceSystem (start, endpoint) (boundaryStart, boundaryEnd) <> 0 then None
-        else
-            let position (px, py) = ((px - x) * dx + (py - y) * dy) / lengthSquared
-            let first, second = position boundaryStart, position boundaryEnd
-            let lower, upper = max 0.0 (min first second), min 1.0 (max first second)
-            if lower < upper then Some(lower, upper) else None
+    let boundarySegments = polygons |> List.concat |> geographicLineSegments
+    let exteriorBoundarySegments = polygons |> List.choose List.tryHead |> geographicLineSegments
+    let lineSegments = geographicLineSegments lines
+    let coordinateOverlap = geographicCoordinateOverlap referenceSystem
     let liesOnBoundary (start, endpoint) =
         boundarySegments
         |> List.exists (fun segment ->
             geographicPointOnLineSegment referenceSystem start segment
             && geographicPointOnLineSegment referenceSystem endpoint segment)
-    let boundaryOnly = not lineSegments.IsEmpty && (lineSegments |> List.forall liesOnBoundary)
+
     let sampleSegment ((start, endpoint) as segment) =
-        let passages = geographicMeridianPassages referenceSystem polygons segment
+        let passages = geographicMeridianPassages referenceSystem polygons boundarySegments segment
         let position ((latitude, _) as point) =
             match geographicPointPolygonPosition referenceSystem point polygons with
             | GeographicPointPosition.Boundary ->
@@ -2089,32 +2101,10 @@ let private sampleGeographicLinePolygonTopology referenceSystem lines polygons =
                 GeographicPointPosition.Boundary
             else position point
 
-        // Boundary events split the segment into intervals. Test their
-        // midpoints as well, so short intervals between samples count.
-        let intervalPositions =
-            match geographicBoundaryEvents referenceSystem boundarySegments segment with
-            | [] -> []
-            | events ->
-                let length = geographicPointDistance referenceSystem start endpoint
-                let cuts = 0.0 :: (List.map _.Fraction events @ [ 1.0 ])
-                cuts
-                |> List.pairwise
-                |> List.choose (fun (lower, upper) ->
-                    if lower >= upper then None
-                    else
-                        let midpoint = geographicPointAlong referenceSystem start endpoint (length * (lower + upper) / 2.0)
-                        Some(position midpoint))
+        let intervalPositions = geographicIntervalMidpoints referenceSystem boundarySegments segment |> List.map position
         let positions = samples |> Array.mapi samplePosition |> Array.toList
         positions @ intervalPositions
 
-    let allPositions = lineSegments |> List.collect sampleSegment
-    let hasInterior =
-        allPositions |> List.contains GeographicPointPosition.Interior
-    let hasOutside = allPositions |> List.contains GeographicPointPosition.Outside
-    let hasContact = hasInterior || List.contains GeographicPointPosition.Boundary allPositions
-    let intersects =
-        hasContact
-        && geographicLinePolygonDistance referenceSystem lines polygons = Some 0.0
     let hasBoundaryTurn () =
         // Winding can place every sample on a nearby boundary even when
         // the segments have no common endpoint, interval or intersection.
@@ -2123,8 +2113,14 @@ let private sampleGeographicLinePolygonTopology referenceSystem lines polygons =
                 (coordinateOverlap segment edge).IsSome
                 || geographicSegmentsProperlyCross referenceSystem segment edge
                 || not (List.isEmpty (geographicSharedSegmentEndpoints referenceSystem segment edge))))
-    if boundaryOnly then geographicLineAreaTouch
+
+    if not lineSegments.IsEmpty && List.forall liesOnBoundary lineSegments then geographicLineAreaTouch
     else
+        let allPositions = lineSegments |> List.collect sampleSegment
+        let hasInterior = allPositions |> List.contains GeographicPointPosition.Interior
+        let hasOutside = allPositions |> List.contains GeographicPointPosition.Outside
+        let hasContact = hasInterior || List.contains GeographicPointPosition.Boundary allPositions
+        let intersects = hasContact && geographicLinePolygonDistance referenceSystem lines polygons = Some 0.0
         { Intersects = intersects
           Crosses = intersects && hasInterior && hasOutside
           Touches = intersects && not hasInterior && (hasOutside || hasBoundaryTurn ())
