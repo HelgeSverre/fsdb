@@ -982,10 +982,12 @@ recoverable. These waits use `lock_wait_timeout`. A queued global reader
 allows transactions to finish so an active writer can obtain its row lock.
 
 For a [joined update through an outer view](torture/findings/2026-12-15-joined-outer-view-keys.md#which-rows-wait),
-an equality on the preserved primary key can narrow the optional lookup.
-The update waits for a writer moving a row into that key and reads the
-committed value when it resumes. This covers matching single-column signed
-integer primary keys. Materialized inputs can require a wider read.
+either input can be the write target. [Composite primary keys](torture/findings/2026-12-16-outer-view-locks.md)
+can have different column orders. With a partial integer key, the audited
+updates lock the matching index prefix and probe the other tables for each
+driver row. An incoming row can change the result after a wait. The
+isolation level determines whether the initial scan waits for new driver
+rows. Competing indexes, partial text keys and wider join trees remain open.
 
 XA branches use the same private snapshots and conflict validation. Prepared
 branches detach from their sessions, survive WAL recovery, and remain invisible
@@ -1457,6 +1459,8 @@ including through a renamed projection. A read-only key stays read-only.
 An inner join to another table can make the enclosing view updatable.
 An enclosing outer join retains unmatched rows when the nested view filters
 its own input.
+For [updates that read a third table](torture/findings/2026-12-16-outer-view-locks.md#one-lookup-per-driver-row),
+the audited primary-key lookups use the values visible after a lock wait.
 
 An UPDATE that targets a single-table updatable view as its
 first joined mutation source rewrites to its base table and waits on the physical

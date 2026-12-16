@@ -89,9 +89,10 @@ also require a wait. Under `REPEATABLE READ`, an uncommitted insert of
 `(3,300)` into `b` or a move from key 4 to 3 can supply the missing row.
 
 The point lookup follows the preserved input to its optional partner.
-This requires equalities between matching single-column signed integer
-primary keys on distinct physical tables. An equality on the optional
-side alone cannot identify an unmatched preserved row. A mergeable
+The fixture uses single-column signed integer primary keys on distinct
+physical tables. The [composite-key cases](2026-12-16-outer-view-locks.md)
+cover reordered keys, partial lookups and additional data types. An equality
+in the view's `ON` clause alone cannot identify an unmatched preserved row. A mergeable
 projection can retain the point lookup. An aggregate that reads all
 groups can require waiting for rows outside that point.
 
