@@ -17690,10 +17690,11 @@ and private prepareLockingRead
                         let timeout = lockingReadTimeout.Value |> Option.defaultValue (Limits.lockWaitTimeout ())
                         let acquired =
                             match access, rowIds with
-                            | Some(EqualityAccess plan), [ _ ]
-                                when store.TransactionLocks.IsSome && locking.Strength = UpdateLock
-                                     && plan.Unique && plan.UsesFullKey && not (equalsIgnoreCase plan.KeyName "PRIMARY") ->
-                                Storage.acquireExactSecondaryUniqueReadTargets
+                            | Some(EqualityAccess plan), _ when
+                                store.TransactionLocks.IsSome && locking.Strength = UpdateLock
+                                && not (equalsIgnoreCase plan.KeyName "PRIMARY")
+                                && (locking.Wait = WaitForLocks || (plan.Unique && plan.UsesFullKey)) ->
+                                Storage.acquireSecondaryUpdateTargets
                                     timeout store database source.Reference.Table source.Table plan.KeyName locking.Wait rowIds
                             | _ ->
                                 Storage.acquireTransactionReadTargets
@@ -18186,7 +18187,7 @@ and private snapshotIndexReadError store registry dbName (table: Table) tref (se
         if impossible || impossibleIndexRange then None
         else Some(readDefinitionOrBindingError store registry dbName select outer)
 
-and private indexCoversSource (table: Table) (select: SelectStmt) qualifier name =
+and private indexCoversSource (table: Table) (select: SelectStmt) qualifier outerColumns name =
     let indexed =
         table.Indexes |> List.tryFind (fun index -> equalsIgnoreCase index.Name name)
         |> Option.map (fun index -> index.KeyColumns |> List.choose (fun part ->
@@ -18196,7 +18197,7 @@ and private indexCoversSource (table: Table) (select: SelectStmt) qualifier name
     let expressions =
         (select.Projections |> List.map _.Expression) @ Option.toList select.Where
         @ (select.OrderBy |> List.map fst) @ select.GroupBy @ Option.toList select.Having
-        @ (select.Joins |> List.map _.On)
+        @ (select.Joins |> List.map _.On) @ outerColumns
     expressions |> List.forall (function
         | NamedFunction "COUNT" [ Star None ] -> true
         | expression -> not (Expression.exists (function
@@ -18205,7 +18206,7 @@ and private indexCoversSource (table: Table) (select: SelectStmt) qualifier name
             | Star _ -> table.Columns |> List.exists (fun column -> not (Set.contains (column.Name.ToLowerInvariant()) covered))
             | _ -> false) expression))
 
-and private snapshotIndexCovers table select name = indexCoversSource table select None name
+and private snapshotIndexCovers table select name = indexCoversSource table select None [] name
 
 /// Warning order follows the driving scan. A probe join preserves the
 /// requested index order while a hash join sorts after filtering.
@@ -18214,7 +18215,7 @@ and private numericJoinScanRows store registry select (source: TableRef) table s
     let available name = not (Storage.readIndexUnavailable table name)
     let covering =
         scan.DrivingIndex
-        |> Option.filter (fun name -> available name && indexCoversSource table select (Some qualifier) name)
+        |> Option.filter (fun name -> available name && indexCoversSource table select (Some qualifier) [] name)
     let allowed name =
         if equalsIgnoreCase name "PRIMARY" then available name
         else covering |> Option.exists (equalsIgnoreCase name)
@@ -31914,6 +31915,48 @@ let private explainIndexKeyLen
     |> Result.toOption
     |> Option.map List.sum
 
+type private FullScanAccess =
+    | ClusteredScan
+    | CoveringScan of index: string * keyBytes: int
+
+// A nested query can use an outer column absent from the projection text
+// of its parent. Only columns that resolve outside the inner source matter.
+let private scalarOuterColumns store dbName (query: SelectStmt) =
+    match expressionReadSource query |> Option.bind (fun source ->
+        physicalFastPathTable store dbName source
+        |> Option.map (fun table -> correlatedProbeSource (defaultArg source.Alias source.Table) table.Columns)) with
+    | None -> [ Star None ]
+    | Some inner ->
+        selectSubqueryExprs query
+        |> List.collect (Expression.collect (function
+            | (Col _ | QualifiedCol _) as column when (tryCorrelatedInnerColumn inner column).IsNone -> Some column
+            | Subquery _ | Exists _ | InSubquery _ | QuantifiedComparison _ -> Some(Star None)
+            | _ -> None))
+
+// MySQL favors the shortest covering secondary key. The implicit primary
+// suffix can supply projected columns, but is not part of the declared length.
+let private fullScanAccess store dbName (source: TableRef) (table: Table) (select: SelectStmt) =
+    let allowed = indexAllowedBy (indexHintsFor IndexJoin source)
+    let outerColumns =
+        select.Projections
+        |> List.collect (fun projection -> collectSubqueries projection.Expression)
+        |> List.collect (scalarOuterColumns store dbName)
+    let candidate (index: IndexDef) =
+        if not index.Visible || index.Kind <> BTree || Storage.isPrimaryIndex index || not (allowed index.Name)
+           || not (indexCoversSource table select None outerColumns index.Name) then None
+        else
+            index.KeyColumns
+            |> List.map (fun part ->
+                resolveColumn table.Columns part.Name
+                |> Result.toOption
+                |> Option.bind (fun i -> explainPrefixKeyLen table.Columns.[i] part.PrefixLength))
+            |> tryAllSome
+            |> Option.map (fun widths -> index.Name, List.sum widths)
+
+    match table.Indexes |> List.choose candidate |> List.sortBy snd with
+    | (name, width) :: _ -> CoveringScan(name, width)
+    | [] -> ClusteredScan
+
 let private tryExplainBoundViewUpdate (store: Store) registry account dbName id (update: UpdateStmt) =
     let displayName (source: TableRef) = source.Alias |> Option.defaultValue source.Table
     let ownerOf source = (displayName source).ToLowerInvariant()
@@ -36927,7 +36970,14 @@ let rec private executeAsWithViewSources
                 preparedReplacementPlan snapshot db table prepared.Values hasDeleteTriggers
                 |> Result.mapError storageErr
                 |> Result.bind (function
-                    | UnchangedReplacement(_, row) -> checkVisible row |> Result.map (fun () -> 1)
+                    | RetainRow(rowId, row) ->
+                        checkVisible row
+                        |> Result.bind (fun () ->
+                            if row = prepared.Values then Ok 1
+                            else
+                                replacePreparedRow snapshot db table (rowId, row) prepared
+                                |> Result.map _.Affected
+                                |> Result.mapError storageErr)
                     | DisplaceRows conflicts ->
                         conflicts
                         |> List.fold deleteConflict (Ok())
@@ -40749,6 +40799,7 @@ type internal PrimaryReadPreparation =
     | NoPrimaryScan of SelectStmt
     | LockPrimaryRead of Storage.PrimaryReadPlan * SelectStmt * string list
     | LockAggregateInput of Storage.PrimaryReadPlan list * SelectStmt
+    | LockCoveringIndex of Storage.CoveringReadPlan * SelectStmt
 
 let private aggregateInput registry (projection: Projection) =
     match projection.Expression with
@@ -40796,6 +40847,7 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (out
     let isPrimary = equalsIgnoreCase "PRIMARY"
     let supportedHint = function
         | [] -> true
+        | [ { Kind = UseIndex | IgnoreIndex; Scope = (None | Some IndexJoin) } ] when fullScanShape && select.Where.IsNone -> true
         | hints -> forcedIndex hints |> Option.exists (fun name -> isPrimary name || fullScanShape)
     match select.From with
     | _ when aggregate.IsSome && hasZeroRowLimit output -> Some(NoPrimaryScan output)
@@ -41128,14 +41180,46 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (out
                 else LockPrimaryRead(plan, select, keys)
 
             let exactRead = lazy (if forcedSecondary || keys.IsEmpty then None else exact ())
+            let fullInput =
+                fullScanShape && select.Where.IsNone && wait = WaitForLocks && not keys.IsEmpty
+                && not select.Distinct && not select.CalculateFoundRows
             let supportedProjection (projection: Projection) =
                 simpleProjection projection
                 || (protectGaps && wait = WaitForLocks && select.OrderBy.IsEmpty
-                    && (primaryIsOnlyChoice || exactRead.Value.IsSome)
+                    && (primaryIsOnlyChoice || exactRead.Value.IsSome || fullInput)
                     && containsSubqueryExpr projection.Expression && onlyScalarSubqueries projection.Expression
                     && not (containsAggregate registry projection.Expression))
+                || (fullInput && (match projection.Expression with
+                                  | BinOp(_, left, right) ->
+                                      let simple = function Lit _ -> true | value -> isSourceColumn value
+                                      simple left && simple right
+                                  | _ -> false))
+
+            let fullScan () =
+                let primary () = Some(prepare (Storage.PrimaryRange(None, None), None))
+                let extremum (projection: Projection) =
+                    match projection.Expression with
+                    | NamedFunction "MIN" [ _ ] | NamedFunction "MAX" [ _ ] -> true
+                    | _ -> false
+                if List.forall extremum output.Projections && not forcedSecondary then
+                    if orderedRangeKeys && (primaryIsOnlyChoice || not (projectionCoveredBySecondary ())) then primary ()
+                    else None
+                else
+                    match fullScanAccess store dbName source table output with
+                    | ClusteredScan when orderedRangeKeys && knownHint () -> primary ()
+                    | CoveringScan(index, _) when
+                        Storage.orderedSecondaryLockKeys table |> List.exists (fst >> equalsIgnoreCase index) ->
+                        let plan: Storage.CoveringReadPlan =
+                            { Database = database
+                              TableName = source.Table
+                              SchemaRevision = table.SchemaRevision
+                              IndexName = index
+                              ProtectGaps = protectGaps }
+                        Some(LockCoveringIndex(plan, output))
+                    | _ -> None
 
             if not (List.forall supportedProjection select.Projections) then None
+            elif fullInput then fullScan ()
             else
                 exactRead.Value
                 |> Option.map (fun access -> prepare (access, None))
@@ -41488,16 +41572,15 @@ let private transactionWriteTargetsIn
         if isCte tableRef then
             None
         else
-            tryPhysicalCandidates store registry dbName tableRef predicate
-            |> Option.map (fun (_, rows) -> rows)
+            tryPhysicalAccessWith CandidateNarrowing store registry dbName tableRef predicate
+            |> Option.map (fun plan -> physicalAccessKeyNames plan, physicalAccessRows plan |> snd)
             |> Option.orElseWith (fun () ->
                 physicalFastPathTable store dbName tableRef
-                |> Option.map (fun table -> table.RowsArray.Indexed |> Seq.toList))
-            |> Option.map (fun rows ->
-                database,
-                tableRef.Table,
-                { RowIds = rows |> List.map fst
-                  Keys = [] })
+                |> Option.map (fun table -> [], table.RowsArray.Indexed |> Seq.toList))
+            |> Option.map (fun (indexes, rows) ->
+                let ids = List.map fst rows
+                let keys = indexes |> List.collect (fun name -> Storage.secondaryRecordKeys name ids)
+                database, tableRef.Table, { RowIds = ids; Keys = keys })
 
     let insertTargets lockTargets tableName (columns: string list) rows =
         let database, table = splitQualified dbName tableName
@@ -41535,8 +41618,11 @@ let private transactionWriteTargetsIn
                         if candidate.Unique && candidate.UsesWholeStoredValues && allowed candidate.Name then
                             orderedValuesForColumns table candidate.ColumnIndices names values
                             |> Option.bind (Storage.tryUniqueWriteLockTargets store table candidate.Index)
-                        else None)
-                    |> Option.map (pointTarget source))
+                            |> Option.map (fun claims ->
+                                let database, name, target = pointTarget source claims
+                                let entries = Storage.secondaryRecordKeys candidate.Name target.RowIds
+                                database, name, { target with Keys = target.Keys @ entries })
+                        else None))
 
         // A bound key can become visible after a concurrent insert or key move.
         point |> Option.orElseWith (fun () -> targets source predicate)
@@ -42626,46 +42712,58 @@ let internal planMutationReadView safeUpdates store registry dbName (read: Direc
                         else hints @ [ { Kind = IgnoreIndex; Scope = None; Indexes = ignored } ]
                     Ok(MutationScan(read.WithSource { source with IndexHints = hints })))
 
-let internal tryUnindexedWriteScan protectGaps store registry dbName statement =
+type internal SingleWriteAccess =
+    | UnindexedWriteScan of database: string * table: Table
+    | SecondaryWriteLookup
+
+// Even a payload-only write visits the secondary records used to find its
+// target. Use the transaction's existing lookup claims for autocommit too.
+let internal singleWriteAccess protectGaps store registry dbName statement =
     let source =
         match statement with
-        | Update { Ctes = []; Joins = []; Limit = None; From = source; Where = predicate; Assignments = assignments } when protectGaps ->
-            Some(source, predicate, assignments)
-        | Delete { Ctes = []; Limit = None; Source = SingleDeleteTable source; Where = predicate } ->
-            Some(source, predicate, [])
+        | Update { Ctes = []; Joins = []; Limit = limit; From = source; Where = predicate; Assignments = assignments } ->
+            Some(source, predicate, assignments, protectGaps && limit.IsNone)
+        | Delete { Ctes = []; Limit = limit; Source = SingleDeleteTable source; Where = predicate } ->
+            Some(source, predicate, [], limit.IsNone)
         | _ -> None
 
+    let validTarget (source: TableRef) predicate assignments (table: Table) =
+        let qualifier = source.Alias |> Option.defaultValue source.Table
+        let isLocal owner = equalsIgnoreCase owner qualifier
+        let boundColumn name = resolveColumn table.Columns name |> Result.isOk
+        let hasUnknownColumn = Expression.exists (function
+            | Col name -> not (boundColumn name)
+            | QualifiedCol(owner, name) -> not (isLocal owner && boundColumn name)
+            | _ -> false)
+        let assignable (assignment: Assignment) =
+            Option.forall isLocal assignment.Table
+            && (resolveAssignableColumn table.Columns source.Table assignment.Column |> Result.isOk)
+            && not (hasUnknownColumn assignment.Value)
+        // Unknown columns are rejected before the engine scans the index.
+        (predicate |> Option.forall (hasUnknownColumn >> not)) && List.forall assignable assignments
+
+    let canScan table =
+        Storage.primaryKeyColumns table
+        |> List.choose (fun name -> resolveColumn table.Columns name |> Result.toOption |> Option.map (fun index -> table.Columns.[index].Type))
+        |> Storage.supportsPrimaryRangeKeyTypes
+
     source
-    |> Option.filter (fun (_, predicate, _) ->
+    |> Option.filter (fun (_, predicate, _, _) ->
         predicate |> Option.forall isPlainRowPredicate
         && not (Diagnostics.suppress (fun () ->
             predicate
             |> Option.bind (plannerConstantEvaluator store registry)
             |> Option.exists (fun value -> truthy value <> Some true))))
-    |> Option.bind (fun (source, predicate, assignments) ->
+    |> Option.bind (fun (source, predicate, assignments, lockScan) ->
         physicalFastPathTable store dbName source
-        |> Option.filter (fun table ->
-            let qualifier = source.Alias |> Option.defaultValue source.Table
-            let isLocal owner = equalsIgnoreCase owner qualifier
-            let boundColumn name = resolveColumn table.Columns name |> Result.isOk
-            let hasUnknownColumn = Expression.exists (function
-                | Col name -> not (boundColumn name)
-                | QualifiedCol(owner, name) -> not (isLocal owner && boundColumn name)
-                | _ -> false)
-            let assignable (assignment: Assignment) =
-                Option.forall isLocal assignment.Table
-                && (resolveAssignableColumn table.Columns source.Table assignment.Column |> Result.isOk)
-                && not (hasUnknownColumn assignment.Value)
-            let primaryTypes =
-                Storage.primaryKeyColumns table
-                |> List.choose (fun name -> resolveColumn table.Columns name |> Result.toOption |> Option.map (fun index -> table.Columns.[index].Type))
-
-            // Unknown columns are rejected before the engine scans the index.
-            (predicate |> Option.forall (hasUnknownColumn >> not))
-            && List.forall assignable assignments
-            && Storage.supportsPrimaryRangeKeyTypes primaryTypes
-            && (tryPhysicalAccessInTableWith CandidateNarrowing store registry table source predicate |> Option.isNone))
-        |> Option.map (fun table -> source.Database |> Option.defaultValue dbName, table))
+        |> Option.filter (validTarget source predicate assignments)
+        |> Option.bind (fun table ->
+            match tryPhysicalAccessInTableWith CandidateNarrowing store registry table source predicate with
+            | None when lockScan && canScan table ->
+                Some(UnindexedWriteScan(defaultArg source.Database dbName, table))
+            | Some access when physicalAccessKeyNames access |> List.exists (equalsIgnoreCase "PRIMARY" >> not) ->
+                Some SecondaryWriteLookup
+            | _ -> None))
 
 [<RequireQualifiedAccess>]
 type internal WriteReadScope =

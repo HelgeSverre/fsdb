@@ -244,18 +244,26 @@ let private sharedReadWaits =
         [ $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"; "SET SESSION innodb_lock_wait_timeout=4"; "BEGIN" ]
         |> List.fold run session
 
-    let check isolation setup statements change shouldWait =
+    let checkAffected writerSetup count isolation setup statements change shouldWait =
         let initial = TestSupport.Sql.sessionWith (fixture @ setup)
         let owner = List.fold run (beginReader isolation initial) statements
-        let pending = Threading.Tasks.Task.Run(fun () -> handle (create 2 initial.Store) change |> snd)
+        let writer = List.fold run (create 2 initial.Store) writerSetup
+        let pending = Threading.Tasks.Task.Run(fun () -> handle writer change)
         let observed, blocked = observeLockWait initial.Store pending 3.0
         let _, committed = handle owner "COMMIT"
         Expect.isTrue observed change
         Expect.equal blocked shouldWait (sprintf "%s after %A at %s" change statements isolation)
         Expect.equal committed (Affected 0UL) "the reader commits"
         Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 5.0)) "commit wakes the writer"
-        Expect.equal pending.Result (Affected 1UL) change
+        let writer, result = pending.Result
+        Expect.equal result (Affected count) change
+        if writer.Tx.IsSome then run writer "COMMIT" |> ignore
         initial.Store
+
+    let check = checkAffected [] 1UL
+    let indexed definition =
+        [ $"CREATE TABLE indexed(id INT PRIMARY KEY,k INT NOT NULL,x INT,{definition})"
+          "INSERT INTO indexed VALUES(1,101,10),(2,102,20)" ]
 
     let update = "UPDATE other SET x=x+100 WHERE id=1"
     let insert = "INSERT INTO other VALUES(2,200)"
@@ -273,6 +281,71 @@ let private sharedReadWaits =
                   "COUNT(*) FROM other WHERE id BETWEEN 1 AND 2", insert, true
                   "COUNT(*) FROM other WHERE id=1", insert, false ] do
                 check "SERIALIZABLE" [] [ "SELECT " + query; write ] change waits |> ignore
+
+        testCase "a covering scan locks index records and insertions independently of payload rows" <| fun _ ->
+            for definition in [ "KEY by_k(k)"; "UNIQUE KEY by_k(k)"; "KEY by_k(k DESC)" ] do
+                let setup = indexed definition
+                for projection in [ "k"; "COUNT(*)"; point; $"IF(FALSE,{point},0)" ] do
+                    for change, waits in
+                        [ "INSERT INTO indexed VALUES(3,103,30)", true
+                          "UPDATE indexed SET x=x+1 WHERE id=1", false
+                          "UPDATE indexed SET k=111 WHERE id=1", true
+                          "UPDATE indexed SET id=3 WHERE id=1", true
+                          "UPDATE indexed SET x=x+1 WHERE k=101", true
+                          "DELETE FROM indexed WHERE id=1", true ] do
+                        check "SERIALIZABLE" setup [ $"SELECT {projection} FROM indexed" ] change waits |> ignore
+
+        testCase "a replacement can preserve a covered entry when only the primary key conflicts" <| fun _ ->
+            for definition, replacement, count, waits in
+                [ "KEY by_k(k)", "(1,101,10)", 1UL, false
+                  "KEY by_k(k)", "(1,101,87)", 2UL, false
+                  "KEY by_k(k)", "(1,150,87)", 2UL, true
+                  "KEY by_k(k,x)", "(1,101,87)", 2UL, true
+                  "UNIQUE KEY by_k(k)", "(1,101,10)", 2UL, true
+                  "KEY by_k(k), UNIQUE KEY by_x(x)", "(1,101,87)", 2UL, true ] do
+                let change = "REPLACE INTO indexed VALUES" + replacement
+                for writer in [ []; [ "BEGIN" ] ] do
+                    checkAffected writer count "SERIALIZABLE" (indexed definition) [ "SELECT k FROM indexed" ] change waits |> ignore
+
+        testCase "index choice, lock strength and isolation determine which writes can proceed" <| fun _ ->
+            let setup =
+                [ "CREATE TABLE indexed(id INT PRIMARY KEY,k BIGINT NOT NULL,x INT,KEY by_k(k),KEY by_x(x))"
+                  "INSERT INTO indexed VALUES(1,101,10),(2,102,20)" ]
+            let payload = "UPDATE indexed SET x=x+1 WHERE id=1"
+            let move = "UPDATE indexed SET k=k+1 WHERE id=1"
+            let add = "INSERT INTO indexed VALUES(3,103,30)"
+            for isolation, query, change, waits in
+                [ "SERIALIZABLE", "SELECT id FROM indexed", payload, true
+                  "SERIALIZABLE", "SELECT id FROM indexed", move, false
+                  "SERIALIZABLE", "SELECT id FROM indexed FORCE INDEX(by_k)", payload, false
+                  "SERIALIZABLE", "SELECT id FROM indexed FORCE INDEX(PRIMARY)", payload, true
+                  "SERIALIZABLE", "SELECT k FROM indexed FOR UPDATE", payload, true
+                  "REPEATABLE READ", "SELECT k FROM indexed", move, false
+                  "REPEATABLE READ", "SELECT k FROM indexed FOR SHARE", add, true
+                  "READ COMMITTED", "SELECT k FROM indexed FOR SHARE", add, false
+                  "READ COMMITTED", "SELECT k FROM indexed FOR SHARE", move, true
+                  "READ COMMITTED", "SELECT k FROM indexed FOR SHARE", payload, false ] do
+                check isolation setup [ query ] change waits |> ignore
+
+        testCase "a covering scan refreshes its keys when a pending writer finishes" <| fun _ ->
+            for sql, expected in
+                [ "INSERT INTO indexed VALUES(3,103,30)", "306"
+                  "UPDATE indexed SET k=111 WHERE id=1", "213"
+                  "DELETE FROM indexed WHERE id=1", "102" ] do
+                for finish in [ "COMMIT"; "ROLLBACK" ] do
+                    let initial = TestSupport.Sql.sessionWith (indexed "KEY by_k(k)")
+                    let reader = beginReader "SERIALIZABLE" initial
+                    let writer = List.fold run (create 2 initial.Store) [ "BEGIN"; sql ]
+                    let pending = Threading.Tasks.Task.Run(fun () -> handle reader "SELECT SUM(k) FROM indexed")
+                    let _, blocked = observeLockWait initial.Store pending 3.0
+                    run writer finish |> ignore
+                    let reader, result = pending.GetAwaiter().GetResult()
+                    run reader "COMMIT" |> ignore
+                    Expect.isTrue blocked sql
+                    let total = if finish = "COMMIT" then expected else "203"
+                    match result with
+                    | ResultSet(_, rows) -> Expect.equal rows [ [ Some total ] ] sql
+                    | other -> failtestf "%s returned %A" sql other
 
         testCase "index extrema protect the probed ends while a count reads the whole key" <| fun _ ->
             for expression, change, waits in

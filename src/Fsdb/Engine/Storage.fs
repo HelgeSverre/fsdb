@@ -3505,10 +3505,21 @@ let private encodeUniqueKey (columns: ColumnDef list) (group: IndexKeyGroup) (ro
 
 let private uniqueKeyLockName (group: IndexKeyGroup) key = group.Name + "\u0000" + key
 
+// A covering scan reads the secondary record, not the clustered payload.
+// The stable row id distinguishes equal keys, including NULLs and duplicates.
+let private secondaryRecordKey name rowId =
+    "\u0000SECONDARY_RECORD\u0000" + name + "\u0000" + string (RowId.value rowId)
+
+let internal secondaryRecordKeys name rowIds =
+    if String.Equals(name, "PRIMARY", StringComparison.OrdinalIgnoreCase) then []
+    else List.map (secondaryRecordKey name) rowIds
+
+let private secondaryOrderPrefix name = "ORDERED\u0000" + name + "\u0000"
+
 let private secondaryOrderLockName (group: IndexKeyGroup) key primaryKey =
     // Identical nonunique index values still represent independent writer claims.
     let primarySuffix = primaryKey |> Option.map (fun key -> "\u0000" + key) |> Option.defaultValue ""
-    "ORDERED\u0000" + group.Name + "\u0000" + key + primarySuffix + "\u0000" + Guid.NewGuid().ToString("N")
+    secondaryOrderPrefix group.Name + key + primarySuffix + "\u0000" + Guid.NewGuid().ToString("N")
 
 type WriteLockTargets =
     { RowIds: RowId list
@@ -3517,7 +3528,7 @@ type WriteLockTargets =
 type private InsertConflictAction =
     | CheckDuplicate
     | UpdateDuplicate
-    | ReplaceDuplicates
+    | ReplaceDuplicates of canKeepRow: Lazy<bool>
 
 let private insertionLockTargets
     action
@@ -3551,6 +3562,24 @@ let private insertionLockTargets
                             | _ -> None)
                     |> Array.ofList
 
+                let isPrimary name = String.Equals("PRIMARY", name, StringComparison.OrdinalIgnoreCase)
+                let existing (groupName, key, _) =
+                    table.UniqueIndex
+                    |> Map.tryFind groupName
+                    |> Option.bind (Map.tryFind key)
+
+                let groups = uniqueKeyGroups table
+                let orderGroups = insertOrderKeyGroups table
+                // A conflict on the last unique key can be handled in place.
+                // A secondary entry can survive only if the primary key also stays put.
+                let retainedRow keys =
+                    match action, groups, keys with
+                    | ReplaceDuplicates canKeep, [ primary ], [ Some key ] when isPrimary primary.Name ->
+                        existing key
+                        |> Option.filter (fun _ -> canKeep.Value)
+                        |> Option.bind table.RowsArray.TryFind
+                    | _ -> None
+
                 rows
                 |> traverse (fun values ->
                     let provided = List.zip indices values |> Map.ofList
@@ -3562,7 +3591,7 @@ let private insertionLockTargets
                             |> Result.map Some
                         | _ -> Ok omittedKeyValues.[index]
 
-                    uniqueKeyGroups table
+                    groups
                     |> traverse (fun group ->
                         group.Indices
                         |> traverse keyValue
@@ -3580,15 +3609,19 @@ let private insertionLockTargets
                                 encodeUniqueKey table.Columns group candidate
                                 |> Option.map (fun key -> group.Name, key, uniqueKeyLockName group key)))
                     |> Result.map (fun uniqueKeys ->
+                        let retained = retainedRow uniqueKeys
+                        let unchanged indices values =
+                            retained |> Option.exists (fun row ->
+                                List.forall2 (fun index value -> row.[index] = value) indices values)
                         let orderedKeys =
                             let primaryKey =
                                 uniqueKeys
                                 |> List.choose id
                                 |> List.tryPick (fun (name, key, _) ->
                                     if name.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase) then Some key else None)
-                            insertOrderKeyGroups table
+                            orderGroups
                             |> List.filter (fun group ->
-                                not (group.Name.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase))
+                                not (isPrimary group.Name)
                                 || group.Indices |> List.exists (fun index ->
                                     match table.Columns.[index].Type with
                                     | TEnum _ | TSet _ -> true
@@ -3599,7 +3632,7 @@ let private insertionLockTargets
                                 |> Result.toOption
                                 |> Option.bind (fun values ->
                                     let resolved = values |> List.choose id
-                                    if resolved.Length <> values.Length then None
+                                    if resolved.Length <> values.Length || unchanged group.Indices resolved then None
                                     else
                                         let orderedValues =
                                             List.zip group.Indices resolved
@@ -3611,7 +3644,7 @@ let private insertionLockTargets
                                                     VUInt(setBits members labels)
                                                 | _ -> value)
                                         let encoded = encodeEqualityValues table.Columns group.Indices orderedValues
-                                        if group.Name.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase) then
+                                        if isPrimary group.Name then
                                             Some("ORDERED\u0000PRIMARY\u0000" + encoded)
                                         else
                                             Some(secondaryOrderLockName group encoded primaryKey)))
@@ -3619,19 +3652,22 @@ let private insertionLockTargets
                 |> Result.toOption
                 |> Option.map (fun encodedRows ->
                     let encodedKeys = encodedRows |> List.collect fst |> List.distinct
-                    let existing (groupName, key, _) =
-                        table.UniqueIndex
-                        |> Map.tryFind groupName
-                        |> Option.bind (Map.tryFind key)
-
                     let orderedKeys =
                         encodedRows |> List.collect (fun (uniqueKeys, orderKeys) ->
+                            match action with
+                            | ReplaceDuplicates _ ->
+                                let displaced = uniqueKeys |> List.choose existing |> List.distinct
+                                let records =
+                                    orderGroups |> List.collect (fun group ->
+                                        let prefix = secondaryOrderPrefix group.Name
+                                        if orderKeys |> List.exists (fun key -> key.StartsWith(prefix, StringComparison.Ordinal)) then
+                                            secondaryRecordKeys group.Name displaced
+                                        else [])
+                                records @ orderKeys
                             // A duplicate INSERT reaches the existing record
                             // before it can insert a secondary index entry.
-                            if action = ReplaceDuplicates || not (List.exists (existing >> Option.isSome) uniqueKeys) then orderKeys
-                            else [])
-
-                    let isPrimary name = String.Equals("PRIMARY", name, StringComparison.OrdinalIgnoreCase)
+                            | _ when List.exists (existing >> Option.isSome) uniqueKeys -> []
+                            | _ -> orderKeys)
                     let unavailable = lazy (conflictUnavailable table)
                     let matchingRow ((name, _, _) as key) =
                         existing key |> Option.map (fun rowId -> name, rowId)
@@ -3642,7 +3678,7 @@ let private insertionLockTargets
                             |> List.tryPick (fun ((name, _, _) as key) -> if isPrimary name then matchingRow key else None)
                             |> Option.toList
                         | UpdateDuplicate -> keys |> List.tryPick matchingRow |> Option.toList
-                        | ReplaceDuplicates -> keys |> List.choose matchingRow |> List.distinctBy snd
+                        | ReplaceDuplicates _ -> keys |> List.choose matchingRow |> List.distinctBy snd
                     let rowIds =
                         encodedRows
                         |> List.collect (fst >> conflicts)
@@ -4276,9 +4312,6 @@ let tryInsertLockTargets store dbName tableName columns rows =
 
 let private tryUpsertLockTargets store dbName tableName columns rows =
     insertionLockTargets UpdateDuplicate (duplicateReadIsUnavailable store dbName tableName) store dbName tableName columns rows
-
-let internal tryReplaceLockTargets store dbName tableName columns rows =
-    insertionLockTargets ReplaceDuplicates (duplicateReadIsUnavailable store dbName tableName) store dbName tableName columns rows
 
 /// The write base can advance independently of the committed read view.
 /// Overlay only this transaction's changes on that read view.
@@ -5186,7 +5219,7 @@ let private orderedClaimDecoder (indexName: string) keyTypes primaryKeyTypes =
     let primary = indexName.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase)
     let prefixes =
         if primary then [ "PRIMARY\u0000"; "ORDERED\u0000PRIMARY\u0000" ]
-        else [ "ORDERED\u0000" + indexName + "\u0000" ]
+        else [ secondaryOrderPrefix indexName ]
 
     let orderedValue keyType (value: string) =
         let expectedTag =
@@ -5302,9 +5335,6 @@ let private claimPreparedInsertWriteTargets
 
 let internal acquirePreparedInsertWriteTargets store dbName tableName candidates =
     claimPreparedInsertWriteTargets tryInsertLockTargets store dbName tableName candidates |> ignore
-
-let internal acquirePreparedReplaceWriteTargets store dbName tableName candidates =
-    claimPreparedInsertWriteTargets tryReplaceLockTargets store dbName tableName candidates |> ignore
 
 let internal waitForTransactionReadDependencies timeout (store: Store) dbName tableName keys rowIds =
     match store.TransactionLocks with
@@ -6567,8 +6597,8 @@ let internal tryUniqueWriteLockTargets store table (index: EqualityIndex) values
     if index.Unique && index.UsesWholeStoredValues then tryExactWriteLockTargets store table index.Name values
     else None
 
-/// An exact exclusive read locks both the secondary record and its primary record.
-let internal acquireExactSecondaryUniqueReadTargets timeout (store: Store) database tableName (table: Table) name wait rowIds =
+/// An exclusive secondary read also locks the underlying primary record.
+let internal acquireSecondaryUpdateTargets timeout (store: Store) database tableName (table: Table) name wait rowIds =
     let keys =
         uniqueKeyGroups table
         |> List.tryFind (fun group -> group.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
@@ -6579,6 +6609,7 @@ let internal acquireExactSecondaryUniqueReadTargets timeout (store: Store) datab
                     |> Option.bind (encodeUniqueKey table.Columns group)
                     |> Option.map (uniqueKeyLockName group))))
         |> Option.defaultValue []
+    let keys = secondaryRecordKeys name rowIds @ keys
     let claim policy () =
         withWriteLocksForContextUsing store.TransactionLocks timeout policy false store database tableName rowIds keys (fun () -> rowIds)
     match wait with
@@ -8193,6 +8224,70 @@ let internal lockUnindexedPrimaryWrite timeout live refresh database table prote
 
 let internal lockJoinedPrimaryPrefix timeout live refresh strength database table protectGaps prefix =
     lockPrimaryScan timeout live refresh strength JoinPrefixGap database table protectGaps prefix
+
+[<RequireQualifiedAccess>]
+type internal CoveringReadPlan =
+    { Database: string
+      TableName: string
+      SchemaRevision: int64
+      IndexName: string
+      ProtectGaps: bool }
+
+/// A complete shared scan claims only secondary entries. An exclusive scan
+/// also needs the clustered records. Insert claims and the full interval
+/// share a monitor so an insertion cannot slip between lookup and admission.
+let internal lockCoveringRead timeout (store: Store) (refresh: unit -> Store) strength (plan: CoveringReadPlan) =
+    let database, name = plan.Database, plan.TableName
+    let namespaceKey = lockNamespaceKey database name
+    let context = store.TransactionLocks |> Option.defaultWith (fun () -> invalidArg (nameof store) "A scan requires a transaction")
+    let cache = keyLockCache store namespaceKey
+    let deadline = DateTime.UtcNow + timeout
+    let remaining () = max TimeSpan.Zero (deadline - DateTime.UtcNow)
+    let prefix = secondaryOrderPrefix plan.IndexName
+    let entry (key: string) = key.StartsWith(prefix, StringComparison.Ordinal)
+    let rec admit () =
+        let pending =
+            lock cache.SyncRoot (fun () ->
+                let held =
+                    if Interlocked.Read(&cache.Activity.Owners) = 0L then []
+                    else
+                        cache.Entries
+                        |> Seq.choose (fun pair ->
+                            if entry pair.Key && exactKeyOwner cache pair.Key |> Option.exists ((<>) context.Owner) then Some pair.Key
+                            else None)
+                        |> List.ofSeq
+                if held.IsEmpty && plan.ProtectGaps then
+                    let mutable retained = false
+                    visitLiveIndexGaps cache (fun stripe ->
+                        if stripe.SharedOwners.Contains context.Owner
+                           && stripe.Gap |> Option.exists (fun (identity, _) -> identity = prefix) then
+                            retained <- true)
+                    if not retained then registerIndexGap cache context prefix entry
+                held)
+        if not pending.IsEmpty then
+            waitForTransactionReadDependencies (remaining ()) store database name pending []
+            admit ()
+
+    let table snapshot =
+        match tableAt snapshot database name with
+        | Some current when current.SchemaRevision = plan.SchemaRevision -> current
+        | _ -> raise (LockWaitTimeout database)
+
+    let claimRows snapshot =
+        let ids = (table snapshot).RowsArray.Indexed |> Seq.map fst |> List.ofSeq
+        let keys = secondaryRecordKeys plan.IndexName ids
+        for stripe, _ in keyLockStripes snapshot namespaceKey keys do
+            acquireStripe deadline store.LockWaits database context (transactionReadMode strength) WaitUntilAvailable stripe
+            |> ignore
+        if strength = UpdateLock then
+            acquireTransactionReadTargets (remaining ()) snapshot database name strength WaitForLocks ids |> ignore
+
+    admit ()
+    claimRows (refresh ())
+    // An earlier writer may have deleted or moved a key before we got it.
+    let latest = refresh ()
+    table latest |> ignore
+    latest
 
 /// Read either side of an indexed NULL test after any exact bound leading key
 /// parts. The NULL slice is contiguous in both ascending and descending keys.
@@ -12269,6 +12364,16 @@ let private tableHasTriggers (catalog: Catalog) address =
             String.Equals(trigger.Schema, address.Database, StringComparison.OrdinalIgnoreCase)
             && String.Equals(trigger.Table, address.Table, StringComparison.OrdinalIgnoreCase)))
 
+let internal tryReplaceLockTargets (store: Store) dbName tableName columns rows =
+    let canKeep =
+        lazy
+            let address = tableAddress dbName tableName
+            not (tableHasTriggers store.Catalog address) && (referencingForeignKeys store.Catalog address).IsEmpty
+    insertionLockTargets (ReplaceDuplicates canKeep) (duplicateReadIsUnavailable store dbName tableName) store dbName tableName columns rows
+
+let internal acquirePreparedReplaceWriteTargets store dbName tableName candidates =
+    claimPreparedInsertWriteTargets tryReplaceLockTargets store dbName tableName candidates |> ignore
+
 let private moveTableInCatalog
     (store: Store)
     (defaultDatabase: string)
@@ -12712,7 +12817,7 @@ let private reservedUpsertPreparation mode store dbName tableName columns input 
                           SetCursor = setCursor }))
 
 type internal ReplacementPlan =
-    | UnchangedReplacement of RowId * Value[]
+    | RetainRow of RowId * Value[]
     | DisplaceRows of (RowId * Value[]) list
 
 let private replacementPlan store dbName tableName (table: Table) candidate canKeep =
@@ -12735,8 +12840,8 @@ let private replacementPlan store dbName tableName (table: Table) candidate canK
         // Earlier unique keys still require a delete, even if several keys
         // conflict with the very same row.
         match matches with
-        | [ rowId, name ] when table.RowsArray.[rowId] = candidate && lastUnique name && canKeep () ->
-            Ok(UnchangedReplacement(rowId, table.RowsArray.[rowId]))
+        | [ rowId, name ] when lastUnique name && canKeep () ->
+            Ok(RetainRow(rowId, table.RowsArray.[rowId]))
         | _ ->
             conflicts |> List.map (fun (rowId, _) -> rowId, table.RowsArray.[rowId]) |> DisplaceRows |> Ok
 
@@ -13077,9 +13182,46 @@ let internal insertRowsPreparedWithOrdinal
     : Result<InsertOutcome, StorageError> =
     insertRowsPreparedCore false deferred prepare finish store dbName tableName columns rowsIn
 
+// A retained row preserves its identity in the secondary indexes and WAL.
+// Both prepared and direct replacements must make the same index changes.
+let private writeInsertCandidate dbName tableName (table: Table) nextAutoId retained candidate =
+    let rowId, rows, event =
+        match retained with
+        | Some(rowId, existing) ->
+            let change = { RowId = rowId; Before = existing; After = candidate }
+            let event =
+                if existing = candidate then None
+                else Some(RowsUpdatedById(dbName, tableName, [ change ]))
+            rowId, table.RowsArray.SetItem(rowId, candidate), event
+        | None ->
+            let rowId, rows = table.RowsArray.Append candidate
+            rowId, rows, Some(RowsInserted(dbName, tableName, [ candidate ]))
+
+    let uniqueIndex, secondaryIndex, secondaryOrder =
+        reindexRow
+            table.Columns
+            (uniqueKeyGroups table)
+            (secondaryKeyGroups table)
+            retained
+            (Some(rowId, candidate))
+            table.UniqueIndex
+            table.SecondaryIndex
+            table.SecondaryOrder
+    { table with
+        RowsArray = rows
+        NextAutoId = nextAutoId
+        UniqueIndex = uniqueIndex
+        SecondaryIndex = secondaryIndex
+        SecondaryOrder = secondaryOrder }, event
+
+let private insertWeight = function
+    | Some(RowsUpdatedById _) -> 2
+    | _ -> 1
+
 /// Publishes a candidate returned by `prepareInsertCandidate` without
 /// repeating defaults, generated expressions, or BEFORE triggers.
 let private insertPreparedCandidateCore
+    retained
     (store: Store)
     (dbName: string)
     (tableName: string)
@@ -13091,7 +13233,7 @@ let private insertPreparedCandidateCore
         store
         dbName
         SharedAccess
-        (fun candidate -> [ RowsInserted(dbName, tableName, [ candidate ]) ])
+        Option.toList
         (fun catalog db ->
             virtualWriteGuard store dbName tableName
             |> Result.bind (fun () -> tryGetTable dbName db tableName)
@@ -13103,39 +13245,21 @@ let private insertPreparedCandidateCore
                         |> Option.bind (fun key ->
                             Map.tryFind group.Name table.UniqueIndex
                             |> Option.bind (Map.tryFind key)
+                            |> Option.filter (fun id -> retained |> Option.forall (fst >> (<>) id))
                             |> Option.map (fun _ ->
                                 DuplicateKey(table.OriginalName, group.Name, formatDuplicateUniqueValue table.Columns group prepared.Values))))
 
                 match collision with
                 | Some error -> Error error
                 | None ->
-                    let rowId, rows = table.RowsArray.Append prepared.Values
-                    let uniqueIndex, secondaryIndex, secondaryOrder =
-                        reindexRow
-                            table.Columns
-                            (uniqueKeyGroups table)
-                            (secondaryKeyGroups table)
-                            None
-                            (Some(rowId, prepared.Values))
-                            table.UniqueIndex
-                            table.SecondaryIndex
-                            table.SecondaryOrder
-
-                    let candidateTable =
-                        { table with
-                            RowsArray = rows
-                            NextAutoId = max table.NextAutoId prepared.NextAutoId
-                            UniqueIndex = uniqueIndex
-                            SecondaryIndex = secondaryIndex
-                            SecondaryOrder = secondaryOrder }
-
+                    let candidateTable, event =
+                        writeInsertCandidate dbName tableName table (max table.NextAutoId prepared.NextAutoId) retained prepared.Values
                     let candidateDatabase = Map.add tableKey candidateTable db
-
                     checkFkParents catalog dbName candidateDatabase table None prepared.Values
                     |> Result.map (fun () ->
                         let updated = publishRows table candidateTable
-                        setCatalogDatabase dbName (Map.add tableKey updated db) catalog, prepared.Values)))
-    |> Result.map (fun candidate ->
+                        setCatalogDatabase dbName (Map.add tableKey updated db) catalog, event)))
+    |> Result.map (fun event ->
         let lastInsertId =
             match prepared.AssignedAutoId with
             | Some(_, value) -> value
@@ -13143,13 +13267,17 @@ let private insertPreparedCandidateCore
 
         { LastInsertId = lastInsertId
           GeneratedId = prepared.GeneratedId
-          Affected = 1
-          InsertedRows = [ candidate ]
+          Affected = insertWeight event
+          InsertedRows = [ prepared.Values ]
           IgnoredErrors = [] })
 
 let internal insertPreparedCandidate store dbName tableName prepared =
     withInsertLocks store dbName tableName [] [] (fun () ->
-        insertPreparedCandidateCore store dbName tableName prepared)
+        insertPreparedCandidateCore None store dbName tableName prepared)
+
+let internal replacePreparedRow store dbName tableName existing prepared =
+    withInsertLocks store dbName tableName [] [] (fun () ->
+        insertPreparedCandidateCore (Some existing) store dbName tableName prepared)
 
 let internal insertPreparedRowsWithOrdinal
     (ignoreErrors: bool)
@@ -14060,7 +14188,7 @@ let private replaceRowsCore
                                             |> Result.bind (fun plan ->
                                                 let optimizedConflict, deletedMatches =
                                                     match plan with
-                                                    | UnchangedReplacement(rowId, existing) -> Some(rowId, existing), []
+                                                    | RetainRow(rowId, existing) -> Some(rowId, existing), []
                                                     | DisplaceRows [ rowId, existing ] when existing <> candidate && canKeep () ->
                                                         Some(rowId, existing), []
                                                     | DisplaceRows conflicts -> None, conflicts
@@ -14070,63 +14198,10 @@ let private replaceRowsCore
                                                 cascadeDelete store.ForeignKeyChecks catalog address deletedConflicts
                                                 |> Result.bind (fun (deletedCatalog, removed, blanked) ->
                                                     let target = tryCatalogTable address deletedCatalog |> Option.get
-                                                    let target', writeEvent, weight =
-                                                        match optimizedConflict with
-                                                        | Some(rowId, existing) ->
-                                                            let changed = existing <> candidate
-                                                            let uniqueIndex, secondaryIndex, secondaryOrder =
-                                                                reindexRow
-                                                                    target.Columns
-                                                                    (uniqueKeyGroups target)
-                                                                    (secondaryKeyGroups target)
-                                                                    (Some(rowId, existing))
-                                                                    (Some(rowId, candidate))
-                                                                    target.UniqueIndex
-                                                                    target.SecondaryIndex
-                                                                    target.SecondaryOrder
-
-                                                            publishRows target
-                                                                { target with
-                                                                    RowsArray = target.RowsArray.SetItem(rowId, candidate)
-                                                                    NextAutoId = nextAutoId'
-                                                                    UniqueIndex = uniqueIndex
-                                                                    SecondaryIndex = secondaryIndex
-                                                                    SecondaryOrder = secondaryOrder },
-                                                            (if changed then
-                                                                 Some(
-                                                                     RowsUpdatedById(
-                                                                         dbName,
-                                                                         tableName,
-                                                                         [ { RowId = rowId
-                                                                             Before = existing
-                                                                             After = candidate } ]
-                                                                     )
-                                                                 )
-                                                             else
-                                                                 None),
-                                                            deletedConflicts.Length + 1 + (if changed then 1 else 0)
-                                                        | None ->
-                                                            let rowId, rows = target.RowsArray.Append candidate
-                                                            let uniqueIndex, secondaryIndex, secondaryOrder =
-                                                                reindexRow
-                                                                    target.Columns
-                                                                    (uniqueKeyGroups target)
-                                                                    (secondaryKeyGroups target)
-                                                                    None
-                                                                    (Some(rowId, candidate))
-                                                                    target.UniqueIndex
-                                                                    target.SecondaryIndex
-                                                                    target.SecondaryOrder
-
-                                                            publishRows target
-                                                                { target with
-                                                                    RowsArray = rows
-                                                                    NextAutoId = nextAutoId'
-                                                                    UniqueIndex = uniqueIndex
-                                                                    SecondaryIndex = secondaryIndex
-                                                                    SecondaryOrder = secondaryOrder },
-                                                            Some(RowsInserted(dbName, tableName, [ candidate ])),
-                                                            deletedConflicts.Length + 1
+                                                    let candidateTable, writeEvent =
+                                                        writeInsertCandidate dbName tableName target nextAutoId' optimizedConflict candidate
+                                                    let target' = publishRows target candidateTable
+                                                    let weight = deletedConflicts.Length + insertWeight writeEvent
 
                                                     let updatedCatalog = setCatalogTable address target' deletedCatalog
 
@@ -14850,6 +14925,7 @@ let private orderedUpdateKeys table rows =
                   if effective.Indices |> List.exists (fun index -> change.Before.[index] <> change.After.[index]) then
                       let encode indices =
                           indices |> List.map (fun index -> change.After.[index]) |> encodeEqualityValues table.Columns indices
+                      yield secondaryRecordKey declared.Name change.RowId
                       yield secondaryOrderLockName declared (encode declared.Indices) (Some(encode primary)) ]
 
 let private directAndCascadedUpdates dbName tableName direct cascaded =
@@ -15234,9 +15310,13 @@ let private deleteRowsCore
         |> Seq.choose (fun address ->
             tryCatalogTable address catalog
             |> Option.bind (fun table ->
-                let deleted = Map.tryFind address removed |> Option.defaultValue [] |> secondaryUniqueKeysForRows table
-                let changed = Map.tryFind address blanked |> Option.defaultValue [] |> releasedSecondaryUniqueKeysInTable table
-                match deleted @ changed with
+                let deleted = Map.tryFind address removed |> Option.defaultValue []
+                let changed = Map.tryFind address blanked |> Option.defaultValue []
+                let records =
+                    orderedSecondaryLockKeys table
+                    |> List.collect (fun (index, _) -> secondaryRecordKeys index (List.map _.RowId deleted))
+                let keys = secondaryUniqueKeysForRows table deleted @ releasedSecondaryUniqueKeysInTable table changed
+                match records @ keys @ orderedUpdateKeys table changed with
                 | [] -> None
                 | keys -> Some(catalogTableIdentity catalog address, keys)))
         |> List.ofSeq

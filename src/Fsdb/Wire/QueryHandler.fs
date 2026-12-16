@@ -966,6 +966,8 @@ let private openBlockingRead (session: Session) refresh strength plan =
 
 let private openPrimaryRead (session: Session) refresh strength planningStore (source: TableRef) = function
     | Executor.NoPrimaryScan select -> planningStore, select, 0
+    | Executor.LockCoveringIndex(plan, select) ->
+        Storage.lockCoveringRead (lockWaitTimeout session) planningStore refresh strength plan, select, 0
     | Executor.LockAggregateInput(scans, select) ->
         let acquire _ plan = openBlockingRead session refresh strength plan
         List.fold acquire planningStore scans, select, 0
@@ -3153,8 +3155,8 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
 
         let scanned, transaction =
             if canRefresh then
-                match Executor.tryUnindexedWriteScan protectGaps transaction.Snapshot registry dbName statement with
-                | Some(database, table)
+                match Executor.singleWriteAccess protectGaps transaction.Snapshot registry dbName statement with
+                | Some(Executor.UnindexedWriteScan(database, table))
                     when temporaryCatalog |> Option.forall (fun catalog ->
                         (CatalogOverlay.tryTable catalog (database, table.OriginalName)).IsNone) ->
                     let lockScan refreshScan =
@@ -3838,7 +3840,7 @@ let private openSelect (session: Session) store registry dbName consistentReadSt
                 let locked =
                     match prepared with
                     | Executor.NoPrimaryScan _ -> true
-                    | Executor.LockPrimaryRead _ | Executor.LockAggregateInput _ ->
+                    | Executor.LockPrimaryRead _ | Executor.LockAggregateInput _ | Executor.LockCoveringIndex _ ->
                         wait = WaitForLocks && tx.Isolation = Serializable
                         && not (tableDefinitionChanged planningStore current database source.Table)
                 { ReadStore = current; Query = selected; ConsumedOffset = consumed; ReadsLocked = locked }
@@ -4609,7 +4611,8 @@ let private autocommitExecution (session: Session) dbName statement =
                 let isolation = configuredIsolation session
                 let protectGaps = protectsReadGaps isolation
                 let registry = registryFor session
-                match Executor.tryUnindexedWriteScan protectGaps store registry dbName statement with
+                match Executor.singleWriteAccess protectGaps store registry dbName statement with
+                | Some Executor.SecondaryWriteLookup -> TrackStatement
                 | None ->
                     match statement with
                     | Update update ->
@@ -4625,7 +4628,7 @@ let private autocommitExecution (session: Session) dbName statement =
                                 || (update.Ignore && Storage.hasReferencingForeignKeys store database target.OriginalName))
                         if needsPrivateRebase then TrackStatement else RunDirectly
                     | _ -> RunDirectly
-                | Some(database, table) ->
+                | Some(Executor.UnindexedWriteScan(database, table)) ->
                     let event = match statement with Update _ -> "UPDATE" | _ -> "DELETE"
                     if isolation = Serializable && Executor.hasMutationTriggers store database table.OriginalName event then TrackStatement
                     else LockSingleScan
