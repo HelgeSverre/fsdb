@@ -132,6 +132,7 @@ affected-row count.
 
 The point cases include signed and unsigned integers, decimals, dates,
 text with matching collations and binary strings. The partial scans
-cover direct integer primary keys. A materialized input can require a
-wider scan. These results leave partial text keys, competing secondary
-indexes, more deeply nested joins and other isolation levels open.
+cover direct integer primary keys. A [follow-up comparison](2026-12-16-outer-view-prefixes.md)
+covers partial text and other typed keys, including a second wait after a
+key move. A materialized input can require a wider scan. Competing
+secondary indexes, deeper joins and other isolation levels remain open.

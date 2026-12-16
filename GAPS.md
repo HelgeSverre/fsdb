@@ -961,11 +961,12 @@ allows transactions to finish so an active writer can obtain its row lock.
 
 For a [joined update through an outer view](torture/findings/2026-12-15-joined-outer-view-keys.md#which-rows-wait),
 either input can be the write target. [Composite primary keys](torture/findings/2026-12-16-outer-view-locks.md)
-can have different column orders. With a partial integer key, the audited
-updates lock the matching index prefix and probe the other tables for each
-driver row. An incoming row can change the result after a wait. The
-isolation level determines whether the initial scan waits for new driver
-rows. Competing indexes, partial text keys and wider join trees remain open.
+can have different column orders. The audited [primary-key prefix scans](torture/findings/2026-12-16-outer-view-prefixes.md)
+include text, binary, integer, decimal and date keys. Equivalent spellings
+can lead to different suffixes. Each matching driver row supplies its own
+lookups, including after a key move. The isolation level determines whether
+the initial scan waits for incoming driver rows. Plan-dependent waits on
+small tables, competing indexes and wider join trees remain open.
 
 XA branches use the same private snapshots and conflict validation. Prepared
 branches detach from their sessions, survive WAL recovery, and remain invisible
@@ -1439,6 +1440,8 @@ An enclosing outer join retains unmatched rows when the nested view filters
 its own input.
 For [updates that read a third table](torture/findings/2026-12-16-outer-view-locks.md#one-lookup-per-driver-row),
 the audited primary-key lookups use the values visible after a lock wait.
+A [change to the driving key](torture/findings/2026-12-16-outer-view-prefixes.md#when-the-driving-key-moves)
+can make the same statement wait for a second writer on the optional input.
 
 An UPDATE that targets a single-table updatable view as its
 first joined mutation source rewrites to its base table and waits on the physical

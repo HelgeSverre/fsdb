@@ -521,6 +521,13 @@ can still change one component. Only existing rows are updated, even on
 the nullable side. Join-view `DELETE` and `REPLACE` remain unsupported, as
 do writes to multiple components of the same view in one statement.
 
+When the update selects a [prefix of a composite primary key](../torture/findings/2026-12-16-outer-view-prefixes.md),
+each matching row can supply a different key for the other tables. For
+example, under `utf8mb4_0900_ai_ci`, `tenant = 'CAFE'` can reach both
+`('Café', 10)` and `('cafe', 20)`. A concurrent move from 20 to 30 can
+make the statement wait for a new partner at 30. The exact waits can still
+differ when MySQL chooses a full scan on a small table.
+
 Only direct column projections are assignable; computed columns return 1348.
 A component is insertable only when each selected projection for that
 component is direct, no base column is repeated, and every required base column
