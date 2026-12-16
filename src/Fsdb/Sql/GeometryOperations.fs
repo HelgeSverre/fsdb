@@ -196,64 +196,79 @@ let private andoyerCosine multiplyAdd sin1 cos1 sin2 cos2 cosLongitude =
     |> max -1.0
     |> min 1.0
 
-/// Boost's first-order Andoyer inverse consumes radians. Cross-track Newton
-/// points must stay in radians here; a degree round trip changes edge distances.
-let private geographicInverseDistanceUsing multiplyAdd preserveTinyMeridians referenceSystem first second =
+// The Linux MySQL builds round both products before addition. Near a
+// segment endpoint the last bit of the cosine can decide the projection.
+let private distanceMultiplyAdd =
+    if usesPinnedLinuxGeographicRounding then separateMultiplyAdd else Math.FusedMultiplyAdd
+
+[<Struct>]
+type private DistanceEllipsoid =
+    { Major: float
+      Minor: float
+      Flattening: float }
+
+// Boost derives flattening from the two axes. Reusing the SRS's reciprocal
+// directly can change the position of a near-coincident Newton iterate.
+let private distanceEllipsoid major inverseFlattening =
+    let minor = major * (1.0 - 1.0 / inverseFlattening)
+    { Major = major; Minor = minor; Flattening = (major - minor) / major }
+
+let private geographicEllipsoid referenceSystem =
+    distanceEllipsoid referenceSystem.SemiMajorAxis.Value referenceSystem.InverseFlattening.Value
+
+let private andoyerDistance multiplyAdd preserveTinyMeridians semiMajorAxis flattening first second =
+    let firstLatitude, firstLongitude = first
+    let secondLatitude, secondLongitude = second
+    let longitudeDelta = secondLongitude - firstLongitude
+    // Paired trigonometry preserves Boost's rounding at near-coincident endpoints.
+    let struct (sinFirst, cosFirst) = Math.SinCos firstLatitude
+    let struct (sinSecond, cosSecond) = Math.SinCos secondLatitude
+
+    let cosineDistance = andoyerCosine multiplyAdd sinFirst cosFirst sinSecond cosSecond (cos longitudeDelta)
+
+    let tinyMeridionalDistance =
+        if preserveTinyMeridians && cosineDistance = 1.0 && firstLongitude = secondLongitude && firstLatitude <> secondLatitude then
+            let eccentricitySquared = flattening * (2.0 - flattening)
+            let middleLatitude = (firstLatitude + secondLatitude) / 2.0
+            let scale = 1.0 - eccentricitySquared * sin middleLatitude ** 2.0
+            let meridianRadius = semiMajorAxis * (1.0 - eccentricitySquared) / (scale * sqrt scale)
+            Some(meridianRadius * abs (secondLatitude - firstLatitude))
+        else None
+
+    let angularDistance = acos cosineDistance
+    let sineDistance = sin angularDistance
+    let squaredDifference = (sinFirst - sinSecond) ** 2.0
+    let squaredSum = (sinFirst + sinSecond) ** 2.0
+    let oneMinusCosine = 1.0 - cosineDistance
+    let onePlusCosine = 1.0 + cosineDistance
+
+    let firstCorrection =
+        if abs oneMinusCosine <= machineEpsilon then
+            0.0
+        else
+            (angularDistance + 3.0 * sineDistance) / oneMinusCosine
+
+    let secondCorrection =
+        if abs onePlusCosine <= machineEpsilon then
+            0.0
+        else
+            (angularDistance - 3.0 * sineDistance) / onePlusCosine
+
+    let flatteningCorrection =
+        -flattening / 4.0 * (firstCorrection * squaredDifference + secondCorrection * squaredSum)
+
+    tinyMeridionalDistance
+    |> Option.defaultValue (semiMajorAxis * (angularDistance + flatteningCorrection))
+let private geographicInverseDistanceRadians preserveTinyMeridians referenceSystem first second =
     match referenceSystem.SemiMajorAxis, referenceSystem.InverseFlattening with
-    | Some semiMajorAxis, Some inverseFlattening ->
-        let flattening = 1.0 / inverseFlattening
-        let firstLatitude, firstLongitude = first
-        let secondLatitude, secondLongitude = second
-        let longitudeDelta = secondLongitude - firstLongitude
-        // Paired trigonometry preserves Boost's rounding at near-coincident endpoints.
-        let struct (sinFirst, cosFirst) = Math.SinCos firstLatitude
-        let struct (sinSecond, cosSecond) = Math.SinCos secondLatitude
-
-        let cosineDistance = andoyerCosine multiplyAdd sinFirst cosFirst sinSecond cosSecond (cos longitudeDelta)
-
-        let tinyMeridionalDistance =
-            if preserveTinyMeridians && cosineDistance = 1.0 && firstLongitude = secondLongitude && firstLatitude <> secondLatitude then
-                let eccentricitySquared = flattening * (2.0 - flattening)
-                let middleLatitude = (firstLatitude + secondLatitude) / 2.0
-                let scale = 1.0 - eccentricitySquared * sin middleLatitude ** 2.0
-                let meridianRadius = semiMajorAxis * (1.0 - eccentricitySquared) / (scale * sqrt scale)
-                Some(meridianRadius * abs (secondLatitude - firstLatitude))
-            else None
-
-        let angularDistance = acos cosineDistance
-        let sineDistance = sin angularDistance
-        let squaredDifference = (sinFirst - sinSecond) ** 2.0
-        let squaredSum = (sinFirst + sinSecond) ** 2.0
-        let oneMinusCosine = 1.0 - cosineDistance
-        let onePlusCosine = 1.0 + cosineDistance
-
-        let firstCorrection =
-            if abs oneMinusCosine < 1e-15 then
-                0.0
-            else
-                (angularDistance + 3.0 * sineDistance) / oneMinusCosine
-
-        let secondCorrection =
-            if abs onePlusCosine < 1e-15 then
-                0.0
-            else
-                (angularDistance - 3.0 * sineDistance) / onePlusCosine
-
-        let flatteningCorrection =
-            -flattening / 4.0 * (firstCorrection * squaredDifference + secondCorrection * squaredSum)
-
-        tinyMeridionalDistance
-        |> Option.defaultValue (semiMajorAxis * (angularDistance + flatteningCorrection))
+    | Some major, Some inverseFlattening ->
+        andoyerDistance Math.FusedMultiplyAdd preserveTinyMeridians major (1.0 / inverseFlattening) first second
     | _ -> invalidArg (nameof referenceSystem) "a geographic reference system requires an ellipsoid"
 
-let private geographicInverseDistanceRadians = geographicInverseDistanceUsing Math.FusedMultiplyAdd
 let private geographicPointDistanceRadians = geographicInverseDistanceRadians true
 
-// The pinned Linux point strategy rounds the sine product before adding it.
-// At short distances that last bit can move the cosine to or from 1.
-let private geographicVertexDistanceRadians =
-    if usesPinnedLinuxGeographicRounding then geographicInverseDistanceUsing separateMultiplyAdd true
-    else geographicPointDistanceRadians
+let private distanceInverse ellipsoid =
+    andoyerDistance distanceMultiplyAdd false ellipsoid.Major ellipsoid.Flattening
 
 /// MySQL converts each geographic coordinate with its SRS angular unit before
 /// calling Boost's Andoyer strategy.
@@ -343,211 +358,73 @@ let private geographicSegmentAzimuths flattening (firstLatitude, firstLongitude)
 let private geographicSegmentAzimuth flattening first second =
     geographicSegmentAzimuths flattening first second |> fst
 
-// The cross-track strategy already holds SRS-radian coordinates; keep them
-// through azimuth and direct-point calculation to match MySQL's arithmetic.
-let private geographicPointAlongRadianEndpoints referenceSystem first second distance =
-    match referenceSystem.SemiMajorAxis, referenceSystem.InverseFlattening with
-    | Some semiMajorAxis, Some inverseFlattening ->
-        let flattening = 1.0 / inverseFlattening
-        let firstLatitude, firstLongitude = first
-        let azimuth = geographicSegmentAzimuthsRadians flattening first second |> fst
-        let latitude1, azimuth12, flipped =
-            let latitude = firstLatitude
-            if azimuth > Math.PI / 2.0 then -latitude, Math.PI - azimuth, true
-            elif azimuth < -Math.PI / 2.0 then -latitude, -Math.PI - azimuth, true
-            else latitude, azimuth, false
+let private distanceAzimuths =
+    if usesPinnedLinuxGeographicRounding then
+        geographicSegmentAzimuthsUsing (geographicAzimuthsFromRadiansWith separateMultiplyAdd separateSubtractProduct)
+    else geographicSegmentAzimuthsRadians
 
-        let reducedLatitude = atan ((1.0 - flattening) * tan latitude1)
-        let sinReduced, cosReduced = sin reducedLatitude, cos reducedLatitude
-        let sinAzimuth, cosAzimuth = sin azimuth12, cos azimuth12
-        let m = cosReduced * sinAzimuth
-        let n = cosReduced * cosAzimuth
-        let c1 = flattening * m
-        let c2 = flattening * (1.0 - m * m) / 4.0
-        let divisor = 1.0 - 2.0 * c2 - c1 * m
-        let p = c2 / divisor
-        let sinTheta0 = sin (acos m)
-        let cosSigma1 = if abs sinTheta0 < 1e-15 then 1.0 else max -1.0 (min 1.0 (sinReduced / sinTheta0))
-        let sigma1 = acos cosSigma1
-        let d = distance / (semiMajorAxis * divisor)
-        let u = 2.0 * (sigma1 - d)
-        let cosineD, sineD = cos d, sin d
-        let cosineU, sineU = cos u, sin u
-        let v = cosineU * cosineD - sineU * sineD
-        let deltaSigma = d - 2.0 * p * v * (1.0 - 2.0 * p * cosineU) * sineD
-        let sinDelta, cosDelta = sin deltaSigma, cos deltaSigma
-        let reverseAzimuth = atan2 m (n * cosDelta - sinReduced * sinDelta)
-        let reverseAzimuth =
-            if not flipped then reverseAzimuth
-            elif abs reverseAzimuth < 1e-15 then if azimuth >= 0.0 then Math.PI else -Math.PI
-            elif reverseAzimuth > 0.0 then Math.PI - reverseAzimuth
-            else -Math.PI - reverseAzimuth
+// The Thomas direct step is shared by line interpolation and distance.
+// Interpolation retains its original arithmetic and angular units.
+let private geographicDirectPoint multiplyAdd semiMajorAxis flattening (firstLatitude, firstLongitude) azimuth distance =
+    let latitude1, azimuth12, flipped =
+        let latitude = firstLatitude
+        if azimuth > Math.PI / 2.0 then -latitude, Math.PI - azimuth, true
+        elif azimuth < -Math.PI / 2.0 then -latitude, -Math.PI - azimuth, true
+        else latitude, azimuth, false
 
-        let longitudeDelta =
-            atan2 (sinDelta * sinAzimuth) (cosReduced * cosDelta - sinReduced * sinDelta * cosAzimuth)
-            - c1 * deltaSigma
-        let longitude = firstLongitude + longitudeDelta
-        let longitude =
-            if longitude > Math.PI then longitude - 2.0 * Math.PI
-            elif longitude <= -Math.PI then longitude + 2.0 * Math.PI
-            else longitude
+    let reducedLatitude = atan ((1.0 - flattening) * tan latitude1)
+    let sinReduced, cosReduced = sin reducedLatitude, cos reducedLatitude
+    let sinAzimuth, cosAzimuth = sin azimuth12, cos azimuth12
+    let m = cosReduced * sinAzimuth
+    let n = cosReduced * cosAzimuth
+    let c1 = flattening * m
+    let c2 = flattening * (1.0 - m * m) / 4.0
+    let divisor = multiplyAdd (-c1, m, 1.0 - 2.0 * c2)
+    let p = c2 / divisor
+    let sinTheta0 = sin (acos m)
+    let cosSigma1 = if abs sinTheta0 < 1e-15 then 1.0 else max -1.0 (min 1.0 (sinReduced / sinTheta0))
+    let sigma1 = acos cosSigma1
+    let d = distance / (semiMajorAxis * divisor)
+    let u = 2.0 * (sigma1 - d)
+    let cosineD, sineD = cos d, sin d
+    let cosineU, sineU = cos u, sin u
+    let v = multiplyAdd (cosineU, cosineD, -sineU * sineD)
+    let deltaSigma = d - 2.0 * p * v * multiplyAdd (-2.0 * p, cosineU, 1.0) * sineD
+    let sinDelta, cosDelta = sin deltaSigma, cos deltaSigma
+    let reverseAzimuth = atan2 m (multiplyAdd (n, cosDelta, -sinReduced * sinDelta))
+    let reverseAzimuth =
+        if not flipped then reverseAzimuth
+        elif abs reverseAzimuth < 1e-15 then if azimuth >= 0.0 then Math.PI else -Math.PI
+        elif reverseAzimuth > 0.0 then Math.PI - reverseAzimuth
+        else -Math.PI - reverseAzimuth
 
-        let tangentReducedLatitude =
-            if abs m >= 1e-15 then
-                (sinReduced * cosDelta + n * sinDelta) * sin reverseAzimuth / m
-            else
-                let sigma2 = (2.0 * sigma1 - deltaSigma) - sigma1
-                cos sigma2 / abs (sin sigma2)
-        let latitude = atan (tangentReducedLatitude / (1.0 - flattening))
-        let latitude = if flipped then -latitude else latitude
-        latitude, longitude
-    | _ -> invalidArg (nameof referenceSystem) "a geographic reference system requires an ellipsoid"
+    let longitudeDelta =
+        atan2 (sinDelta * sinAzimuth) (multiplyAdd (cosReduced, cosDelta, -sinReduced * sinDelta * cosAzimuth))
+        - c1 * deltaSigma
+    let longitude = firstLongitude + longitudeDelta
+    let longitude =
+        if longitude > Math.PI then longitude - 2.0 * Math.PI
+        elif longitude <= -Math.PI then longitude + 2.0 * Math.PI
+        else longitude
 
-// Public point-along callers supply degrees but consume a radian result.
-let private geographicPointAlongRadians referenceSystem (firstLatitude, firstLongitude) (secondLatitude, secondLongitude) distance =
-    geographicPointAlongRadianEndpoints referenceSystem
-        (radians firstLatitude, radians firstLongitude)
-        (radians secondLatitude, radians secondLongitude) distance
-
-let internal geographicPointAlong referenceSystem first second distance =
-    let latitude, longitude = geographicPointAlongRadians referenceSystem first second distance
-    latitude * 180.0 / Math.PI, longitude * 180.0 / Math.PI
-
-let private geographicPointsAwayFrom flattening origin toward query =
-    let segmentAzimuth = geographicSegmentAzimuth flattening origin toward
-    let queryAzimuth = geographicSegmentAzimuth flattening origin query
-    cos (queryAzimuth - segmentAzimuth) < 0.0
-
-// MySQL uses Boost's geographic cross-track strategy for point-to-segment
-// distance. Start with a spherical projection, then refine the along-track
-// position using Andoyer inverse quantities and Thomas direct points.
-let private geographicCrossTrackDistance referenceSystem point start endpoint =
-    let major = referenceSystem.SemiMajorAxis.Value
-    let flattening = 1.0 / referenceSystem.InverseFlattening.Value
-    let minor = major * (1.0 - flattening)
-    let radius = (2.0 * major + minor) / 3.0
-    let lat1, lon1 = start
-    let lat2, lon2 = endpoint
-    let lat3, lon3 = point
-    let la1, lo1 = mysqlRadians lat1, mysqlRadians lon1
-    let la2, lo2 = mysqlRadians lat2, mysqlRadians lon2
-    let la3, lo3 = mysqlRadians lat3, mysqlRadians lon3
-    let sphericalDistance firstLat firstLon secondLat secondLon =
-        let h = sin ((secondLat - firstLat) / 2.0) ** 2.0
-                + cos firstLat * cos secondLat * sin ((secondLon - firstLon) / 2.0) ** 2.0
-        2.0 * radius * asin (sqrt (min 1.0 h))
-    let sphericalAzimuth firstLat firstLon secondLat secondLon =
-        let delta = secondLon - firstLon
-        atan2 (sin delta * cos secondLat)
-            (cos firstLat * sin secondLat - sin firstLat * cos secondLat * cos delta)
-    let a12Spherical = sphericalAzimuth la1 lo1 la2 lo2
-    let a13Spherical = sphericalAzimuth la1 lo1 la3 lo3
-    let s13 = sphericalDistance la1 lo1 la3 lo3
-    let s34 = radius * asin (max -1.0 (min 1.0 (sin (s13 / radius) * sin (a13Spherical - a12Spherical))))
-    let fraction = max -1.0 (min 1.0 (cos (s13 / radius) / cos (s34 / radius)))
-    let along = radius * acos fraction
-    let angular = along / radius
-    let projectedLatitude = asin (sin la1 * cos angular + cos la1 * sin angular * cos a12Spherical)
-    let projectedLongitude =
-        lo1 + atan2 (sin a12Spherical * sin angular * cos la1)
-                        (cos angular - sin la1 * sin projectedLatitude)
-    let mutable position = geographicPointDistanceRadians referenceSystem
-                               (la1, lo1) (projectedLatitude, projectedLongitude)
-    let mutable best = Double.PositiveInfinity
-    let mutable previous = -1.0
-    let mutable iteration = 0
-    let mutable keepGoing = true
-    while keepGoing && iteration < 100 do
-        let onLatitude, onLongitude =
-            geographicPointAlongRadianEndpoints referenceSystem (la1, lo1) (la2, lo2) position
-        let distance = geographicPointDistanceRadians referenceSystem
-                           (onLatitude, onLongitude)
-                           (la3, lo3)
-        let forward, reverse = geographicSegmentAzimuthsRadians flattening
-                                    (onLatitude, onLongitude) (la3, lo3)
-        let towardEnd = geographicSegmentAzimuthsRadians flattening
-                            (onLatitude, onLongitude) (la2, lo2) |> fst
-        let angle = forward - towardEnd
-        let sinLat1, cosLat1 = sin onLatitude, cos onLatitude
-        let sinLat2, cosLat2 = sin la3, cos la3
-        let oneMinus = 1.0 - flattening
-        let sinBet1, unnormalizedCosBet1 = oneMinus * sinLat1, cosLat1
-        let sinBet2, unnormalizedCosBet2 = oneMinus * sinLat2, cosLat2
-        let normalize x y =
-            let norm = sqrt (x * x + y * y)
-            x / norm, y / norm
-        let sinBet1, cosBet1 = normalize sinBet1 unnormalizedCosBet1
-        let sinBet2, cosBet2 = normalize sinBet2 unnormalizedCosBet2
-        let sinSig1, cosSig1 = normalize sinBet1 (cos forward * cosBet1)
-        let sinSig2, cosSig2 = normalize sinBet2 (cos reverse * cosBet2)
-        let sinAlp0 = sin forward * cosBet1
-        let cosAlp0Squared = 1.0 - sinAlp0 * sinAlp0
-        let sigma = atan2 (cosSig1 * sinSig2 - sinSig1 * cosSig2)
-                          (cosSig1 * cosSig2 + sinSig1 * sinSig2)
-        let j12 = cosAlp0Squared * flattening
-                  * (sigma - ((2.0 * cosSig2 * sinSig2) - (2.0 * cosSig1 * sinSig1)) / 2.0)
-        let eccentricity = flattening * (2.0 - flattening)
-        let ep2 = eccentricity / (oneMinus * oneMinus)
-        let dn1 = sqrt (1.0 + ep2 * sinBet1 * sinBet1)
-        let dn2 = sqrt (1.0 + ep2 * sinBet2 * sinBet2)
-        // Keep Boost's grouping: the nearly equal terms can cancel to a
-        // sub-metre reduced length near a geodesic endpoint.
-        let reduced =
-            (dn2 * (cosSig1 * sinSig2) - dn1 * (sinSig1 * cosSig2)
-             - cosSig1 * cosSig2 * j12) * minor
-        let scale =
-            let cosSigma = cosSig1 * cosSig2 + sinSig1 * sinSig2
-            let t = ep2 * (cosBet1 - cosBet2) * (cosBet1 + cosBet2) / (dn1 + dn2)
-            cosSigma + (t * sinSig2 - cosSig2 * j12) * sinSig1 / dn1
-        let mutable derivative = if reduced = 0.0 then 0.0 else scale / reduced * sin angle
-        let mutable normalized = angle
-        if normalized < -1.25 * Math.PI then normalized <- normalized + 1.5 * Math.PI
-        elif normalized > 1.25 * Math.PI then
-            derivative <- -derivative
-            normalized <- -normalized + 1.5 * Math.PI
-        elif normalized < 0.0 && normalized > -0.75 * Math.PI then
-            derivative <- -derivative
-            normalized <- -normalized - Math.PI / 2.0
-        else normalized <- normalized - Math.PI / 2.0
-        if distance < best then best <- distance
-        keepGoing <- previous < 0.0 || (distance < previous && normalized <> 0.0 && derivative <> 0.0)
-        if keepGoing && derivative <> 0.0 then position <- position - normalized / derivative
-        previous <- distance
-        iteration <- iteration + 1
-    let endpointDistance =
-        min (geographicPointDistance referenceSystem point start)
-            (geographicPointDistance referenceSystem point endpoint)
-    if Double.IsFinite best then min best endpointDistance else endpointDistance
-
-let private geographicProjectedDistance referenceSystem point start endpoint =
-    // Boost orders endpoints by longitude, then starts same-longitude
-    // meridian segments at the latitude with smaller absolute value.
-    let start, endpoint =
-        let startLatitude, startLongitude = start
-        let endLatitude, endLongitude = endpoint
-        if startLongitude > endLongitude
-           || (startLongitude = endLongitude && abs startLatitude > abs endLatitude) then
-            endpoint, start
-        else start, endpoint
-    let pointDistance = geographicPointDistance referenceSystem
-    let length = pointDistance start endpoint
-    let startDistance = pointDistance point start
-    let endDistance = pointDistance point endpoint
-    let endpointDistance = min startDistance endDistance
-
-    if length = 0.0 || endpointDistance = 0.0 then endpointDistance
-    else
-        let flattening = 1.0 / referenceSystem.InverseFlattening.Value
-        if geographicPointsAwayFrom flattening start endpoint point then startDistance
-        elif geographicPointsAwayFrom flattening endpoint start point then endDistance
+    let tangentReducedLatitude =
+        if abs m >= 1e-15 then
+            multiplyAdd (sinReduced, cosDelta, n * sinDelta) * sin reverseAzimuth / m
         else
-            let _, pointLongitude = point
-            let startLatitude, _ = start
-            let endLatitude, _ = endpoint
-            if startLatitude = 0.0 && endLatitude = 0.0 then
-                pointDistance point (0.0, pointLongitude)
-            else
-                geographicCrossTrackDistance referenceSystem point start endpoint
+            let sigma2 = (2.0 * sigma1 - deltaSigma) - sigma1
+            cos sigma2 / abs (sin sigma2)
+    let latitude = atan (tangentReducedLatitude / (1.0 - flattening))
+    let latitude = if flipped then -latitude else latitude
+    latitude, longitude
+
+let internal geographicPointAlong referenceSystem (firstLatitude, firstLongitude) (secondLatitude, secondLongitude) distance =
+    let first = radians firstLatitude, radians firstLongitude
+    let second = radians secondLatitude, radians secondLongitude
+    let flattening = 1.0 / referenceSystem.InverseFlattening.Value
+    let azimuth = geographicSegmentAzimuthsRadians flattening first second |> fst
+    let latitude, longitude =
+        geographicDirectPoint separateMultiplyAdd referenceSystem.SemiMajorAxis.Value flattening first azimuth distance
+    latitude * 180.0 / Math.PI, longitude * 180.0 / Math.PI
 
 [<RequireQualifiedAccess>]
 type internal GeographicPointLinePosition =
@@ -625,9 +502,9 @@ let private geographicAzimuthSide azimuth baseline =
 let private longitudeDistanceRadians first second = normalizedLongitudeRadians (second - first)
 let private longitudeEqualRadians first second = boostGeoEqual (longitudeDistanceRadians first second) 0.0
 
-let internal geographicVertexDistance referenceSystem firstPoint secondPoint =
-    let (firstLatitude, firstLongitude) as first = geographicPointRadians firstPoint
-    let (secondLatitude, secondLongitude) as second = geographicPointRadians secondPoint
+let private vertexDistanceRadians ellipsoid first second =
+    let firstLatitude, firstLongitude = first
+    let secondLatitude, secondLongitude = second
 
     if equalGeographicCoordinates first second then
         0.0
@@ -638,21 +515,165 @@ let internal geographicVertexDistance referenceSystem firstPoint secondPoint =
         let sameMeridian =
             boostGeoEqual longitudeDelta 0.0 || (boostGeoEqual south (-pole) && boostGeoEqual north pole)
 
-        match referenceSystem.SemiMajorAxis, referenceSystem.InverseFlattening with
-        | Some semiMajorAxis, Some inverseFlattening when sameMeridian || boostGeoEqual (abs longitudeDelta) Math.PI ->
-            // Boost's geographic point strategy uses a first-order meridian
-            // arc here. The cross-track solver uses the Andoyer inverse.
-            let flattening = 1.0 / inverseFlattening
-            let thirdFlattening = flattening / (2.0 - flattening)
-            let scale = semiMajorAxis / (1.0 + thirdFlattening)
-            let arc latitude = scale * (latitude - 1.5 * thirdFlattening * sin (2.0 * latitude))
-
+        if sameMeridian || boostGeoEqual (abs longitudeDelta) Math.PI then
+            // The point strategy uses a first-order arc along a meridian.
+            let n = ellipsoid.Flattening / (2.0 - ellipsoid.Flattening)
+            let scale = ellipsoid.Major / (1.0 + n)
+            let arc latitude = scale * distanceMultiplyAdd (-1.5 * n, sin (2.0 * latitude), latitude)
             if sameMeridian then
                 arc north - arc south
             else
                 let poleArc = if south + north < 0.0 then -(arc pole) else arc pole
                 abs (2.0 * poleArc - arc south - arc north)
-        | _ -> geographicVertexDistanceRadians referenceSystem first second
+        else
+            distanceInverse ellipsoid first second
+
+let internal geographicVertexDistance referenceSystem first second =
+    vertexDistanceRadians (geographicEllipsoid referenceSystem)
+        (geographicPointRadians first) (geographicPointRadians second)
+
+// Boost projects onto a bounded great-circle segment before refining on
+// the ellipsoid. Keep the haversines until the final angle conversion.
+let private sphericalProjection radius (lat1, lon1) (lat2, lon2) (lat3, lon3) =
+    let haversine lat lon otherLat otherLon =
+        distanceMultiplyAdd (cos lat * cos otherLat, sin ((otherLon - lon) / 2.0) ** 2.0,
+                             sin ((otherLat - lat) / 2.0) ** 2.0)
+    let bearing lat lon otherLat otherLon =
+        let delta = otherLon - lon
+        atan2 (sin delta * cos otherLat)
+            (distanceMultiplyAdd (cos lat, sin otherLat, -sin lat * cos otherLat * cos delta))
+
+    let forward = bearing lat1 lon1 lat2 lon2
+    let delta = lon2 - lon1
+    let reverse =
+        atan2 (sin delta * cos lat1) (sin lat2 * cos lat1 * cos delta - cos lat2 * sin lat1) - Math.PI
+    let fromStart = bearing lat1 lon1 lat3 lon3 - forward
+    let fromEnd = bearing lat2 lon2 lat3 lon3 - reverse
+    let toPoint = haversine lat1 lon1 lat3 lon3
+    let crossTrack =
+        if cos fromStart > 0.0 && cos fromEnd > 0.0 then
+            let sine = sin fromStart
+            let projected = toPoint * sine
+            let d = projected * (sine - projected)
+            d / (0.5 + sqrt (max 0.0 (0.25 - d)))
+        else
+            min toPoint (haversine lat2 lon2 lat3 lon3)
+
+    let distance h = 2.0 * radius * asin (sqrt (min 1.0 h))
+    let fraction = cos (distance toPoint / radius) / cos (distance crossTrack / radius)
+    let along = radius * acos (max -1.0 (min 1.0 fraction))
+    let sinAzimuth, cosAzimuth = sin forward, cos forward
+    let sinLat, cosLat = sin lat1, cos lat1
+    let norm = sqrt (distanceMultiplyAdd (cosAzimuth, cosAzimuth, sinAzimuth * sinAzimuth * sinLat * sinLat))
+    let equatorialAzimuth = atan2 (sinAzimuth * cosLat) norm
+    let sigma1 = atan2 sinLat (cosAzimuth * cosLat)
+    let sigma2 = sigma1 + along / radius
+    let s, c = sin equatorialAzimuth, cos equatorialAzimuth
+    let norm2 = sqrt (distanceMultiplyAdd (c * c * cos sigma2, cos sigma2, s * s))
+    let latitude = atan2 (c * sin sigma2) norm2
+    let longitude sigma = atan2 (s * sin sigma) (cos sigma)
+    latitude, lon1 + longitude sigma2 - longitude sigma1
+
+let private crossTrackCorrection ellipsoid onLatitude pointLatitude forward reverse angle =
+    let flattening = ellipsoid.Flattening
+    let minor = ellipsoid.Minor
+    let sinLat1, cosLat1 = sin onLatitude, cos onLatitude
+    let sinLat2, cosLat2 = sin pointLatitude, cos pointLatitude
+    let oneMinus = 1.0 - flattening
+    let sinBet1, unnormalizedCosBet1 = oneMinus * sinLat1, cosLat1
+    let sinBet2, unnormalizedCosBet2 = oneMinus * sinLat2, cosLat2
+    let normalize x y =
+        let norm = sqrt (x * x + y * y)
+        x / norm, y / norm
+    let sinBet1, cosBet1 = normalize sinBet1 unnormalizedCosBet1
+    let sinBet2, cosBet2 = normalize sinBet2 unnormalizedCosBet2
+    let sinSig1, cosSig1 = normalize sinBet1 (cos forward * cosBet1)
+    let sinSig2, cosSig2 = normalize sinBet2 (cos reverse * cosBet2)
+    let sinAlp0 = sin forward * cosBet1
+    let cosAlp0Squared = 1.0 - sinAlp0 * sinAlp0
+    let sigma = atan2 (cosSig1 * sinSig2 - sinSig1 * cosSig2)
+                      (cosSig1 * cosSig2 + sinSig1 * sinSig2)
+    let j12 = cosAlp0Squared * flattening
+              * (sigma - ((2.0 * cosSig2 * sinSig2) - (2.0 * cosSig1 * sinSig1)) / 2.0)
+    let eccentricity = flattening * (2.0 - flattening)
+    let ep2 = eccentricity / (oneMinus * oneMinus)
+    let dn1 = sqrt (1.0 + ep2 * sinBet1 * sinBet1)
+    let dn2 = sqrt (1.0 + ep2 * sinBet2 * sinBet2)
+    // Keep Boost's grouping: the nearly equal terms can cancel to a
+    // sub-metre reduced length near a geodesic endpoint.
+    let reduced =
+        (dn2 * (cosSig1 * sinSig2) - dn1 * (sinSig1 * cosSig2)
+         - cosSig1 * cosSig2 * j12) * minor
+    let scale =
+        let cosSigma = cosSig1 * cosSig2 + sinSig1 * sinSig2
+        let t = ep2 * (cosBet1 - cosBet2) * (cosBet1 + cosBet2) / (dn1 + dn2)
+        cosSigma + (t * sinSig2 - cosSig2 * j12) * sinSig1 / dn1
+    let mutable derivative = if reduced = 0.0 then 0.0 else scale / reduced * sin angle
+    let mutable normalized = angle
+    if normalized < -1.25 * Math.PI then normalized <- normalized + 1.5 * Math.PI
+    elif normalized > 1.25 * Math.PI then
+        derivative <- -derivative
+        normalized <- -normalized + 1.5 * Math.PI
+    elif normalized < 0.0 && normalized > -0.75 * Math.PI then
+        derivative <- -derivative
+        normalized <- -normalized - Math.PI / 2.0
+    else normalized <- normalized - Math.PI / 2.0
+    if derivative = 0.0 || normalized = 0.0 then None
+    else Some(normalized / derivative)
+
+// The seed uses point distance, including the meridian arc. Each Newton
+// trial uses the Andoyer inverse without converting back to degrees.
+let private geographicCrossTrackDistance ellipsoid point start endpoint forward =
+    let radius = (2.0 * ellipsoid.Major + ellipsoid.Minor) / 3.0
+    let projected = sphericalProjection radius start endpoint point
+    let seed = vertexDistanceRadians ellipsoid start projected
+    let azimuths = distanceAzimuths ellipsoid.Flattening
+    let direct = geographicDirectPoint distanceMultiplyAdd ellipsoid.Major ellipsoid.Flattening start forward
+    let rec refine remaining previous position =
+        let candidate = direct position
+        let distance = distanceInverse ellipsoid candidate point
+        if distance >= previous then previous
+        elif distance = 0.0 || remaining = 0 then distance
+        else
+            let towardPoint, reverse = azimuths candidate point
+            let towardEnd = azimuths candidate endpoint |> fst
+            let angle = towardPoint - towardEnd
+            match crossTrackCorrection ellipsoid (fst candidate) (fst point) towardPoint reverse angle with
+            | Some step when Double.IsFinite step -> refine (remaining - 1) distance (position - step)
+            | _ -> distance
+    refine 100 Double.PositiveInfinity seed
+
+let private geographicProjectedDistance ellipsoid point start endpoint =
+    // Boost orders endpoints by longitude, then starts same-longitude
+    // meridian segments at the latitude with smaller absolute value.
+    let start, endpoint =
+        let startLatitude, startLongitude = start
+        let endLatitude, endLongitude = endpoint
+        if startLongitude > endLongitude
+           || (startLongitude = endLongitude && abs startLatitude > abs endLatitude) then
+            endpoint, start
+        else start, endpoint
+    let latitude, longitude = point
+    let startLatitude, startLongitude = start
+    let endLatitude, endLongitude = endpoint
+    let vertexDistance = vertexDistanceRadians ellipsoid point
+    let inverse = distanceInverse ellipsoid
+    let azimuths = distanceAzimuths ellipsoid.Flattening
+
+    if startLatitude = 0.0 && endLatitude = 0.0 && not (boostGeoEqual (endLongitude - startLongitude) Math.PI) then
+        vertexDistance (0.0, max startLongitude (min endLongitude longitude))
+    elif inverse start endpoint = 0.0 then vertexDistance start
+    else
+        let forward, reverse = azimuths start endpoint
+        let fromStart = (azimuths start point |> fst) - forward
+        let fromEnd = (azimuths endpoint point |> fst) - reverse + Math.PI
+        // The sign of the projected distance selects the closest endpoint.
+        // A rounded zero still proceeds to refinement for an interior point.
+        if startLongitude = endLongitude && boostGeoEqual fromStart 0.0
+           && min startLatitude endLatitude <= latitude && latitude <= max startLatitude endLatitude then 0.0
+        elif cos fromStart * inverse start point < 0.0 then vertexDistance start
+        elif cos fromEnd * inverse endpoint point < 0.0 then vertexDistance endpoint
+        else geographicCrossTrackDistance ellipsoid point start endpoint forward
 
 let private geographicPointSegmentDistance referenceSystem point start endpoint =
     let latitude, longitude = point
@@ -666,7 +687,9 @@ let private geographicPointSegmentDistance referenceSystem point start endpoint 
     // distance. Resolve exact incidence before projecting onto the geodesic.
     if point = start || point = endpoint || onMeridian then 0.0
     elif start = endpoint then geographicVertexDistance referenceSystem point start
-    else geographicProjectedDistance referenceSystem point start endpoint
+    else
+        geographicProjectedDistance (geographicEllipsoid referenceSystem) (geographicPointRadians point)
+            (geographicPointRadians start) (geographicPointRadians endpoint)
 
 let internal geographicPointLineDistance referenceSystem point lines =
     lines
