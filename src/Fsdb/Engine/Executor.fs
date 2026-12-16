@@ -41119,11 +41119,15 @@ let private outerViewBounds columns columnTypes equalities conditions =
     let predicates = conditions |> List.filter (isJoinPredicateWith (acceptsLockLiteral columnTypes))
     consistentLockBounds columns columnTypes edges predicates
 
+type internal JoinedViewPrefix =
+    | PrimaryPrefix of Value list
+    | SecondaryPrefix of Storage.SecondaryLockIndex * Value list
+
 type private ViewKeyProbe =
     { Reference: TableRef
       Table: Table
       Points: Value list list
-      ScanPrefixes: Value list list }
+      ScanPrefixes: JoinedViewPrefix list }
 
     member probe.TryClaims store =
         probe.Points
@@ -41133,9 +41137,10 @@ type private ViewKeyProbe =
             { RowIds = claims |> List.collect _.RowIds
               Keys = claims |> List.collect _.Keys })
 
-type private ViewPrimary =
+type private ViewLookupKey =
     { Projection: PhysicalProjection
-      Parts: ((string * string) * ColumnDef) list }
+      Parts: ((string * string) * ColumnDef) list
+      Secondary: Storage.SecondaryLockIndex option }
 
     member key.Bind values = List.map2 (fun (name, _) value -> name, value) key.Parts values
 
@@ -41150,27 +41155,30 @@ type private OuterViewKeys =
       Partner: ViewKeyProbe
       DriverPredicates: Lazy<Expr list list> }
 
-let private tryViewPrimary store registry dbName input =
-    lockProjection store registry dbName input
-    |> Option.bind (fun projection ->
-        let source = projection.PhysicalTableRef
-        let keys = Storage.primaryKeyColumns projection.PhysicalTable
-        let projectedKey alias key =
+let private viewLookupKeys store registry dbName input =
+    match FromItem.tryQualifier input, lockProjection store registry dbName input with
+    | Some alias, Some projection
+        when projection.PhysicalTableRef.IndexHints.IsEmpty && projection.PhysicalTableRef.Partitions.IsEmpty ->
+        let table = projection.PhysicalTable
+        let part key =
             projection.OutputColumns
             |> List.choose (fun column ->
                 tryPhysicalProjectionColumn projection column.Name
                 |> Option.filter (fun stored -> equalsIgnoreCase stored.Name key && Storage.supportsPrimaryLockKey stored.Type)
                 |> Option.map (fun stored -> mutationColumnKey (alias, column.Name), stored))
             |> List.tryExactlyOne
-        match FromItem.tryQualifier input with
-        | Some alias when not keys.IsEmpty && source.IndexHints.IsEmpty && source.Partitions.IsEmpty ->
-            keys
-            |> List.map (projectedKey alias)
-            |> tryAllSome
-            |> Option.map (fun parts -> { Projection = projection; Parts = parts })
-        | _ -> None)
+        let lookup secondary names =
+            names |> List.map part |> tryAllSome
+            |> Option.filter (not << List.isEmpty)
+            |> Option.map (fun parts -> { Projection = projection; Parts = parts; Secondary = secondary })
 
-let private viewKeyEdges (join: Join) (left: ViewPrimary) (right: ViewPrimary) conditions =
+        [ yield! lookup None (Storage.primaryKeyColumns table) |> Option.toList
+          for index in Storage.joinedSecondaryIndexes table do
+              let names = index.KeyTerms |> List.map _.OrderedColumnName
+              yield! lookup (Some index) names |> Option.toList ]
+    | _ -> []
+
+let private viewKeyEdges (join: Join) (left: ViewLookupKey) (right: ViewLookupKey) conditions =
     let explicit =
         conditions |> qualifiedColumnEqualities
         |> List.map (fun (a, b) -> mutationColumnKey a, mutationColumnKey b)
@@ -41187,9 +41195,16 @@ let private viewKeyEdges (join: Join) (left: ViewPrimary) (right: ViewPrimary) c
 let private boundViewPrefix parts =
     parts |> List.takeWhile Option.isSome |> List.choose id
 
-let private tryViewKeyScan store (key: ViewPrimary) prefix =
-    if key.Projection.Steps.IsEmpty then Storage.tryPrimaryPrefixKeys store key.Projection.PhysicalTable prefix
-    else None
+let private tryViewKeyScan store (key: ViewLookupKey) prefix =
+    let table = key.Projection.PhysicalTable
+    match key.Secondary with
+    | Some index ->
+        Storage.trySecondaryPrefixKeys store table index prefix
+        |> Option.map (fun keys -> SecondaryPrefix(index, prefix), keys)
+    | None when key.Projection.Steps.IsEmpty ->
+        Storage.tryPrimaryPrefixKeys store table prefix
+        |> Option.map (fun (canonical, keys) -> PrimaryPrefix canonical, keys)
+    | None -> None
 
 let private uniqueViewKeyPart matches bindings =
     bindings
@@ -41197,7 +41212,7 @@ let private uniqueViewKeyPart matches bindings =
     |> List.distinct
     |> List.tryExactlyOne
 
-let private tryViewDriver store (view: UpdatableView) (left: ViewPrimary) mandatory required =
+let private tryViewDriver store (view: UpdatableView) (left: ViewLookupKey) mandatory required =
     // Only a non-NULL equality required by the outer query can bind the
     // preserved input from its optional partner. ON alone cannot do so.
     let part (key, _) =
@@ -41215,7 +41230,7 @@ let private tryViewDriver store (view: UpdatableView) (left: ViewPrimary) mandat
         |> Option.map (fun (prefix, rows) -> left.Probe (List.filter matches rows) [ prefix ])
     | _ -> None
 
-let private tryViewPartner store (join: Join) (left: ViewPrimary) (right: ViewPrimary) (driver: ViewKeyProbe) =
+let private tryViewPartner store (join: Join) (left: ViewLookupKey) (right: ViewLookupKey) (driver: ViewKeyProbe) =
     let types = right.Parts |> List.map (fun (key, column) -> key, column.Type) |> Map.ofList
     let bindAlternative terms =
         let edges = viewKeyEdges join left right terms
@@ -41241,7 +41256,9 @@ let private tryViewPartner store (join: Join) (left: ViewPrimary) (right: ViewPr
             for bind in alternatives do yield boundViewPrefix (bind bindings) ]
         |> List.distinct
 
-    let points, prefixes = List.partition (sameLength right.Parts) keys
+    // A complete secondary key can still name several clustered records.
+    let primaryPoint key = right.Secondary.IsNone && sameLength right.Parts key
+    let points, prefixes = List.partition primaryPoint keys
     match prefixes with
     | [] -> Some(right.Probe points [])
     | _ when List.exists List.isEmpty prefixes -> None
@@ -41255,7 +41272,7 @@ let private tryViewPartner store (join: Join) (left: ViewPrimary) (right: ViewPr
             right.Probe (List.distinct (points @ rows)) (scans |> List.map fst |> List.distinct))
 
 let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
-    let resolve join (left: ViewPrimary) right =
+    let resolve join (left: ViewLookupKey) right =
         let exposed =
             view.Expressions
             |> Map.toList
@@ -41283,12 +41300,13 @@ let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifi
 
     match singleOuterViewJoin view with
     | Some(driver, partner, join) when not bounds.Value.IsEmpty ->
-        let primary = tryViewPrimary store registry dbName
-        match primary driver, primary partner with
-        | Some source, Some target
-            when physicalTableKey dbName source.Projection.PhysicalTableRef <> physicalTableKey dbName target.Projection.PhysicalTableRef ->
-            resolve join source target
-        | _ -> None
+        match viewLookupKeys store registry dbName driver |> List.tryFind (fun key -> key.Secondary.IsNone) with
+        | None -> None
+        | Some source ->
+            viewLookupKeys store registry dbName partner
+            |> List.filter (fun target ->
+                physicalTableKey dbName source.Projection.PhysicalTableRef <> physicalTableKey dbName target.Projection.PhysicalTableRef)
+            |> List.tryPick (resolve join source)
     | _ -> None
 
 let private transactionWriteTargetsIn
@@ -42514,9 +42532,9 @@ type internal DrivingWritePoint =
       DriverTarget: WriteLockTargets }
 
 type internal JoinedViewScan =
-    | DriverPrefix of Value list
+    | DriverPrefix of JoinedViewPrefix
     | VisibleDriverRows of RowId list
-    | PartnerPrefix of Value list
+    | PartnerPrefix of JoinedViewPrefix
 
 type internal WriteReadDependencies =
     { RetainedRows: RowId list

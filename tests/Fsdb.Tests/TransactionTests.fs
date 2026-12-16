@@ -280,6 +280,17 @@ let private outerViewWaits =
 
     let composite = compositeWith "INT"
 
+    let uniquePartner () =
+        [ "CREATE TABLE a(tenant INT,id INT,x INT,PRIMARY KEY(tenant,id))"
+          "CREATE TABLE b(pk INT PRIMARY KEY,tenant INT NOT NULL,id INT NOT NULL,y INT,UNIQUE KEY partner(id,tenant))"
+          "CREATE TABLE steps(tenant INT,id INT,delta INT,PRIMARY KEY(tenant,id))"
+          "INSERT INTO a VALUES(1,10,10),(1,20,20),(2,10,30),(3,10,50)"
+          "INSERT INTO b VALUES(11,1,10,100),(12,1,20,200),(21,2,10,300),(22,2,20,400),(41,4,10,600)"
+          "INSERT INTO steps VALUES(1,10,1),(1,20,2),(2,10,3),(3,10,5),(4,10,6)"
+          "CREATE VIEW pairs AS SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON a.tenant=b.tenant AND a.id=b.id" ]
+        |> TestSupport.Sql.sessionWith
+        |> _.Store
+
     let updatePair column predicate =
         let amount = if column = "x" then "v.x+COALESCE(v.y,10)" else "v.y+COALESCE(v.x,10)"
         $"UPDATE pairs v JOIN steps s ON v.tenant=s.tenant AND s.id=v.id SET v.{column}={amount}+s.delta WHERE {predicate}"
@@ -295,6 +306,15 @@ let private outerViewWaits =
             [ [ Some(string expected) ] ] "the update observes the committed value after a wait"
 
     testList "outer view waits" [
+        testCase "a pending insert at the partner's unique secondary key supplies the joined value" <| fun _ ->
+            let sql = updatePair "x" "v.tenant=3 AND v.id=10"
+            let store, waited, result =
+                runContended (uniquePartner ()) "REPEATABLE READ" ("INSERT INTO b VALUES(31,3,10,77)", 1UL) "COMMIT" sql
+            Expect.equal result (Affected 1UL) sql
+            Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE tenant=3 AND id=10")
+                [ [ Some "132" ] ] "read 77 from the committed partner"
+            Expect.isTrue waited "wait for the pending (id,tenant) key"
+
         testCase "both components use the full primary key in physical index order" <| fun _ ->
             for definition in
                 [ "SELECT tenant,id,x,y FROM a LEFT JOIN b USING(tenant,id)"

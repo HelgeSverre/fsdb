@@ -3163,8 +3163,14 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                         match tableAt database name current with
                         | Some table ->
                             scanWithRefresh current (fun refreshScan ->
-                                Storage.lockJoinedPrimaryPrefix timeout session.Store refreshScan strength database table protectGaps prefix
-                                |> ignore)
+                                match prefix with
+                                | PrimaryPrefix values ->
+                                    Storage.lockJoinedPrimaryPrefix timeout session.Store refreshScan strength database table protectGaps values
+                                    |> ignore
+                                | SecondaryPrefix(index, values) ->
+                                    Storage.tryLockOrderedSecondaryRead timeout current.Snapshot session.Store refreshScan database name
+                                        index.IndexName index.KeyTerms values None None strength WaitForLocks (not protectGaps) 0 None
+                                    |> ignore)
                         | None -> current
 
                 let lockAndReplan current scans =

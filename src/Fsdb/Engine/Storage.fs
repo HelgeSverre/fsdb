@@ -9115,6 +9115,32 @@ let internal orderedSecondaryLockKeys (table: Table) =
                 |> List.map (fun (index, direction) -> table.Columns.[index].Name, direction)
             effective.Name, parts)
 
+type internal SecondaryLockIndex =
+    { IndexName: string
+      KeyTerms: OrderedKeyTerm list
+      PrimaryIndices: int list }
+
+/// Joined writes bind the declared parts. The locking cursor supplies the
+/// implicit primary suffix that orders records with the same secondary key.
+let internal joinedSecondaryIndexes (table: Table) =
+    match orderedSecondaryLockGroups table with
+    | None -> []
+    | Some(primary, groups) ->
+        groups |> List.map (fun (declared, _) ->
+            let terms =
+                List.map2 (fun index direction ->
+                    { OrderedColumnName = table.Columns.[index].Name
+                      OrderedTransform = None
+                      OrderedDirection = direction }) declared.Indices declared.Directions
+            { IndexName = declared.Name; KeyTerms = terms; PrimaryIndices = primary })
+
+let internal trySecondaryPrefixKeys store table (index: SecondaryLockIndex) prefix =
+    tryOrderedIndexSliceWithPrefix ((=) index.IndexName) store (Some table) index.KeyTerms prefix None None
+    |> Option.map (fun slice ->
+        (orderedLookup slice).OrderedRows
+        |> Seq.map (fun row -> index.PrimaryIndices |> List.map (fun column -> row.[column]))
+        |> List.ofSeq)
+
 let internal tryLockOrderedSecondaryRead
     timeout (store: Store) (live: Store) refresh database tableName indexName terms prefixValues lower upper strength wait releaseOffset offset limit =
     let keyPart = function
