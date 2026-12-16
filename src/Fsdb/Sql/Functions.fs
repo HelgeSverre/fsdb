@@ -7248,12 +7248,12 @@ let private geometryPredicateFn functionName predicate =
 
     let pointMembers = (|PointMembers|_|)
 
-    let pointLineShapes first second =
-        match pointMembers first, linework second with
-        | Some members, Some lines -> Some(false, members, lines)
+    let shapePair left right first second =
+        match left first, right second with
+        | Some a, Some b -> Some(false, a, b)
         | _ ->
-            match linework first, pointMembers second with
-            | Some lines, Some members -> Some(true, members, lines)
+            match right first, left second with
+            | Some b, Some a -> Some(true, a, b)
             | _ -> None
 
     let pointPredicate shapeFirst positions =
@@ -7296,22 +7296,6 @@ let private geometryPredicateFn functionName predicate =
             requirePlanar functionName first |> ignore
             predicate first second
 
-    let pointPolygonShapes first second =
-        match pointMembers first, polygons second with
-        | Some members, Some areas -> Some(false, members, areas)
-        | _ ->
-            match polygons first, pointMembers second with
-            | Some areas, Some members -> Some(true, members, areas)
-            | _ -> None
-
-    let linePolygonShapes first second =
-        match linework first, polygons second with
-        | Some lines, Some areas -> Some(false, lines, areas)
-        | _ ->
-            match polygons first, linework second with
-            | Some areas, Some lines -> Some(true, lines, areas)
-            | _ -> None
-
     declareArity (functionName.ToLowerInvariant()) 2 2 <| function
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
@@ -7320,6 +7304,10 @@ let private geometryPredicateFn functionName predicate =
             requireSameSrid functionName (spatialOperationArgument functionName firstValue) (spatialOperationArgument functionName secondValue)
 
         let referenceSystem = spatialReferenceSystem functionName first.Srid
+        let first, second =
+            if referenceSystem.SemiMajorAxis.IsSome then
+                normalizeGeographicPointCollection first, normalizeGeographicPointCollection second
+            else first, second
         let result =
             match referenceSystem.SemiMajorAxis, first.Shape, second.Shape with
             | None, _, _ -> predicate first second
@@ -7349,13 +7337,13 @@ let private geometryPredicateFn functionName predicate =
                     | _ -> false
                 if undefinedDimensions then None
                 else
-                    match pointPolygonShapes first.Shape second.Shape with
+                    match shapePair pointMembers polygons first.Shape second.Shape with
                     | Some(polygonFirst, points, polygons) ->
                         points
                         |> List.map (fun point -> geographicPointPolygonPosition referenceSystem point polygons)
                         |> pointPredicate polygonFirst
                     | None ->
-                        match pointLineShapes first.Shape second.Shape with
+                        match shapePair pointMembers linework first.Shape second.Shape with
                         | Some(lineFirst, points, lines) ->
                             points
                             |> List.map (fun point -> geographicPointLinePosition referenceSystem point lines)
@@ -7373,7 +7361,7 @@ let private geometryPredicateFn functionName predicate =
                                 | "ST_CONTAINS" -> Some topology.FirstContainsSecond
                                 | _ -> Some topology.SecondContainsFirst
                             | _ ->
-                                match functionName, linePolygonShapes first.Shape second.Shape with
+                                match functionName, shapePair linework polygons first.Shape second.Shape with
                                 | ("ST_CROSSES" | "ST_TOUCHES" | "ST_CONTAINS" | "ST_WITHIN" | "ST_EQUALS"), Some(polygonFirst, lines, areas) ->
                                     let topology = geographicLinePolygonTopology referenceSystem lines areas
                                     match functionName with

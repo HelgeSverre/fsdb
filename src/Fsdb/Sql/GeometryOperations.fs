@@ -4766,6 +4766,17 @@ let rec internal tryPointTree = function
         |> Option.map List.concat
     | shape -> geographicPointMembers shape
 
+// A point-only collection keeps the first representative of each group
+// of near-equal points. A literal multipoint preserves its input order.
+let internal normalizeGeographicPointCollection (geometry: Geometry) =
+    match geometry.Shape with
+    | GGeometryCollection _ ->
+        match tryPointTree geometry.Shape with
+        | Some [] -> { geometry with Shape = GEmpty }
+        | Some points -> { geometry with Shape = GMultiPoint(distinctGeographicPoints points) }
+        | None -> geometry
+    | _ -> geometry
+
 let private cleanGeographicPointTree shape =
     let rec removeDuplicates = function
         | GMultiPoint points -> GMultiPoint(distinctGeographicPoints points)

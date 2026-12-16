@@ -19867,6 +19867,38 @@ let tests =
                         Expect.equal (TestSupport.Sql.rows store sql)
                             [ List.map Some [ within; within; touches; touches; "1"; "0" ] ] shape
 
+                testCase "geographic predicates read points in nested collections and skip empty members"
+                <| fun _ ->
+                    let store = newStore ()
+                    let check members other expected =
+                        let sql =
+                            "SELECT ST_Intersects(q,g),ST_Touches(q,g),ST_Within(q,g),ST_Contains(g,q)," +
+                            "ST_Crosses(q,g),ST_Overlaps(q,g),ST_Equals(q,g) " +
+                            $"FROM (SELECT ST_GeomFromText('GEOMETRYCOLLECTION({members})',4326) q," +
+                            $"ST_GeomFromText('{other}',4326) g) s"
+                        Expect.equal (TestSupport.Sql.rows store sql) [ expected ] members
+                    let yes, no = Some "1", Some "0"
+                    let crossing = [ yes; no; no; no; yes; None; no ]
+                    check "POINT(0 2)" equatorialHole [ yes; yes; no; no; no; None; no ]
+                    check "GEOMETRYCOLLECTION(MULTIPOINT((0 2),(-1 2),(0.25 2)))" equatorialHole crossing
+                    check "GEOMETRYCOLLECTION EMPTY,POINT(0.25 2),POINT(-1 2),POINT(0 1)" "LINESTRING(0 0,0 4)" crossing
+                    check "POINT(0 2),POINT(0 2)" "POINT(0 2)" [ yes; None; yes; yes; None; no; yes ]
+                    check "GEOMETRYCOLLECTION EMPTY" equatorialHole [ None; None; None; None; None; None; no ]
+
+                testCase "geographic point collections keep the first representative of near-equal members"
+                <| fun _ ->
+                    let store = newStore ()
+                    let a, b, c = "0 2", "0 2.00000000000001", "0 2.00000000000002"
+                    let check shape expected =
+                        let sql =
+                            "SELECT ST_Equals(q,p),ST_Within(q,p),ST_Contains(p,q),ST_Intersects(q,p) " +
+                            $"FROM (SELECT ST_GeomFromText('{shape}',4326) q, ST_GeomFromText('POINT({a})',4326) p) s"
+                        Expect.equal (TestSupport.Sql.rows store sql)
+                            [ List.map Some [ expected; expected; expected; "1" ] ] shape
+                    check $"GEOMETRYCOLLECTION(POINT({b}),MULTIPOINT(({a}),({c})))" "1"
+                    check $"GEOMETRYCOLLECTION(POINT({a}),POINT({b}),POINT({c}))" "0"
+                    check $"MULTIPOINT(({b}),({a}),({c}))" "0"
+
                 testCase "a geographic line ending on an equatorial hole edge touches in both directions"
                 <| fun _ ->
                     let store = newStore ()
