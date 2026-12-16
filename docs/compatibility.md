@@ -198,10 +198,19 @@ No single lane is treated as proof of complete MySQL compatibility.
 REPEATABLE READ retains the first committed read view and overlays the
 transaction's own writes after a write refresh. READ COMMITTED refreshes
 each statement. In an open SERIALIZABLE transaction, ordinary table reads
-use shared locking in the covered paths.
+use shared locking in the covered paths. A writer can commit alongside
+disjoint changes when it retains locks for every read. This includes
+supported primary-key reads, point writes and some joined-view updates.
+If any read lacks that protection, Fsdb validates the whole snapshot.
+An aggregate, subquery or trigger can then lead to error 1205 at commit
+even when MySQL would block the competing statement. See
+[SERIALIZABLE commit behavior](../torture/findings/2026-12-16-serializable-commits.md).
 
 Audited primary-key seeks, ranges, and clustered scans coordinate row locks
-with insertion gaps. The covered `NOWAIT` and `SKIP LOCKED` paths account for
+with insertion gaps. An ordered range without `LIMIT` can lock a neighboring
+record when a reverse scan runs past the last match. Rolling back to a
+savepoint retains read gaps if the engine was already active at that
+savepoint. The covered `NOWAIT` and `SKIP LOCKED` paths account for
 pending inserts. READ COMMITTED generally leaves unrelated insertions free.
 An unrelated secondary index can coexist with a primary cursor when the
 secondary cannot cover the projection or supply a bound. Selected ordered
@@ -556,8 +565,9 @@ A [secondary index lookup](../torture/findings/2026-12-16-outer-view-secondary.m
 can wait for an insert before the matching row is visible. After the wait,
 the joined update uses the current lookup values and writes each matching
 primary key once. This path covers whole-column integer and decimal indexes
-with a supported numeric primary key. At SERIALIZABLE, an unrelated commit
-can still cause error 1205 when the first transaction tries to commit.
+with a supported numeric primary key. At SERIALIZABLE, Fsdb checks the
+final lookups after a wait. The [audited disjoint writes](../torture/findings/2026-12-16-serializable-commits.md#joined-view-updates)
+can commit in either order when every input remains protected.
 
 Only direct column projections are assignable. Computed columns return 1348.
 A component is insertable only when each selected projection for that

@@ -82,7 +82,10 @@ graph directly.
 
 ## Remaining SERIALIZABLE conflicts
 
-The 29 remaining differences all involve commit validation. In a separate
+[Follow-up at `4257d7e5`](2026-12-16-serializable-commits.md) resolves the
+29 commit differences described here for the tested schedules.
+
+At `a75c9f36` all remaining differences involved commit validation. In a separate
 run of all 96 SERIALIZABLE schedules, B finished or timed out before A was
 allowed to commit or roll back. MySQL and both fsdb modes timed out on
 the same 48 statements in B. Only fsdb rejected commits in A.
@@ -92,8 +95,8 @@ In A, run `BEGIN` and `UPDATE b SET y=y+7 WHERE pk=12`. In B, run the
 joined update above with `v.tenant=1 AND v.id=10`. Commit A after B finishes.
 
 B uses `pk=11` and can finish immediately. MySQL commits A as well, leaving
-`y=207` at `pk=12`. In fsdb, the intervening commit invalidates A's
-whole-catalog snapshot. A gets 1205 and its change is absent after rollback.
+`y=207` at `pk=12`. At `a75c9f36`, the intervening commit invalidated A's
+whole-catalog snapshot. A got 1205 and its change was absent after rollback.
 The original plan made B wait unnecessarily for A. Narrower locking exposed
 18 new commit conflicts and resolved two earlier ones. In total 128
 schedules gained correct counts or data and 18 lost correct final data.

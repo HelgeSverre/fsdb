@@ -937,8 +937,9 @@ shapes have separate locking rules. A [focused unindexed-write load probe](bench
 records the worker-scaling slope. Unique-key claims, incremental index
 validation, and merged-result foreign-key validation protect publication.
 
-Savepoints follow MySQL establishment order. Autocommit uses implicit
-transactions, read-only transactions do not block writers, and unrelated
+Savepoints follow MySQL establishment order. [Partial rollback](torture/findings/2026-12-16-serializable-commits.md#savepoints)
+retains read gaps when the engine was active at the savepoint. Autocommit
+uses implicit transactions. Consistent reads leave writers free, and unrelated
 databases use independent roots. Whole-catalog consumers sample those roots
 under the brief publication boundary, so a multi-database commit appears as
 one coherent catalog. Row-stripe ownership coordinates finer-grained writes.
@@ -948,8 +949,9 @@ Redo-backed AUTO_INCREMENT reservations survive rollback and restart.
 fresh statement view without publishing them; rolled-back deltas disappear on
 the next statement, while stronger isolation levels never consult that view.
 
-`SERIALIZABLE` uses conservative whole-catalog validation for writing
-transactions. In open transactions, audited [integer primary-key point
+At `SERIALIZABLE`, [writers with fully locked reads](torture/findings/2026-12-16-serializable-commits.md)
+can commit disjoint changes. Other writers still validate the whole snapshot.
+In open transactions, audited [integer primary-key point
 reads](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#serializable-point-reads)
 and [integer primary-key ranges](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#serializable-primary-key-ranges)
 hold shared row locks and protect the relevant gaps.
@@ -982,10 +984,10 @@ the initial scan waits for incoming driver rows.
 
 [Secondary index lookups](torture/findings/2026-12-16-outer-view-secondary.md)
 can also wait on either input or on a table joined to the view. The tested
-integer keys include duplicate values and competing prefixes. Disjoint
-writes can now finish earlier, exposing more [SERIALIZABLE commit conflicts](torture/findings/2026-12-16-outer-view-secondary.md#remaining-serializable-conflicts).
-Plan-dependent waits on small tables, other competing indexes and wider
-join trees remain open.
+integer keys include duplicate values and competing prefixes. The audited
+[disjoint SERIALIZABLE updates](torture/findings/2026-12-16-serializable-commits.md#joined-view-updates)
+can commit in either order. Plan-dependent waits on small tables, other
+competing indexes and wider join trees remain open.
 
 XA branches use the same private snapshots and conflict validation. Prepared
 branches detach from their sessions, survive WAL recovery, and remain invisible
@@ -998,7 +1000,7 @@ tables with durable row changes.
 
 | Gap | MySQL 8.4 | fsdb | Impact | Class |
 |---|---|---|---|---|
-| SERIALIZABLE locking behavior | predicate/gap locks and blocking reads | audited integer primary-key point and range reads take row or gap locks in open transactions, including descending indexes and composite indexes with leading equalities. [Exact lookups with LIMIT or direct-column ordering](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#limits-and-ordering) use the same locks when they seek the key. [Forward ordered ranges with LIMIT](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#forward-ordered-limits) lock the visited prefix. [Reverse ordered limits](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#reverse-ordered-limits) protect the seek gap and visited rows. Audited composite ranges that filesort before the limit protect the entire matching range. [Collapsed inequality ranges ordered on the key suffix](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#collapsed-ranges-sorted-by-the-remaining-key) lock the full prefix before sorting. [Unordered integer-key primary scans with LIMIT](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#unordered-primary-scans-with-limit) lock and evaluate the visited prefix in physical key order. Competing access paths and broader reads remain open. Conservative snapshot validation can reject disjoint commits with 1205 when the transaction writes | low | divergence |
+| SERIALIZABLE locking behavior | predicate/gap locks and blocking reads | audited integer primary-key point and range reads take row or gap locks in open transactions, including descending indexes and composite indexes with leading equalities. [Exact lookups with LIMIT or direct-column ordering](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#limits-and-ordering) use the same locks when they seek the key. [Forward ordered ranges with LIMIT](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#forward-ordered-limits) lock the visited prefix. [Reverse ordered limits](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#reverse-ordered-limits) protect the seek gap and visited rows. Audited composite ranges that filesort before the limit protect the entire matching range. [Collapsed inequality ranges ordered on the key suffix](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#collapsed-ranges-sorted-by-the-remaining-key) lock the full prefix before sorting. [Unordered integer-key primary scans with LIMIT](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#unordered-primary-scans-with-limit) lock and evaluate the visited prefix in physical key order. [Ordered ranges without LIMIT](torture/findings/2026-12-16-serializable-commits.md#ordered-ranges) include the extra probe on an exhausted reverse scan. Competing access paths and broader reads remain open. [Unprotected reads](torture/findings/2026-12-16-serializable-commits.md#remaining-differences) can shift error 1205 from the competing statement to the first writer's commit | low | divergence |
 | Transaction-held table metadata locks | table DDL and incompatible `LOCK TABLES` requests wait for transactions that accessed the target and observe `lock_wait_timeout` | [Audited table DDL waits and queue order](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#table-metadata-locks) cover ordinary transactions, late readers, a multi-table metadata deadlock, eligible savepoint rollback, and failed statements that opened their tables. [Explicit table locks](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#explicit-locks-and-transaction-metadata) distinguish read and write intent, participate in metadata deadlock detection, and reopen queued lock lists after concurrent table and view DDL. [XA branches](torture/findings/2026-11-26-joined-view-primary-key-gaps.md#xa-metadata-lifetime) hold metadata when active, ended, or detached. Recovery restores written-table claims. Some rejected writes retain extra claims through savepoint rollback, and broader metadata-lock ordering remains open | medium | partial |
 | Write parallelism within a database | row-lock concurrency | indexed and single-table full-scan UPDATE/DELETE paths coordinate row stripes, and [audited unindexed scans](torture/findings/2026-10-14-full-scan-write-scheduling.md#insertion-gaps-and-pending-inserts) also protect gaps at higher isolation; insert, upsert, and replacement candidates are prepared once, then claim supplied, generated, or defaulted unique keys and refresh existing duplicate rows before publication, including SELECT sources; [unique-key locks use exact keys](torture/findings/2026-10-15-exact-key-locks.md), so unrelated keys no longer wait because their old hash stripes collided; AUTO_INCREMENT identities are reserved across transaction snapshots; joined writes claim [physical targets inside nested join groups](torture/findings/2026-10-14-grouped-joined-write-rebase.md) and [bare assignments beside derived sources](torture/findings/2026-10-14-derived-joined-write-rebase.md); independent [keyless inserts](benchmarks/results/2026-10-12-keyless-insert-load.md), CTE writes without inferable physical targets, and other multi-table writes still rely on optimistic merge; publishing a new immutable database root remains one brief per-database critical section, and durable commit events are sequenced; a [durability-matched keyless-insert run](benchmarks/results/2026-10-14-durable-keyless-scale.md) confirms the worker-scaling gap but does not isolate its cause | medium (throughput) | partial |
 | Multi-database scaling | near-linear with connections | database roots and row-lock stripes are sharded; qualified foreign keys deliberately serialize catalog-wide referential actions, and recorded campaigns show CPU saturation limiting higher worker counts | medium | partial |

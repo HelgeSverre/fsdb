@@ -229,7 +229,7 @@ isolation policies, and XA recovery.
 | Enumerate a prefix | Storage returns the declared key and clustered primary key of the same record. The first binds the join. The second identifies the row to change. Duplicate secondary values can name different rows. | A1, A2, A4 |
 | Wait and reopen | The ordered cursor waits for a conflicting row or pending key. On release it refreshes the snapshot. The wire handler replans the partner lookups from the surviving drivers before applying the update. | A1–A3 |
 | Retain or release | The written table needs update locks and the other tables need shared locks. A missing key protects its gap at REPEATABLE READ. READ COMMITTED allows a concurrent insert after the statement. Transaction completion releases retained locks. | A4 |
-| Publish | An explicit SERIALIZABLE writer still validates its snapshot. A rejected commit must not publish that writer's changes. | A5 |
+| Publish | A SERIALIZABLE writer can merge disjoint changes if locks cover its entire read history. Other writers validate the snapshot. A rejected commit leaves the writer's changes unpublished. | A5 |
 
 | ID | Reproduction and impact | Disposition |
 | --- | --- | --- |
@@ -237,7 +237,7 @@ isolation policies, and XA recovery.
 | A2 | A pending insert on the preserved side supplies a new join key. The old update changed zero rows. | Fixed in `2a1af375`. The partner ends at 694. |
 | A3 | A second joined table supplies a delta by secondary key. The old update skipped an insert or used a row that moved out. | Fixed in `1ac59b05`. Commit and rollback have distinct assertions. |
 | A4 | A shorter competing index blocked unrelated rows. Missing keys failed to protect the insertion gap. | Covered in `7f5ae776`, including three matching primary keys in one secondary lookup. |
-| A5 | A disjoint write can commit while a SERIALIZABLE writer remains open. Whole-catalog validation can reject the first writer with 1205. | Open. Making narrower waits possible exposes more such conflicts. Narrowing validation requires accounting for reads outside the locked keys, including the COUNT write-skew regression. |
+| A5 | A disjoint commit invalidated the first SERIALIZABLE writer's snapshot even when all reads held locks. | Fixed for [the audited joined-view schedules](../torture/findings/2026-12-16-serializable-commits.md) in `4257d7e5`. The COUNT write-skew and SET subquery regressions guard the conservative path. |
 
 The three discovery reviews at `2a1af375` followed key identity, lock
 reopening and test coverage. They prompted explicit checks for nonunique
@@ -270,7 +270,9 @@ lists.
 
 ### Local verification
 
-The final source is `a75c9f36`. Later commits in this pass update Markdown.
+The original secondary lookup sweep ended at `a75c9f36`. The
+[commit validation follow-up](../torture/findings/2026-12-16-serializable-commits.md)
+covers A5 separately.
 These results use .NET SDK 10.0.401 on macOS 15.6 arm64. Artifact IDs are
 SHA-256 prefixes.
 
