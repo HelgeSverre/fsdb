@@ -162,6 +162,13 @@ No single lane is treated as proof of complete MySQL compatibility.
   Fsdb uses the current index contents when sampling. MySQL's background
   statistics can differ with load order. The [join example and measurements](../torture/findings/2026-12-15-numeric-join-order.md)
   include the warning sequence and the remaining differences.
+- Quoted numbers above 2^53 can match different rows in a correlated
+  filter on `k` and on `k + 0`. A stored `BIGINT` can retain the exact
+  key while the expression compares as `DOUBLE`. For a list of quoted
+  numbers, an index can narrow the candidates before the comparison.
+  The [worked example](../torture/findings/2026-12-16-correlated-numeric-bounds.md)
+  shows the results with and without the index, including the remaining
+  limits for unequal ranges.
 - Indexed correlated lookups include audited scalar aggregates and ordered
   `LIMIT` queries over numeric, text, and temporal keys. Composite seeks can
   use an equality prefix followed by a range. Direct projections and selected

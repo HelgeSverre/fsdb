@@ -245,9 +245,11 @@ once per comparison site in the audited cases. Join filter order, mixed
 `IN` lists and `BETWEEN` can still change warning counts.
 The audited `COUNT(DISTINCT nullable_col)` and `HAVING` predicate with two
 nullable counts retain one warning on the ordinary path. [Numeric string
-bounds](torture/findings/2026-12-15-correlated-joined-aggregates.md#numeric-conversion)
+bounds](torture/findings/2026-12-16-correlated-numeric-bounds.md)
 can compare differently on a stored `BIGINT`, a decimal and a computed
-integer. Very long fractional tails can still round to an adjacent key.
+integer. The adjacent-key checks now agree for the tested fractional
+tails, equal quoted endpoints and indexed lists. Standalone expressions,
+unequal endpoints, `NOT BETWEEN` and extreme exponents still have gaps.
 [Correlated `BETWEEN` conversion warnings](torture/findings/2026-11-08-correlated-between-warning-cardinality.md)
 now match for the audited selective indexed `DOUBLE` range. The no-index
 repeated-key nullable count now retains MySQL 8.4.11's six per-outer-row

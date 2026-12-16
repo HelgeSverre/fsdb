@@ -138,6 +138,9 @@ join and filters. Order by owner ID.
   on MySQL and one on Fsdb. The wider row-identity controls still
   disagree on `'9007199254740993.00000000000001'`. The fractional tail
   can disappear when the literal is rounded to fit a .NET decimal.
+  The [follow-up on quoted bounds](2026-12-16-correlated-numeric-bounds.md)
+  resolved those differences in the original direct, large-number and
+  row-identity checks.
 - Three strict updates returned success with zero changed rows where
   MySQL reported 1292. Two used an owner with no matching charge. The
   third used a constant `IN` list and selected no owners. All 15 final

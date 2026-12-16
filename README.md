@@ -550,8 +550,10 @@ different access pattern:
   match the stored key. Audited numeric, text, and temporal ranges can seek
   composite keys for scalar aggregates and ordered `LIMIT` subqueries.
   Selected numeric predicates push into single-use, grouped, and set-operation
-  materialized CTEs. [Planning and correlated queries](docs/compatibility.md#planning-and-correlated-queries)
-  describes the paths and their limits.
+  materialized CTEs. For large integer IDs, prefer a direct comparison
+  such as `k = 9007199254740993`. In a correlated filter, `k + 0 = '9007199254740993'`
+  can also match the adjacent key. See [planning and correlated queries](docs/compatibility.md#planning-and-correlated-queries)
+  for the access paths and their limits.
 
 Equality buckets and ordered entries remain separate derived structures. That
 trade spends memory and incremental write work to keep point probes direct and
