@@ -374,7 +374,9 @@ let private geographicDirectPoint multiplyAdd semiMajorAxis flattening (firstLat
         else latitude, azimuth, false
 
     let reducedLatitude = atan ((1.0 - flattening) * tan latitude1)
-    let sinReduced, cosReduced = sin reducedLatitude, cos reducedLatitude
+    // The paired evaluation matters when the projected point is within
+    // centimetres of the query and the next inverse can round to zero.
+    let struct (sinReduced, cosReduced) = Math.SinCos reducedLatitude
     let sinAzimuth, cosAzimuth = sin azimuth12, cos azimuth12
     let m = cosReduced * sinAzimuth
     let n = cosReduced * cosAzimuth
@@ -413,7 +415,8 @@ let private geographicDirectPoint multiplyAdd semiMajorAxis flattening (firstLat
             multiplyAdd (sinReduced, cosDelta, n * sinDelta) * sin reverseAzimuth / m
         else
             let sigma2 = (2.0 * sigma1 - deltaSigma) - sigma1
-            cos sigma2 / abs (sin sigma2)
+            let struct (sinSigma, cosSigma) = Math.SinCos sigma2
+            cosSigma / abs sinSigma
     let latitude = atan (tangentReducedLatitude / (1.0 - flattening))
     let latitude = if flipped then -latitude else latitude
     latitude, longitude
@@ -562,7 +565,7 @@ let private sphericalProjection radius (lat1, lon1) (lat2, lon2) (lat3, lon3) =
     let fraction = cos (distance toPoint / radius) / cos (distance crossTrack / radius)
     let along = radius * acos (max -1.0 (min 1.0 fraction))
     let sinAzimuth, cosAzimuth = sin forward, cos forward
-    let sinLat, cosLat = sin lat1, cos lat1
+    let struct (sinLat, cosLat) = Math.SinCos lat1
     let norm = sqrt (distanceMultiplyAdd (cosAzimuth, cosAzimuth, sinAzimuth * sinAzimuth * sinLat * sinLat))
     let equatorialAzimuth = atan2 (sinAzimuth * cosLat) norm
     let sigma1 = atan2 sinLat (cosAzimuth * cosLat)
