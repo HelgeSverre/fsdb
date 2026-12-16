@@ -19844,6 +19844,32 @@ let tests =
                     | ResultSet(_, [ [ Some "1"; Some "1"; Some "1"; Some "1"; Some "1"; Some "0"; None ] ]) -> ()
                     | result -> failtestf "expected MySQL point-set topology, got %A" result
 
+                testCase "a geographic point on an equatorial hole edge touches the polygon"
+                <| fun _ ->
+                    let store = newStore ()
+                    let area = "POLYGON((-3 0,-3 4,1 4,1 0,-3 0),(-2 1,0 1,0 3,-2 3,-2 1))"
+                    for shape, within, touches in
+                        [ "POINT(0 2)", "0", "1"
+                          "POINT(0 1.0000001)", "0", "1"
+                          "POINT(0 2.9999999)", "1", "0"
+                          "MULTIPOINT((0 2),(-1 2))", "0", "1"
+                          "MULTIPOINT((0 2),(-1 0.5))", "1", "0" ] do
+                        let sql =
+                            "SELECT ST_Within(q,g),ST_Contains(g,q),ST_Touches(q,g),ST_Touches(g,q),ST_Intersects(q,g),ST_Disjoint(q,g) " +
+                            $"FROM (SELECT ST_GeomFromText('{shape}',4326) q, ST_GeomFromText('{area}',4326) g) s"
+                        Expect.equal (TestSupport.Sql.rows store sql)
+                            [ List.map Some [ within; within; touches; touches; "1"; "0" ] ] shape
+
+                testCase "a geographic line ending on an equatorial hole edge touches in both directions"
+                <| fun _ ->
+                    let store = newStore ()
+                    let area = "POLYGON((-3 0,-3 4,1 4,1 0,-3 0),(-2 1,0 1,0 3,-2 3,-2 1))"
+                    let a, b = "-2 1.0000001", "0 1.0000001"
+                    expectGeographicTurn store area a b Touching
+                    expectGeographicTurn store area b a Touching
+                    let opposite = "POLYGON((-1 0,-1 4,3 4,3 0,-1 0),(0 1,2 1,2 3,0 3,0 1))"
+                    expectGeographicTurn store opposite b "2 1.0000001" Disjoint
+
                 testCase "geographic point-polygon topology distinguishes rings and holes"
                 <| fun _ ->
                     let store = newStore ()
@@ -20297,15 +20323,54 @@ let tests =
                         | ResultSet(_, [ [ Some "1"; Some "0"; Some "1" ] ]) -> ()
                         | result -> failtestf "refined geographic boundary events recover %s: %A" corner result
 
-                testCase "geographic crossing requires an intersection at a near-hole edge"
+                testCase "a geographic line beside a hole can intersect without touching or crossing"
                 <| fun _ ->
                     let store = newStore ()
-                    let line = "ST_GeomFromText('LINESTRING(1.5 0.500000000000001,3.0 0.500000000000001)',4326)"
                     let polygon = "ST_GeomFromText('POLYGON((0 0,0 4,4 4,4 0,0 0),(0.5 0.5,3.5 0.5,3.5 3.5,0.5 3.5,0.5 0.5))',4326)"
-                    let sql = sprintf "SELECT ST_Crosses(%s,%s),ST_Intersects(%s,%s)" line polygon line polygon
-                    match runDefault store sql with
-                    | ResultSet(_, [ [ Some "0"; Some "0" ] ]) -> ()
-                    | result -> failtestf "a geographic line must not cross without intersecting: %A" result
+                    for longitude, intersects, touches, within, disjoint in
+                        [ "0.5", "1", "1", "0", "0"
+                          "0.500000000000001", "1", "0", "0", "0"
+                          "0.499999999999999", "1", "0", "0", "0"
+                          "0.5000000000001", "0", "0", "0", "1"
+                          "0.4999999999999", "1", "0", "1", "0" ] do
+                        let line = $"ST_GeomFromText('LINESTRING(1.5 {longitude},3.0 {longitude})',4326)"
+                        let sql =
+                            "SELECT ST_Crosses(l,p),ST_Intersects(l,p),ST_Touches(l,p),ST_Within(l,p),ST_Disjoint(l,p) " +
+                            $"FROM (SELECT {line} l,{polygon} p) s"
+                        Expect.equal (TestSupport.Sql.rows store sql)
+                            [ List.map Some [ "0"; intersects; touches; within; disjoint ] ] longitude
+
+                testCase "a geographic line beyond both ends of a meridian can cross a narrow strip"
+                <| fun _ ->
+                    let store = newStore ()
+                    let ring = "(0.5 0.5,3.5 0.5,3.5 3.5,0.5 3.5,0.5 0.5)"
+                    let shell = $"POLYGON({ring})"
+                    let hole = $"POLYGON((0 0,0 4,4 4,4 0,0 0),{ring})"
+                    for first, last in [ 0, 4; 4, 0 ] do
+                        let check longitude polygon expected =
+                            expectGeographicTurn store polygon $"{first} {longitude}" $"{last} {longitude}" expected
+                        check "0.500000000000001" hole Crossing
+                        check "0.500000000000001" shell Crossing
+                        check "0.499999999999999" hole Inside
+                        check "0.499999999999999" shell Disjoint
+                    expectGeographicTurn store shell "0.5 0.4999999999999" "2 0.4999999999999" Touching
+
+                testCase "geographic meridians can align at high latitudes despite different input longitudes"
+                <| fun _ ->
+                    let store = newStore ()
+                    let north = "POLYGON((62 3,64 3,64 5,62 5,62 3))"
+                    let south = "POLYGON((-67 -124,-65 -124,-65 -122,-67 -122,-67 -124))"
+                    expectGeographicTurn store north "61.75 5.000000000000001" "64.25 5.000000000000001" Touching
+                    expectGeographicTurn store south "-66.75 -123.99999999999999" "-65.25 -123.99999999999999" Touching
+
+                testCase "geographic turns distinguish a high latitude hole from a shared outer edge"
+                <| fun _ ->
+                    let store = newStore ()
+                    let area = "POLYGON((61 2,61 6,65 6,65 2,61 2),(62 3,64 3,64 5,62 5,62 3))"
+                    expectGeographicTurn store area "61.75 2.999999999999999" "64.25 2.999999999999999" Crossing
+                    let first, last = "61.75 4.999999999999999", "64.25 4.999999999999999"
+                    expectGeographicTurn store area first last Touching
+                    expectGeographicTurn store area last first Crossing
 
                 testCase "geographic polygon intersections distinguish overlap and holes"
                 <| fun _ ->

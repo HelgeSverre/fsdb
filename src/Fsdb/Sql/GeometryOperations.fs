@@ -431,7 +431,7 @@ let internal geographicPointAlong referenceSystem (firstLatitude, firstLongitude
     latitude * 180.0 / Math.PI, longitude * 180.0 / Math.PI
 
 [<RequireQualifiedAccess>]
-type internal GeographicPointLinePosition =
+type internal GeographicPointPosition =
     | Outside
     | Interior
     | Boundary
@@ -455,7 +455,7 @@ let internal geographicPointLinePosition referenceSystem point lines =
     let onInterior =
         lines
         |> List.exists (List.pairwise >> List.exists (fun (start, endpoint) -> onSegment start endpoint))
-    if onInterior then GeographicPointLinePosition.Interior
+    if onInterior then GeographicPointPosition.Interior
     elif lines |> List.exists (List.contains point) then
         let endpointCount =
             lines
@@ -464,9 +464,9 @@ let internal geographicPointLinePosition referenceSystem point lines =
                 | line ->
                     (if List.head line = point then 1 else 0)
                     + (if List.last line = point then 1 else 0))
-        if endpointCount % 2 = 0 then GeographicPointLinePosition.Interior
-        else GeographicPointLinePosition.Boundary
-    else GeographicPointLinePosition.Outside
+        if endpointCount % 2 = 0 then GeographicPointPosition.Interior
+        else GeographicPointPosition.Boundary
+    else GeographicPointPosition.Outside
 
 let private sampleGeographicSegment referenceSystem start endpoint =
     let length = geographicPointDistance referenceSystem start endpoint
@@ -967,12 +967,17 @@ let internal normalizePolygonWinding referenceSystem geometry =
 
     normalize geometry
 
-let private geographicRingContains referenceSystem includeBoundary point ring =
+[<RequireQualifiedAccess>]
+type private GeographicRingRole =
+    | Shell
+    | Hole
+
+let private geographicRingPosition referenceSystem role point ring =
     let flattening = referenceSystem.InverseFlattening |> Option.map (fun value -> 1.0 / value) |> Option.defaultValue 0.0
     let area = geographicRingAreaSign referenceSystem ring
     // Boost corrects polygon winding by role: exterior and hole rings have
     // opposite traversal directions even when their input WKT does not.
-    let ring = if (area < 0.0) <> includeBoundary then List.rev ring else ring
+    let ring = if (area < 0.0) <> (role = GeographicRingRole.Hole) then List.rev ring else ring
     // Boost traverses a counterclockwise polygon's stored exterior ring in
     // reverse when applying its point-in-ring winding strategy.
     let windingRing = ring |> List.rev |> List.map (fun (latitude, longitude) -> mysqlRadians latitude, mysqlRadians longitude)
@@ -1076,79 +1081,51 @@ let private geographicRingContains referenceSystem includeBoundary point ring =
                             if segmentSide * crossings > 0 then count <- count + crossings
                             rawCount <- rawCount + crossings
 
-    if touches then includeBoundary
-    elif rawCount <> 0 && antipodalCount <> 0 && rawCount > 0 then count + southCount <> 0
-    else count <> 0
+    if touches then GeographicPointPosition.Boundary
+    else
+        let winding =
+            if rawCount > 0 && antipodalCount <> 0 then count + southCount
+            else count
+        if winding = 0 then GeographicPointPosition.Outside
+        else GeographicPointPosition.Interior
 
-[<RequireQualifiedAccess>]
-type internal GeographicPointPolygonPosition =
-    | Outside of float option
-    | Interior
-    | ExteriorBoundary
-    | HoleBoundary
-    | HoleMeridianBoundary
+let private geographicPolygonPosition referenceSystem point rings =
+    let position role = geographicRingPosition referenceSystem role point
+    let rec outsideHoles = function
+        | [] -> GeographicPointPosition.Interior
+        | hole :: rest ->
+            match position GeographicRingRole.Hole hole with
+            | GeographicPointPosition.Interior -> GeographicPointPosition.Outside
+            | GeographicPointPosition.Boundary -> GeographicPointPosition.Boundary
+            | GeographicPointPosition.Outside -> outsideHoles rest
+
+    match rings with
+    | [] -> GeographicPointPosition.Outside
+    | exterior :: holes ->
+        match position GeographicRingRole.Shell exterior with
+        | GeographicPointPosition.Interior -> outsideHoles holes
+        | other -> other
 
 let internal geographicPointPolygonPosition referenceSystem point polygons =
-    let pointLineDistance ring = geographicPointLineDistance referenceSystem point [ ring ]
-    let nearGeodesicBoundary ring distance =
-        distance |> Option.exists (fun value -> value < 0.00001)
-        && geographicPointLinePosition referenceSystem point [ ring ]
-           <> GeographicPointLinePosition.Outside
-    let onMeridian ring =
-        ring |> List.pairwise |> List.exists (onMeridianSegment point)
-    let polygonPosition rings =
-        match rings with
-        | [] -> GeographicPointPolygonPosition.Outside None
-        | exterior :: holes ->
-            let exteriorDistance = pointLineDistance exterior
-            let holeDistances = holes |> List.map (fun hole -> hole, pointLineDistance hole)
-            let boundaryDistance =
-                (Option.toList exteriorDistance) @ (holeDistances |> List.choose snd)
-                |> function
-                    | [] -> None
-                    | distances -> Some(List.min distances)
-            match exteriorDistance with
-            | _ when onMeridian exterior || nearGeodesicBoundary exterior exteriorDistance ->
-                GeographicPointPolygonPosition.ExteriorBoundary
-            // A meridian hole edge is an actual geodesic boundary. Coordinate-
-            // straight samples on other hole edges may instead lie in the fill.
-            | _ when List.exists onMeridian holes ->
-                GeographicPointPolygonPosition.HoleMeridianBoundary
-            // Andoyer distance can round to zero beside a hole corner. Use
-            // geodesic segment membership before treating it as boundary.
-            | _ when holeDistances
-                     |> List.exists (fun (hole, distance) -> nearGeodesicBoundary hole distance) ->
-                GeographicPointPolygonPosition.HoleBoundary
-            | _ when geographicRingContains referenceSystem false point exterior
-                     && not (holes |> List.exists (geographicRingContains referenceSystem true point)) ->
-                GeographicPointPolygonPosition.Interior
-            | _ -> GeographicPointPolygonPosition.Outside boundaryDistance
-    let positions = polygons |> List.map polygonPosition
-    if positions |> List.contains GeographicPointPolygonPosition.Interior then
-        GeographicPointPolygonPosition.Interior
-    elif positions |> List.contains GeographicPointPolygonPosition.HoleBoundary then
-        GeographicPointPolygonPosition.HoleBoundary
-    elif positions |> List.contains GeographicPointPolygonPosition.HoleMeridianBoundary then
-        GeographicPointPolygonPosition.HoleMeridianBoundary
-    elif positions |> List.contains GeographicPointPolygonPosition.ExteriorBoundary then
-        GeographicPointPolygonPosition.ExteriorBoundary
-    else
-        positions
-        |> List.choose (function GeographicPointPolygonPosition.Outside distance -> distance | _ -> None)
-        |> function
-            | [] -> GeographicPointPolygonPosition.Outside None
-            | distances -> GeographicPointPolygonPosition.Outside(Some(List.min distances))
+    let rec locate best = function
+        | [] -> best
+        | polygon :: rest ->
+            match geographicPolygonPosition referenceSystem point polygon with
+            | GeographicPointPosition.Interior -> GeographicPointPosition.Interior
+            | GeographicPointPosition.Boundary -> locate GeographicPointPosition.Boundary rest
+            | GeographicPointPosition.Outside -> locate best rest
+    locate GeographicPointPosition.Outside polygons
 
 let internal geographicPointPolygonDistance referenceSystem point polygons =
     match geographicPointPolygonPosition referenceSystem point polygons with
-    | GeographicPointPolygonPosition.Outside distance -> distance
+    | GeographicPointPosition.Outside -> geographicPointLineDistance referenceSystem point (List.concat polygons)
     | _ -> Some 0.0
 
 let private geographicLineSegments lines = lines |> List.collect List.pairwise
 
 let private geographicPointOnLineSegment referenceSystem point (start, endpoint) =
     geographicPointLinePosition referenceSystem point [ [ start; endpoint ] ]
-    <> GeographicPointLinePosition.Outside
+    <> GeographicPointPosition.Outside
 
 let private geographicSegmentsShareEndpoint (firstStart, firstEnd) (secondStart, secondEnd) =
     firstStart = secondStart || firstStart = secondEnd
@@ -1359,9 +1336,9 @@ let private geographicPathIsSimple referenceSystem closed points =
         let adjacent = secondIndex = firstIndex + 1 || (closed && firstIndex = 0 && secondIndex = last)
         let invalidContact point (start, endpoint) =
             match geographicPointLinePosition referenceSystem point [ [ start; endpoint ] ] with
-            | GeographicPointLinePosition.Outside -> false
-            | GeographicPointLinePosition.Interior -> true
-            | GeographicPointLinePosition.Boundary -> not adjacent
+            | GeographicPointPosition.Outside -> false
+            | GeographicPointPosition.Interior -> true
+            | GeographicPointPosition.Boundary -> not adjacent
         (a = d && b = c)
         || geographicSegmentsProperlyCross referenceSystem first second
         || invalidContact a second
@@ -1464,15 +1441,14 @@ let private geographicRingContacts referenceSystem properlyCross first second =
     |> Option.filter (fun contacts ->
         contacts |> Set.forall (geographicRingContactIsInvalid referenceSystem first second >> not))
 
-[<RequireQualifiedAccess>]
-type private GeographicRingRole =
-    | Shell
-    | Hole
-
 let private geographicRingInside referenceSystem role inner outer =
     let onBoundary point = List.pairwise outer |> List.exists (geographicPointOnLineSegment referenceSystem point)
     match inner |> List.tryFind (onBoundary >> not) with
-    | Some point -> geographicRingContains referenceSystem (role = GeographicRingRole.Hole) point outer
+    | Some point ->
+        match geographicRingPosition referenceSystem role point outer with
+        | GeographicPointPosition.Interior -> true
+        | GeographicPointPosition.Boundary -> role = GeographicRingRole.Hole
+        | GeographicPointPosition.Outside -> false
     | None ->
         // If all vertices touch, the outgoing edge's local side decides the
         // region. Vertex-only containment misses an inscribed component.
@@ -1875,7 +1851,7 @@ let private geographicLineCovers referenceSystem covering covered =
                 geographicPointAlong referenceSystem start endpoint (length * fraction)
                 |> nearLine)
     match coveredPoints with
-    | [ point ] -> geographicPointLinePosition referenceSystem point covering = GeographicPointLinePosition.Interior
+    | [ point ] -> geographicPointLinePosition referenceSystem point covering = GeographicPointPosition.Interior
     | [] -> false
     | _ -> covered |> geographicLineSegments |> List.forall segmentCovered
 
@@ -1913,15 +1889,15 @@ let internal geographicLineLineTopology referenceSystem firstLines secondLines =
             || (List.length contacts < 2
                 && (contacts
                     |> List.exists (fun point ->
-                        position point firstLines = GeographicPointLinePosition.Interior
-                        && position point secondLines = GeographicPointLinePosition.Interior))))
+                        position point firstLines = GeographicPointPosition.Interior
+                        && position point secondLines = GeographicPointPosition.Interior))))
     let hasBoundaryContact =
         pairs
         |> List.exists (fun (first, second) ->
             sharedEndpoints first second
             |> List.exists (fun point ->
-                position point firstLines = GeographicPointLinePosition.Boundary
-                || position point secondLines = GeographicPointLinePosition.Boundary))
+                position point firstLines = GeographicPointPosition.Boundary
+                || position point secondLines = GeographicPointPosition.Boundary))
     { Crosses = crosses
       Touches = hasBoundaryContact && not crosses && not commonInterval
       Overlaps = overlaps && not crosses
@@ -2032,6 +2008,39 @@ let internal geographicBoundaryEvents referenceSystem boundarySegments (start, e
             else None
     boundarySegments |> List.choose crossingEvent |> List.sortBy _.Fraction
 
+// Compare both northbound bearings. At high latitudes a difference
+// in longitude can disappear in the azimuth to the opposite endpoint.
+let private geographicMeridianSide referenceSystem segment edge =
+    let a, b = geographicLatitudeOrderedSegment segment
+    let c, d = geographicLatitudeOrderedSegment edge
+    let azimuth = geographicTurnAzimuth (1.0 / referenceSystem.InverseFlattening.Value)
+    let side first last = geographicAzimuthSide (azimuth first last) 0.0
+    match side c b with
+    | 0 -> -(side a d)
+    | direction -> direction
+
+// A meridian can run past both ends of a nearby edge while point
+// winding rounds every intermediate sample onto that edge. Oriented
+// shells and holes keep the polygon interior strictly on the left.
+let private geographicMeridianPassages referenceSystem polygons (((start, lon), (finish, other)) as segment) =
+    let longitude = mysqlRadians lon
+    let passesEdge ((first, west), (last, east)) =
+        first <> last && west = east
+        && min start finish < min first last && max start finish > max first last
+        && longitude <> mysqlRadians west && longitudeEqualRadians longitude (mysqlRadians west)
+    let passage (((first, _), (last, _)) as edge) =
+        let side = geographicMeridianSide referenceSystem segment edge
+        let inside = if first < last then side > 0 else side < 0
+        let position = if inside then GeographicPointPosition.Interior else GeographicPointPosition.Outside
+        min first last, max first last, position
+    match polygons with
+    | [ rings ] when lon = other && rings |> List.exists (List.pairwise >> List.exists passesEdge) ->
+        orientGeographicPolygonRings referenceSystem rings
+        |> List.collect List.pairwise
+        |> List.filter passesEdge
+        |> List.map passage
+    | _ -> []
+
 let private sampleGeographicLinePolygonTopology referenceSystem lines polygons =
     let boundarySegments = polygons |> List.collect id |> List.collect List.pairwise
     let exteriorBoundarySegments = polygons |> List.choose List.tryHead |> List.collect List.pairwise
@@ -2045,6 +2054,11 @@ let private sampleGeographicLinePolygonTopology referenceSystem lines polygons =
         if lengthSquared = 0.0 then None
         elif abs (cross boundaryStart) > 1e-12 * max 1.0 lengthSquared
              || abs (cross boundaryEnd) > 1e-12 * max 1.0 lengthSquared then None
+        // On distinct meridians only a rounded corner can contribute a turn.
+        elif dy = 0.0 && snd boundaryStart = snd boundaryEnd
+             && x <> fst boundaryStart && x <> fst boundaryEnd
+             && endX <> fst boundaryStart && endX <> fst boundaryEnd
+             && geographicMeridianSide referenceSystem (start, endpoint) (boundaryStart, boundaryEnd) <> 0 then None
         else
             let position (px, py) = ((px - x) * dx + (py - y) * dy) / lengthSquared
             let first, second = position boundaryStart, position boundaryEnd
@@ -2056,62 +2070,64 @@ let private sampleGeographicLinePolygonTopology referenceSystem lines polygons =
             geographicPointOnLineSegment referenceSystem start segment
             && geographicPointOnLineSegment referenceSystem endpoint segment)
     let boundaryOnly = not lineSegments.IsEmpty && (lineSegments |> List.forall liesOnBoundary)
-    let positions =
-        lines
-        |> List.collect (fun line ->
-            line
-            |> List.pairwise
-            |> List.collect (fun (start, endpoint) ->
-                let segment = start, endpoint
-                let sharedIntervals =
-                    exteriorBoundarySegments |> List.choose (coordinateOverlap segment)
-                let samples = sampleGeographicSegment referenceSystem start endpoint
-                samples
-                |> Array.mapi (fun index point ->
-                    let fraction = float index / float (samples.Length - 1)
-                    // The common coordinate interval remains boundary contact even
-                    // when sampling the longer ellipsoidal arc drifts off the edge.
-                    if sharedIntervals
-                       |> List.exists (fun (lower, upper) -> fraction >= lower && fraction <= upper) then
-                        GeographicPointPolygonPosition.ExteriorBoundary
-                    else
-                        geographicPointPolygonPosition referenceSystem point polygons)
-                |> Array.toList))
-    // Candidate boundary events split the line for interval classification.
-    let intervalPositions =
-        lineSegments
-        |> List.collect (fun (start, endpoint) ->
-            let length = geographicPointDistance referenceSystem start endpoint
-            let fractions =
-                geographicBoundaryEvents referenceSystem boundarySegments (start, endpoint)
-                |> List.map _.Fraction
-            if fractions.IsEmpty then []
-            else
-                let cuts = 0.0 :: (fractions @ [ 1.0 ])
+    let sampleSegment ((start, endpoint) as segment) =
+        let passages = geographicMeridianPassages referenceSystem polygons segment
+        let position ((latitude, _) as point) =
+            match geographicPointPolygonPosition referenceSystem point polygons with
+            | GeographicPointPosition.Boundary ->
+                passages
+                |> List.tryPick (fun (low, high, side) -> if low <= latitude && latitude <= high then Some side else None)
+                |> Option.defaultValue GeographicPointPosition.Boundary
+            | other -> other
+
+        let sharedIntervals = exteriorBoundarySegments |> List.choose (coordinateOverlap segment)
+        let samples = sampleGeographicSegment referenceSystem start endpoint
+        let samplePosition index point =
+            let fraction = float index / float (samples.Length - 1)
+            // Sampling the longer ellipsoidal arc can drift off a shared edge.
+            if sharedIntervals |> List.exists (fun (low, high) -> low <= fraction && fraction <= high) then
+                GeographicPointPosition.Boundary
+            else position point
+
+        // Boundary events split the segment into intervals. Test their
+        // midpoints as well, so short intervals between samples count.
+        let intervalPositions =
+            match geographicBoundaryEvents referenceSystem boundarySegments segment with
+            | [] -> []
+            | events ->
+                let length = geographicPointDistance referenceSystem start endpoint
+                let cuts = 0.0 :: (List.map _.Fraction events @ [ 1.0 ])
                 cuts
                 |> List.pairwise
                 |> List.choose (fun (lower, upper) ->
                     if lower >= upper then None
                     else
                         let midpoint = geographicPointAlong referenceSystem start endpoint (length * (lower + upper) / 2.0)
-                        Some(geographicPointPolygonPosition referenceSystem midpoint polygons)))
-    let allPositions = positions @ intervalPositions
+                        Some(position midpoint))
+        let positions = samples |> Array.mapi samplePosition |> Array.toList
+        positions @ intervalPositions
+
+    let allPositions = lineSegments |> List.collect sampleSegment
     let hasInterior =
-        allPositions |> List.contains GeographicPointPolygonPosition.Interior
-    let hasOutside =
-        allPositions
-        |> List.exists (function GeographicPointPolygonPosition.Outside _ -> true | _ -> false)
-    let hasContact =
-        allPositions
-        |> List.exists (function GeographicPointPolygonPosition.Outside _ -> false | _ -> true)
+        allPositions |> List.contains GeographicPointPosition.Interior
+    let hasOutside = allPositions |> List.contains GeographicPointPosition.Outside
+    let hasContact = hasInterior || List.contains GeographicPointPosition.Boundary allPositions
     let intersects =
         hasContact
         && geographicLinePolygonDistance referenceSystem lines polygons = Some 0.0
+    let hasBoundaryTurn () =
+        // Winding can place every sample on a nearby boundary even when
+        // the segments have no common endpoint, interval or intersection.
+        lineSegments |> List.exists (fun segment ->
+            boundarySegments |> List.exists (fun edge ->
+                (coordinateOverlap segment edge).IsSome
+                || geographicSegmentsProperlyCross referenceSystem segment edge
+                || not (List.isEmpty (geographicSharedSegmentEndpoints referenceSystem segment edge))))
     if boundaryOnly then geographicLineAreaTouch
     else
         { Intersects = intersects
           Crosses = intersects && hasInterior && hasOutside
-          Touches = intersects && not hasInterior
+          Touches = intersects && not hasInterior && (hasOutside || hasBoundaryTurn ())
           LineWithinPolygon = hasInterior && not hasOutside }
 
 let private geographicTurnMeasurements referenceSystem =
@@ -2312,9 +2328,9 @@ let private tryGeographicLineAreaTurns referenceSystem ((start, endpoint) as seg
               && not (List.exists sharesEndpoint edges) ->
         // A line without turns takes the area position of its first point.
         match geographicPointPolygonPosition referenceSystem start [ rings ] with
-        | GeographicPointPolygonPosition.Interior ->
+        | GeographicPointPosition.Interior ->
             Some { Intersects = true; Crosses = false; Touches = false; LineWithinPolygon = true }
-        | GeographicPointPolygonPosition.Outside _ ->
+        | GeographicPointPosition.Outside ->
             Some { Intersects = false; Crosses = false; Touches = false; LineWithinPolygon = false }
         | _ -> None
     | [ ((first, last) as edge), point ] ->
@@ -2391,61 +2407,46 @@ type internal GeographicPolygonTopology =
 
 let internal geographicPolygonPolygonTopology referenceSystem firstPolygons secondPolygons =
     let boundaryPositions source target =
-        let targetRings =
-            target
-            |> List.collect (function
-                | [] -> []
-                | exterior :: holes ->
-                    (GeographicPointPolygonPosition.ExteriorBoundary, exterior)
-                    :: (holes |> List.map (fun hole -> GeographicPointPolygonPosition.HoleBoundary, hole)))
+        let targetRings = List.concat target
         let sharedBoundary start endpoint =
             targetRings
-            |> List.tryPick (fun (boundary, ring) ->
+            |> List.exists (fun ring ->
                 ring
                 |> List.pairwise
-                |> List.tryPick (fun segment ->
-                    if geographicPointOnLineSegment referenceSystem start segment
-                       && geographicPointOnLineSegment referenceSystem endpoint segment then Some boundary
-                    else None))
+                |> List.exists (fun segment ->
+                    geographicPointOnLineSegment referenceSystem start segment
+                    && geographicPointOnLineSegment referenceSystem endpoint segment))
         let classify point =
             let position = geographicPointPolygonPosition referenceSystem point target
             match position with
-            | GeographicPointPolygonPosition.ExteriorBoundary
-            | GeographicPointPolygonPosition.HoleBoundary
-            | GeographicPointPolygonPosition.HoleMeridianBoundary -> position
+            | GeographicPointPosition.Boundary -> position
             | _ ->
                 // ponytail: Thomas interpolation can move a shared edge sample by about 0.1 m.
                 // Keep the fallback at 0.2 m until boundary intersection no longer uses samples.
                 let nearRing ring =
                     geographicPointLineDistance referenceSystem point [ ring ]
                     |> Option.exists (fun distance -> distance < 0.2)
-                targetRings
-                |> List.tryPick (fun (boundary, ring) -> if nearRing ring then Some boundary else None)
-                |> Option.defaultValue position
+                if List.exists nearRing targetRings then GeographicPointPosition.Boundary else position
         source
         |> List.collect id
         |> List.collect (fun ring ->
             ring
             |> List.pairwise
             |> List.collect (fun (start, endpoint) ->
-                let boundary = sharedBoundary start endpoint
-                sampleGeographicSegment referenceSystem start endpoint
-                |> Array.toList
-                |> List.map (fun point -> boundary |> Option.defaultWith (fun () -> classify point))))
+                if sharedBoundary start endpoint then [ GeographicPointPosition.Boundary ]
+                else
+                    sampleGeographicSegment referenceSystem start endpoint
+                    |> Array.map classify
+                    |> Array.toList))
     let firstInSecond = boundaryPositions firstPolygons secondPolygons
     let secondInFirst = boundaryPositions secondPolygons firstPolygons
     let hasInterior positions =
-        positions |> List.contains GeographicPointPolygonPosition.Interior
+        positions |> List.contains GeographicPointPosition.Interior
     let hasOutside positions =
-        positions |> List.exists (function GeographicPointPolygonPosition.Outside _ -> true | _ -> false)
+        positions |> List.contains GeographicPointPosition.Outside
     let allBoundary positions =
         not (List.isEmpty positions)
-        && (positions
-            |> List.forall (function
-                | GeographicPointPolygonPosition.ExteriorBoundary
-                | GeographicPointPolygonPosition.HoleBoundary
-                | GeographicPointPolygonPosition.HoleMeridianBoundary -> true
-                | _ -> false))
+        && List.forall ((=) GeographicPointPosition.Boundary) positions
     let sameBoundary = allBoundary firstInSecond && allBoundary secondInFirst
     let firstContainsSecond = not (hasOutside secondInFirst) && (hasInterior secondInFirst || sameBoundary)
     let secondContainsFirst = not (hasOutside firstInSecond) && (hasInterior firstInSecond || sameBoundary)
@@ -3058,13 +3059,13 @@ let private nearGeographicAxisSpan referenceSystem equatorial ((a, b) as first) 
         else signed
 
     let position value start endpoint =
-        if boostGeoEqual value start || boostGeoEqual value endpoint then GeographicPointLinePosition.Boundary
-        elif min start endpoint < value && value < max start endpoint then GeographicPointLinePosition.Interior
-        else GeographicPointLinePosition.Outside
+        if boostGeoEqual value start || boostGeoEqual value endpoint then GeographicPointPosition.Boundary
+        elif min start endpoint < value && value < max start endpoint then GeographicPointPosition.Interior
+        else GeographicPointPosition.Outside
 
     let a1, a2, b1, b2 = project a, project b, project c, project d
-    let covered value low high = position value low high <> GeographicPointLinePosition.Outside
-    let interior value low high = position value low high = GeographicPointLinePosition.Interior
+    let covered value low high = position value low high <> GeographicPointPosition.Outside
+    let interior value low high = position value low high = GeographicPointPosition.Interior
 
     // A rounded endpoint tie belongs to the first operand.
     [ if covered a1 b1 b2 then yield a
@@ -3264,7 +3265,7 @@ let private tryGeographicLineOverlay referenceSystem kind srid first second =
         let coversPoint parts point =
             parts |> List.exists (fun (line, segments) ->
                 if List.isEmpty segments then geographicPointMembership [ List.head line ] point
-                else geographicPointLinePosition referenceSystem point [ line ] <> GeographicPointLinePosition.Outside)
+                else geographicPointLinePosition referenceSystem point [ line ] <> GeographicPointPosition.Outside)
 
         let difference otherParts otherSegments (line, segments) =
             if List.isEmpty segments then
@@ -3330,7 +3331,7 @@ let private tryGeographicLineOverlay referenceSystem kind srid first second =
             let contacts =
                 intersections
                 |> List.collect snd
-                |> List.filter (fun point -> geographicPointLinePosition referenceSystem point shared = GeographicPointLinePosition.Outside)
+                |> List.filter (fun point -> geographicPointLinePosition referenceSystem point shared = GeographicPointPosition.Outside)
                 |> geographicPointResult
 
             match contacts, lineResult shared with
@@ -3507,8 +3508,8 @@ let private geographicRoundedOverlayContacts referenceSystem ((start, endpoint) 
 let private geographicAreaLinePieces referenceSystem includePoints polygons boundarySegments ((start, endpoint) as segment) =
     let areaPosition point =
         match geographicPointPolygonPosition referenceSystem point polygons with
-        | GeographicPointPolygonPosition.Outside _ -> Some false
-        | GeographicPointPolygonPosition.Interior -> Some true
+        | GeographicPointPosition.Outside -> Some false
+        | GeographicPointPosition.Interior -> Some true
         | _ -> None
 
     let covered point = areaPosition point |> Option.defaultValue true
@@ -4018,12 +4019,10 @@ let private tryGeographicLineAreaOverlay referenceSystem kind srid lines polygon
                 Some(compose (areas @ List.map (lineCoordinates >> GLineString) outside))
 
 let private geographicLineworkCoversPoint referenceSystem lines point =
-    geographicPointLinePosition referenceSystem point lines <> GeographicPointLinePosition.Outside
+    geographicPointLinePosition referenceSystem point lines <> GeographicPointPosition.Outside
 
 let private geographicAreaCoversPoint referenceSystem polygons point =
-    match geographicPointPolygonPosition referenceSystem point polygons with
-    | GeographicPointPolygonPosition.Outside _ -> false
-    | _ -> true
+    geographicPointPolygonPosition referenceSystem point polygons <> GeographicPointPosition.Outside
 
 type private GeographicPolygonEdge =
     { Polygon: int
@@ -4173,7 +4172,8 @@ let private assembleGeographicPolygons referenceSystem rings =
         else
             rankedExteriors
             |> List.tryFind (fun (_, (ring, _)) ->
-                hole |> List.exists (fun point -> geographicRingContains referenceSystem false point ring))
+                hole |> List.exists (fun point ->
+                    geographicRingPosition referenceSystem GeographicRingRole.Shell point ring = GeographicPointPosition.Interior))
             |> Option.map (fun (index, _) -> index, hole)
 
     holes
@@ -4184,11 +4184,8 @@ let private assembleGeographicPolygons referenceSystem rings =
         exteriors |> List.mapi (fun index (ring, _) ->
             ring :: (Map.tryFind index byExterior |> Option.defaultValue [] |> List.map snd)))
 
-let private geographicPolygonInterior referenceSystem point = function
-    | exterior :: holes ->
-        geographicRingContains referenceSystem false point exterior
-        && not (holes |> List.exists (geographicRingContains referenceSystem true point))
-    | [] -> false
+let private geographicPolygonInterior referenceSystem point polygon =
+    geographicPolygonPosition referenceSystem point polygon = GeographicPointPosition.Interior
 
 let private prepareGeographicOverlayPolygons referenceSystem =
     List.map (List.map geographicRingWithoutRepeatedNeighbors >> orientGeographicPolygonRings referenceSystem)
@@ -4824,12 +4821,10 @@ let internal geometryIsSimple referenceSystem (geometry: Geometry) =
         let otherPoints, otherLines, otherPolygons = partsForRelation second
         let pointsInLines points lines =
             not (List.isEmpty lines) && points |> List.exists (fun point ->
-                geographicPointLinePosition referenceSystem point lines = GeographicPointLinePosition.Interior)
+                geographicPointLinePosition referenceSystem point lines = GeographicPointPosition.Interior)
         let pointsInPolygons points polygons =
             not (List.isEmpty polygons) && points |> List.exists (fun point ->
-                match geographicPointPolygonPosition referenceSystem point polygons with
-                | GeographicPointPolygonPosition.Interior | GeographicPointPolygonPosition.HoleBoundary -> true
-                | _ -> false)
+                geographicPointPolygonPosition referenceSystem point polygons = GeographicPointPosition.Interior)
         let linesInPolygons lines polygons =
             if List.isEmpty lines || List.isEmpty polygons then false
             else

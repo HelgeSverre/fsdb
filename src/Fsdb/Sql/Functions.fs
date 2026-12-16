@@ -7256,21 +7256,20 @@ let private geometryPredicateFn functionName predicate =
             | Some lines, Some members -> Some(true, members, lines)
             | _ -> None
 
-    let pointLinePredicate referenceSystem lineFirst points lines =
-        let positions = points |> List.map (fun point -> geographicPointLinePosition referenceSystem point lines)
-        let hasOutside = positions |> List.contains GeographicPointLinePosition.Outside
-        let hasInterior = positions |> List.contains GeographicPointLinePosition.Interior
-        let hasBoundary = positions |> List.contains GeographicPointLinePosition.Boundary
+    let pointPredicate shapeFirst positions =
+        let hasOutside = positions |> List.contains GeographicPointPosition.Outside
+        let hasInterior = positions |> List.contains GeographicPointPosition.Interior
+        let hasBoundary = positions |> List.contains GeographicPointPosition.Boundary
         let intersects = hasInterior || hasBoundary
         let contained = not hasOutside && hasInterior
         match functionName with
         | "ST_INTERSECTS" -> Some intersects
         | "ST_DISJOINT" -> Some(not intersects)
-        | "ST_CONTAINS" -> Some(lineFirst && contained)
-        | "ST_WITHIN" -> Some(not lineFirst && contained)
+        | "ST_CONTAINS" -> Some(shapeFirst && contained)
+        | "ST_WITHIN" -> Some(not shapeFirst && contained)
         | "ST_TOUCHES" -> Some(hasBoundary && not hasInterior)
         | "ST_EQUALS" -> Some false
-        | "ST_CROSSES" -> if lineFirst then None else Some(hasInterior && hasOutside)
+        | "ST_CROSSES" -> if shapeFirst then None else Some(hasInterior && hasOutside)
         | "ST_OVERLAPS" -> None
         | _ -> invalidArg (nameof functionName) "unsupported geographic topology predicate"
 
@@ -7313,33 +7312,6 @@ let private geometryPredicateFn functionName predicate =
             | Some areas, Some lines -> Some(true, lines, areas)
             | _ -> None
 
-    let pointPolygonPredicate referenceSystem polygonFirst points polygons =
-        let positions = points |> List.map (fun point -> geographicPointPolygonPosition referenceSystem point polygons)
-        let isInterior = function
-            | GeographicPointPolygonPosition.Interior
-            | GeographicPointPolygonPosition.HoleBoundary -> true
-            | _ -> false
-        let hasOutside = positions |> List.exists (function GeographicPointPolygonPosition.Outside _ -> true | _ -> false)
-        let hasInterior = positions |> List.exists isInterior
-        let hasBoundary =
-            positions
-            |> List.exists (function
-                | GeographicPointPolygonPosition.ExteriorBoundary
-                | GeographicPointPolygonPosition.HoleMeridianBoundary -> true
-                | _ -> false)
-        let intersects = hasInterior || hasBoundary
-        let contained = not hasOutside && hasInterior
-        match functionName with
-        | "ST_INTERSECTS" -> Some intersects
-        | "ST_DISJOINT" -> Some(not intersects)
-        | "ST_CONTAINS" -> Some(polygonFirst && contained)
-        | "ST_WITHIN" -> Some(not polygonFirst && contained)
-        | "ST_TOUCHES" -> Some(hasBoundary && not hasInterior)
-        | "ST_EQUALS" -> Some false
-        | "ST_CROSSES" -> if polygonFirst then None else Some(hasInterior && hasOutside)
-        | "ST_OVERLAPS" -> None
-        | _ -> invalidArg (nameof functionName) "unsupported geographic topology predicate"
-
     declareArity (functionName.ToLowerInvariant()) 2 2 <| function
     | [ VNull; _ ]
     | [ _; VNull ] -> VNull
@@ -7379,11 +7351,15 @@ let private geometryPredicateFn functionName predicate =
                 else
                     match pointPolygonShapes first.Shape second.Shape with
                     | Some(polygonFirst, points, polygons) ->
-                        pointPolygonPredicate referenceSystem polygonFirst points polygons
+                        points
+                        |> List.map (fun point -> geographicPointPolygonPosition referenceSystem point polygons)
+                        |> pointPredicate polygonFirst
                     | None ->
                         match pointLineShapes first.Shape second.Shape with
                         | Some(lineFirst, points, lines) ->
-                            pointLinePredicate referenceSystem lineFirst points lines
+                            points
+                            |> List.map (fun point -> geographicPointLinePosition referenceSystem point lines)
+                            |> pointPredicate lineFirst
                         | None ->
                             match linework first.Shape, linework second.Shape, functionName with
                             | Some firstLines, Some secondLines, "ST_EQUALS" ->
