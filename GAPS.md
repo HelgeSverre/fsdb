@@ -620,6 +620,9 @@ combinations with geographic lines and polygons.
 follow the audited radian tolerance and empty-input semantics. Multipoint
 equality and overlap also account for the oracle's ordered lookup when
 near-equal coordinates form a chain.
+[Point-only collection predicates and directed line endpoints](torture/findings/2026-12-16-geographic-point-predicates.md)
+match the 7,650-case Linux ARM64 sample. Native macOS MySQL differs on
+nine near-equal multipoint equality cases.
 
 The [December 16 geographic comparison](torture/findings/2026-12-16-geographic-linux-distances.md)
 checks each platform against its own MySQL 8.4.11 build. The 189 near-hole
@@ -3798,6 +3801,8 @@ implementation effort:
    and line segmentation still differ.
    [Point-only predicates](torture/findings/2026-11-25-geographic-point-overlays.md#point-set-predicates)
    agree with the oracle for the audited near-equality, duplicate, and empty cases.
+   [Nested point collections](torture/findings/2026-12-16-geographic-point-predicates.md)
+   use the first representative of near-equal points in geographic predicates.
    [Point-only geometry collections](torture/findings/2026-11-25-geographic-point-overlays.md#point-only-geometry-collections)
    also participate in geographic overlays, including nested members and
    operation-specific result order. [Mixed geographic collections](torture/findings/2026-11-25-geographic-point-overlays.md#points-against-mixed-collections)

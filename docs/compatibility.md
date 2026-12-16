@@ -246,6 +246,12 @@ from an edge, [a line can intersect without touching, crossing or lying
 within the polygon](../torture/findings/2026-12-16-geographic-ring-position.md#a-line-beside-a-hole).
 Near a hole or a segment endpoint,
 [MySQL results can vary by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
+
+For geographic predicates, [point-only collections](../torture/findings/2026-12-16-geographic-point-predicates.md)
+can include nested points, multipoints and empty members. The first
+representative of near-equal points is retained. A shared endpoint of
+two connected lines is interior to their multiline, so a point there
+can satisfy `ST_Within` and fail `ST_Touches`.
 The [spatial gap ledger](../GAPS.md#3-built-in-functions) tracks the remaining
 differences and the reference systems tested for each operation.
 
