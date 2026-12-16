@@ -25,6 +25,24 @@ let private expectAffectedWithConditions context expected (session, result) =
     Expect.equal (conditionTriples session) expected (context + " diagnostics")
     session
 
+// Each mark is one bit, so the sum identifies the matching rows even
+// when two plans find the same number of adjacent keys.
+let private correlatedMarks extraSetup =
+    let setup =
+        [ "CREATE TABLE o(id INT PRIMARY KEY)"
+          "INSERT INTO o VALUES(1),(2)"
+          "CREATE TABLE i(owner INT, mark INT, k BIGINT, d DECIMAL(23,3), u BIGINT UNSIGNED)"
+          "INSERT INTO i VALUES(1,1,9007199254740992,9007199254740992,9007199254740992),
+                               (1,2,9007199254740993,9007199254740993,9007199254740993),
+                               (1,4,9007199254740994,9007199254740994,9007199254740994),
+                               (2,8,1,1,1),(2,16,0,0,0)" ]
+    let session = TestSupport.Sql.sessionWith (setup @ extraSetup)
+    fun source predicate first second warnings ->
+        let sql = $"SELECT (SELECT SUM(i.mark) FROM {source} WHERE i.owner=o.id AND {predicate}) AS n FROM o ORDER BY o.id"
+        let current, result = handle session sql
+        Expect.equal result (ResultSet([ "n" ], [ [ first ]; [ second ] ])) sql
+        Expect.equal (conditionTriples current) warnings sql
+
 let private promoteParent =
     "CREATE FUNCTION promote_parent() RETURNS INT DETERMINISTIC MODIFIES SQL DATA BEGIN UPDATE parent SET n=3 WHERE n=2; RETURN 3; END"
 
@@ -1853,21 +1871,8 @@ let tests =
 
           testCase "correlated comparisons preserve fractional tails when choosing adjacent keys"
           <| fun _ ->
-              let session =
-                  TestSupport.Sql.sessionWith
-                      [ "CREATE TABLE o(id INT PRIMARY KEY)"
-                        "INSERT INTO o VALUES(1),(2)"
-                        "CREATE TABLE i(owner INT, mark INT, k BIGINT, d DECIMAL(23,3), u BIGINT UNSIGNED)"
-                        "INSERT INTO i VALUES(1,1,9007199254740992,9007199254740992,9007199254740992),
-                                             (1,2,9007199254740993,9007199254740993,9007199254740993),
-                                             (1,4,9007199254740994,9007199254740994,9007199254740994),
-                                             (2,8,1,1,1),(2,16,0,0,0)" ]
-              let checkFrom source predicate first second =
-                  let sql = $"SELECT (SELECT SUM(i.mark) FROM {source} WHERE i.owner=o.id AND {predicate}) AS n FROM o ORDER BY o.id"
-                  let current, result = handle session sql
-                  Expect.equal result (ResultSet([ "n" ], [ [ first ]; [ second ] ])) sql
-                  Expect.isEmpty (conditionTriples current) sql
-              let check = checkFrom "i"
+              let expect = correlatedMarks []
+              let check predicate first second = expect "i" predicate first second []
               let bound = "'9007199254740993.00000000000001'"
               for column in [ "i.k"; "i.u" ] do
                   check $"{column}={bound}" (Some "4") None
@@ -1885,36 +1890,28 @@ let tests =
                   check $"{column}='1.000000000000000000000000000001'" None None
               check "i.d<'-1e-80'" None (Some "16")
               check "i.d+0<'-1e-80'" None None
-              let derived = checkFrom "(SELECT * FROM i LIMIT 999) i"
-              derived "i.k+0='9007199254740993'" (Some "3") None
-              derived $"i.k+0 IN ({bound},'8')" (Some "4") None
-              let sql = "SELECT (SELECT SUM(i.mark) FROM (SELECT * FROM i LIMIT 999) i WHERE i.owner=o.id AND i.d+0 BETWEEN '1e-82' AND '1e-82') AS n FROM o ORDER BY o.id"
-              let current, result = handle session sql
-              Expect.equal result (ResultSet([ "n" ], [ [ None ]; [ Some "16" ] ])) sql
-              Expect.equal (conditionTriples current) [ truncatedDecimal "1e-82" ] sql
+              check "i.d='1e-81'" None None
+              expect "i" "i.d='1e-82'" None (Some "16") [ truncatedDecimal "1e-82" ]
+
+          testCase "materialized correlated lookups retain candidates in the comparison domain"
+          <| fun _ ->
+              let check = correlatedMarks [] "(SELECT * FROM i LIMIT 999) i"
+              check "i.k+0='9007199254740993'" (Some "3") None []
+              check "i.k+0 IN ('9007199254740993.00000000000001','8')" (Some "4") None []
+              check "i.d+0 BETWEEN '1e-82' AND '1e-82'" None (Some "16") [ truncatedDecimal "1e-82" ]
 
           testCase "correlated quoted IN keeps the stored index key separate from list comparison"
           <| fun _ ->
-              let session =
-                  TestSupport.Sql.sessionWith
-                      [ "CREATE TABLE o(id INT PRIMARY KEY)"
-                        "INSERT INTO o VALUES(1),(2)"
-                        "CREATE TABLE i(owner INT, mark INT, k BIGINT, d DECIMAL(23,3), u BIGINT UNSIGNED,
-                                        KEY by_k(k), KEY by_d(d), KEY by_u(u))"
-                        "INSERT INTO i VALUES(1,1,9007199254740992,9007199254740992,9007199254740992),
-                                             (1,2,9007199254740993,9007199254740993,9007199254740993),
-                                             (1,4,9007199254740994,9007199254740994,9007199254740994),
-                                             (2,8,1,1,1),(2,16,0,0,0),
-                                             (2,32,-1,-1,18446744073709551615),(2,64,-2,-2,18446744073709551614)" ]
+              let expect =
+                  correlatedMarks
+                      [ "INSERT INTO i VALUES(2,32,-1,-1,18446744073709551615),(2,64,-2,-2,18446744073709551614)"
+                        "ALTER TABLE i ADD KEY by_k(k), ADD KEY by_d(d), ADD KEY by_u(u)" ]
               let check predicate indexed scanned =
-                  for hint, (first, second) in
-                      [ "", indexed
-                        "FORCE INDEX(by_k,by_d,by_u)", indexed
-                        "IGNORE INDEX(by_k,by_d,by_u)", scanned ] do
-                      let sql = $"SELECT (SELECT SUM(i.mark) FROM i {hint} WHERE i.owner=o.id AND {predicate}) AS n FROM o ORDER BY o.id"
-                      let current, result = handle session sql
-                      Expect.equal result (ResultSet([ "n" ], [ [ first ]; [ second ] ])) sql
-                      Expect.isEmpty (conditionTriples current) sql
+                  for source, (first, second) in
+                      [ "i", indexed
+                        "i FORCE INDEX(by_k,by_d,by_u)", indexed
+                        "i IGNORE INDEX(by_k,by_d,by_u)", scanned ] do
+                      expect source predicate first second []
               check "i.d IN ('9007199254740993','10')" (Some "2", None) (Some "3", None)
               check "i.k IN ('9007199254740993.1','10')" (None, None) (Some "4", None)
               check "i.k IN ('9007199254740993','1.1')" (Some "2", None) (Some "3", None)

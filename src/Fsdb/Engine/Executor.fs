@@ -1005,6 +1005,11 @@ type private NumericStringDomain =
     | DecimalOperand
     | DoubleOperand
 
+type private BigIntStringBound =
+    { Comparison: Value
+      KeyWarnings: string list
+      DoubleWarnings: string list }
+
 type private HavingCountSelects =
     { Nullable: SelectStmt
       Matched: SelectStmt
@@ -1178,9 +1183,12 @@ let private bigIntStringBound unsigned text =
     let warning = if truncated then [ text ] else []
     let key = roundedStringKey 0 text |> Option.filter (inBigIntRange unsigned)
     match key with
-    | Some value when Value.toDouble (VDecimal value) = number -> VDecimal value, warning, []
-    | Some _ -> VDouble number, warning, warning
-    | None -> VDouble number, [], warning
+    | Some value when Value.toDouble (VDecimal value) = number ->
+        { Comparison = VDecimal value; KeyWarnings = warning; DoubleWarnings = [] }
+    | _ ->
+        { Comparison = VDouble number
+          KeyWarnings = if key.IsSome then warning else []
+          DoubleWarnings = warning }
 
 let private correlatedStringBound domain expression text =
     match domain with
@@ -1188,10 +1196,12 @@ let private correlatedStringBound domain expression text =
         recordCorrelatedNumericWarnings expression "DECIMAL" (Value.decimalStringWarnings text)
         VString text
     | BigIntField unsigned ->
-        let bound, setup, fallback = bigIntStringBound unsigned text
-        let warnings = if metadataProbe.Value || Diagnostics.isSuppressed () then setup else setup @ fallback
+        let bound = bigIntStringBound unsigned text
+        let warnings =
+            if metadataProbe.Value || Diagnostics.isSuppressed () then bound.KeyWarnings
+            else bound.KeyWarnings @ bound.DoubleWarnings
         recordCorrelatedNumericWarnings expression "DOUBLE" warnings
-        bound
+        bound.Comparison
     | DoubleOperand ->
         let number, truncated = Value.coerceLeadingDouble text
         if truncated then recordCorrelatedNumericWarnings expression "DOUBLE" [ text ]
@@ -1200,8 +1210,8 @@ let private correlatedStringBound domain expression text =
 let private normalizeBigIntInList unsigned operand first candidates =
     let convert = function
         | LiteralValue(VString text) ->
-            let bound, setup, fallback = bigIntStringBound unsigned text
-            Lit bound, setup, fallback
+            let bound = bigIntStringBound unsigned text
+            Lit bound.Comparison, bound.KeyWarnings, bound.DoubleWarnings
         | other -> other, [], []
     let values, setup, fallback = candidates |> List.map convert |> List.unzip3
     let warnings = List.concat setup @ List.concat fallback
@@ -13912,17 +13922,21 @@ and private prepareWhereMatches
             directComparison eager evaluateBound op left right true
             |> Option.orElseWith (fun () -> directComparison eager evaluateBound op right left false)
             |> Option.defaultWith (fun () -> evaluate expression)
-        | Between(value, (LiteralValue(VString text) as lo), hi)
-            when correlatedBounds && lo = hi && (tryNumericStringDomain context value).IsSome ->
-            // The optimizer tries both endpoints before folding a constant
-            // interval to equality. A rejected key is tried again by equality.
+        | Between(value, (LiteralValue(VString text) as lo), hi) when correlatedBounds && lo = hi ->
             match tryNumericStringDomain context value with
-            | Some(BigIntField unsigned) ->
-                let _, setup, fallback = bigIntStringBound unsigned text
-                let warnings = if List.isEmpty fallback then setup else setup @ setup
-                recordCorrelatedNumericWarnings hi "DOUBLE" warnings
-            | _ -> ()
-            prepare eager evaluateBound (BinOp(Eq, value, lo))
+            | None -> evaluate expression
+            | Some domain ->
+                // MySQL checks both endpoints, then folds to equality.
+                // Only a rejected BIGINT key needs another conversion.
+                match domain with
+                | BigIntField unsigned ->
+                    let bound = bigIntStringBound unsigned text
+                    let extra =
+                        if bound.DoubleWarnings.IsEmpty then bound.KeyWarnings
+                        else bound.KeyWarnings @ bound.KeyWarnings
+                    recordCorrelatedNumericWarnings hi "DOUBLE" extra
+                | _ -> ()
+                prepare eager evaluateBound (BinOp(Eq, value, lo))
         | In(value, [ LiteralValue(VString _) as candidate ])
             when correlatedBounds && (tryNumericStringDomain context value).IsSome ->
             directComparison eager evaluateBound Eq value candidate true
@@ -18774,7 +18788,7 @@ and private storedFunctionalColumnFor registry tref expression =
     |> Option.bind (fun (column, transform) ->
         transform |> Option.map (fun transform -> column.ToLowerInvariant(), transform))
 
-and private inProbesWithEligible indexedColumn eligible valueFor (whereExpr: Expr option) : IndexInProbe list =
+and private inProbesWithEligible indexedColumn eligible converterFor (whereExpr: Expr option) : IndexInProbe list =
     let candidateTuple indexedExpressions candidate =
         match indexedExpressions, candidate with
         | [ _ ], expression -> Some [ expression ]
@@ -18795,7 +18809,7 @@ and private inProbesWithEligible indexedColumn eligible valueFor (whereExpr: Exp
             |> tryAllSome
             |> Option.filter eligible
             |> Option.bind (fun columns ->
-                let convert = valueFor candidates
+                let convert = converterFor candidates
                 candidates
                 |> List.map (candidateTuple indexedExpressions >> Option.bind (List.map2 convert columns >> tryAllSome))
                 |> tryAllSome
