@@ -983,7 +983,9 @@ let private geographicWindingPosition referenceSystem windingPoint path =
     let mutable antipodalCount = 0
     let mutable touches = false
     let side first second query =
-        if query = first || query = second || first = second then 0
+        // Only compare endpoints after the winding test has selected the
+        // edge. A near-equal longitude can still lie beyond its extent.
+        if first = second || equalGeographicCoordinates query first || equalGeographicCoordinates query second then 0
         else
             let queryAzimuth = platformAzimuths flattening first query |> fst
             let segmentAzimuth = platformAzimuths flattening first second |> fst

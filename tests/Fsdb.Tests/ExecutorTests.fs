@@ -19869,6 +19869,9 @@ let tests =
                     let beyond = "POINT(0 0.00000000000002)"
                     check beyond "LINESTRING(0 0,0 4)" "0" "0" "0"
                     check beyond "LINESTRING(0 4,0 0)" "1" "0" "1"
+                    let nearEast = "POINT(0 124.00000000000001)"
+                    check nearEast "LINESTRING(0 124,1 128)" "1" "1" "0"
+                    check nearEast "LINESTRING(0 124,1 120)" "0" "0" "0"
 
                 testCase "a geographic point on an equatorial hole edge touches the polygon"
                 <| fun _ ->
