@@ -20473,6 +20473,56 @@ let tests =
                     let shell = "POLYGON((60 2,60 1,62 1,62 2,61 2,60 2))"
                     expectGeographicTurn store shell "61 1.9999999999999998" "60.5 1.9999999999999998" Crossing
 
+                testCase "geographic meridian turns test the directed extent when distance rounds to zero"
+                <| fun _ ->
+                    let store = newStore ()
+                    let low, middle, high = "0.5 0.4999999999999", "2 0.4999999999999", "3.5 0.4999999999999"
+                    expectGeographicTurn store meridianShell low middle Touching
+                    expectGeographicTurn store meridianShell middle high Disjoint
+                    expectGeographicTurn store meridianHole low high Touching
+                    let a, b = "0.5 0.5000000000001", "2 0.5000000000001"
+                    expectGeographicTurn store meridianShell a b Inside
+                    expectGeographicTurn store meridianShell b a Touching
+                    expectGeographicTurn store meridianHole a b Touching
+
+                testCase "geographic meridian turns preserve crossings of intervening boundaries"
+                <| fun _ ->
+                    let store = newStore ()
+                    let a, b = "0.5 1e-07", "3.5 1e-07"
+                    let hole = "POLYGON((0 0,0 5,4 5,4 0,0 0),(1 5e-08,3 5e-08,3 3,1 3,1 5e-08))"
+                    let notch = "POLYGON((0 0,0 5,1 5,1 5e-08,3 5e-08,3 5,4 5,4 0,0 0))"
+                    for area in [ hole; notch ] do
+                        expectGeographicTurn store area a b Crossing
+                        expectGeographicTurn store area b a Crossing
+                    expectGeographicTurn store "POLYGON((0 0,0 5,4 5,4 0,0 0))" a b Inside
+
+                testCase "geographic meridian turns include the sloping edge at the far end"
+                <| fun _ ->
+                    let store = newStore ()
+                    let ring = "(0.5 0.5,3.5 0.5,3 3.5,1 3.5,0.5 0.5)"
+                    let shell = $"POLYGON({ring})"
+                    let hole = $"POLYGON((0 0,0 4,4 4,4 0,0 0),{ring})"
+                    let a, b = "0.5 0.49999999999999", "3.3 0.49999999999999"
+                    expectGeographicTurn store hole a b Inside
+                    expectGeographicTurn store hole b a Inside
+                    let c, d = "0.7 0.50000000000001", "3.5 0.50000000000001"
+                    expectGeographicTurn store shell c d Crossing
+                    expectGeographicTurn store shell d c Crossing
+
+                testCase "geographic meridian turns use the same bearings for winding and crossing"
+                <| fun _ ->
+                    let store = newStore ()
+                    let hole = "POLYGON((24 0,24 4,28 4,28 0,24 0),(25 1,27 1,27 3,25 3,25 1))"
+                    let start = "25 1.000001"
+                    let sql = $"SELECT ST_Within(ST_GeomFromText('POINT({start})',4326),ST_GeomFromText('{hole}',4326))"
+                    Expect.equal (TestSupport.Sql.rows store sql) [ [ Some(geographicOracle "1" "0") ] ] start
+                    expectGeographicTurn store hole start "27 1.000001" (geographicOracle Crossing Disjoint)
+
+                    let polar = "POLYGON((-80 0,-80 4,-76 4,-76 0,-80 0),(-79 1,-77 1,-77 3,-79 3,-79 1))"
+                    let a, b = "-79 2.9999998", "-77 2.9999998"
+                    expectGeographicTurn store polar a b Crossing
+                    expectGeographicTurn store polar b a Crossing
+
                 testCase "geographic meridians can align at high latitudes despite different input longitudes"
                 <| fun _ ->
                     let store = newStore ()
