@@ -201,10 +201,16 @@ each statement. In an open SERIALIZABLE transaction, ordinary table reads
 use shared locking in the covered paths. A writer can commit alongside
 disjoint changes when it retains locks for every read. This includes
 supported primary-key reads, point writes and some joined-view updates.
-If any read lacks that protection, Fsdb validates the whole snapshot.
-An aggregate, subquery or trigger can then lead to error 1205 at commit
-even when MySQL would block the competing statement. See
-[SERIALIZABLE commit behavior](../torture/findings/2026-12-16-serializable-commits.md).
+See [SERIALIZABLE commit behavior](../torture/findings/2026-12-16-serializable-commits.md).
+
+Simple aggregates lock the input rows they visit. For example, a count can
+protect the entire primary range even when an offset discards its only
+result. A scalar lookup can hold a lock on a second table, including in
+`SET`, an `UPDATE` assignment or a simple `BEFORE UPDATE` trigger. The
+[shared read examples](../torture/findings/2026-12-16-serializable-reads.md)
+show which isolation levels block a competing writer. An uncovered grouped
+read or a more complex trigger can still require full snapshot validation
+and lead to error 1205 at commit.
 
 Audited primary-key seeks, ranges, and clustered scans coordinate row locks
 with insertion gaps. An ordered range without `LIMIT` can lock a neighboring

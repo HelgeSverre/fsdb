@@ -373,7 +373,8 @@ depends on the selected isolation level:
 - read uncommitted also composes active private deltas into that statement
   view;
 - serializable acquires shared locks for ordinary table reads in an open
-  transaction. The covered index paths also protect insertion gaps.
+  transaction. Supported [aggregates and scalar subqueries](torture/findings/2026-12-16-serializable-reads.md)
+  lock their inputs. The covered index paths also protect insertion gaps.
 
 Writes remain private until commit at every isolation level. Within each
 affected database, commit performs a row-level three-way merge so disjoint

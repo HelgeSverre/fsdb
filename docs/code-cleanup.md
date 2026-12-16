@@ -237,7 +237,7 @@ isolation policies, and XA recovery.
 | A2 | A pending insert on the preserved side supplies a new join key. The old update changed zero rows. | Fixed in `2a1af375`. The partner ends at 694. |
 | A3 | A second joined table supplies a delta by secondary key. The old update skipped an insert or used a row that moved out. | Fixed in `1ac59b05`. Commit and rollback have distinct assertions. |
 | A4 | A shorter competing index blocked unrelated rows. Missing keys failed to protect the insertion gap. | Covered in `7f5ae776`, including three matching primary keys in one secondary lookup. |
-| A5 | A disjoint commit invalidated the first SERIALIZABLE writer's snapshot even when all reads held locks. | Fixed for [the audited joined-view schedules](../torture/findings/2026-12-16-serializable-commits.md) in `4257d7e5`. The COUNT write-skew and SET subquery regressions guard the conservative path. |
+| A5 | A disjoint commit invalidated the first SERIALIZABLE writer's snapshot even when all reads held locks. | Fixed for [the audited joined-view schedules](../torture/findings/2026-12-16-serializable-commits.md) in `4257d7e5`. [Shared input locks](../torture/findings/2026-12-16-serializable-reads.md) now cover the COUNT and SET cases. Grouped reads still test the fallback. |
 
 The three discovery reviews at `2a1af375` followed key identity, lock
 reopening and test coverage. They prompted explicit checks for nonunique

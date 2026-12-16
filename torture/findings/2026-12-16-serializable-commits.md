@@ -89,6 +89,9 @@ check waits using the lock graph and verify the final rows.
 
 ## Remaining differences
 
+The [shared read follow-up](2026-12-16-serializable-reads.md) resolves all
+13 differences recorded here. The results below describe `4257d7e5`.
+
 The remaining 13 schedules use an aggregate, a subquery in `SET`, `SELECT`
 or `UPDATE`, or a trigger. For example, A reads `SELECT COUNT(*) FROM other`
 inside a writing transaction and B inserts into `other`. MySQL blocks B and
