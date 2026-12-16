@@ -606,7 +606,7 @@ limited derived sources and limited or `TEMPTABLE` views use the exposed alias.
 
 | Missing family | Functions | Impact |
 |---|---|---|
-| Remaining spatial behavior | geographic point-set crossing of lines and polygons now uses member positions; [geographic line/line crossing, touching, overlap, containment, and equality](torture/findings/2026-10-11-geographic-line-topology-oracle.md) now cover audited cases; [geographic line/polygon crossing, touching, and containment](torture/findings/2026-10-11-geographic-line-polygon-topology.md) also cover audited cases; [geographic polygon/polygon topology](torture/findings/2026-10-11-geographic-polygon-topology.md) covers audited overlap, containment, touching, and equality; the [current edge audit](torture/findings/2026-11-06-geographic-residual-vertex-audit.md#reduced-length-operation-order) matches all 100 seeded point-to-line distances, all 36 added short-corner crossings, and all 189 near-hole point distances, no point relation mismatches, no mismatch across four near-exterior controls or 49 polar-corner points, and no line relation mismatches across 448 cases in each direction; the original 1,000 seeded cases match in both directions; a fresh wider run matches all 5,000 cases in each direction; broader near-tangent crossings and unsampled geodesic path deviations, other non-point topology, and reference systems beyond the audited EPSG subset remain | low |
+| Remaining spatial behavior | Geographic point sets use member positions for crossing. Audited predicates cover [line/line](torture/findings/2026-10-11-geographic-line-topology-oracle.md), [line/polygon](torture/findings/2026-10-11-geographic-line-polygon-topology.md) and [polygon/polygon](torture/findings/2026-10-11-geographic-polygon-topology.md) pairs. [Near-hole contacts and a short GRS 1980 distance](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences) still differ. Coverage remains partial for near-tangent crossings, geodesic paths, non-point topology and other reference systems. | low |
 
 The [November 26 geographic relation recheck](torture/findings/2026-11-06-geographic-residual-vertex-audit.md#november-26-line-relation-recheck)
 matches all 448 original near-edge line/polygon cases and all 5,000
@@ -621,41 +621,19 @@ follow the audited radian tolerance and empty-input semantics. Multipoint
 equality and overlap also account for the oracle's ordered lookup when
 near-equal coordinates form a chain.
 
-The [geographic strategy follow-up](torture/findings/2026-10-14-geographic-edge-topology-audit.md#geographic-strategy-follow-up)
-found zero distance on both engines for its line mismatches,
-including the MySQL case that reports no intersection. MySQL's point/area and
-line/area relations use distinct Boost geographic strategies; reproducing
-those decisions is the next spatial implementation step. The polar point
-audit also finds MySQL distance zero for standalone and combined rings even
-when its point relation reports disjointness, so distance is not a substitute
-for that strategy. The hole-winding follow-up resolves the finer polar-corner
-grid; a separate near-hole point relation still differs.
-The [remaining polar point trace](torture/findings/2026-11-04-geographic-cross-track-trial.md#remaining-polar-point-trace)
-shows why unioning standalone hole classifications is insufficient: it fixes
-one point while breaking another. The pinned Boost polygon dispatcher also
-tests rings separately; corrected hole order and geographic side calculation
-remain the next point-relation investigation.
-The [polar ring-role control](torture/findings/2026-11-04-geographic-cross-track-trial.md#polar-ring-role-control)
-pins both residual polar points under standalone and combined hole windings;
-using the standalone result for holes fixes one point but increases mismatches
-in the broader edge oracle, so that trial was reverted.
-The [cross-track reduced-length probe](torture/findings/2026-11-05-geographic-cross-track-reduced-length.md)
-reproduced a distance mismatch with Boost 1.84, which matches MySQL. The
-follow-up identified contracted Andoyer azimuth arithmetic and a radian-native
-cross-track inverse step as the joint cause of that zero-distance difference.
-Five near-hole point distances still differ; broader edge and topology
-behavior remains to resolve.
-The [residual vertex audit](torture/findings/2026-11-06-geographic-residual-vertex-audit.md)
-traced five point-to-vertex mismatches to MySQL's SRS angular unit and a
-fused Andoyer cosine sum. Those vertex distances now match. Keeping the
-cross-track Newton distances in radians reduced the polygon oracle from seven
-to five mismatches. Four remaining cases differ on hole-segment distance and
-one on polygon classification. An isolated SRS-unit change to the cross-track
-entry coordinates did not help and was reverted.
-The expanded [near-hole distance oracle](torture/findings/2026-10-14-geographic-edge-topology-audit.md#geographic-strategy-follow-up)
-finds 34 point-to-polygon distance mismatches across 189 points. Reversing
-ring traversal globally or only for polygon distance does not reduce that
-count without changing other MySQL-compatible distances.
+The [December 16 geographic comparison](torture/findings/2026-12-16-geographic-linux-distances.md)
+checks each platform against its own MySQL 8.4.11 build. The 189 near-hole
+points now agree on both relations and distances on Linux ARM64, Linux x64
+and macOS ARM64. The [earlier distance counts](torture/findings/2026-11-06-geographic-residual-vertex-audit.md#reduced-length-operation-order)
+describe intermediate revisions. The [polar ring controls](torture/findings/2026-11-04-geographic-cross-track-trial.md#polar-ring-role-control)
+and [geographic strategy comparison](torture/findings/2026-10-14-geographic-edge-topology-audit.md#geographic-strategy-follow-up)
+show why a rounded distance of zero cannot decide intersection.
+
+A wider sweep still found 23 of 2,808 directed line/polygon relations
+different on each Linux architecture and 26 on macOS. Of 13,784 distance
+comparisons, one on macOS differed by at least a centimetre. Both Linux
+runs agreed within that tolerance. The [remaining SQL examples](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences)
+isolate the contact and distance cases.
 
 [`ST_DISTANCE_SPHERE` with a large finite radius](torture/findings/2026-10-17-spherical-radius-overflow.md)
 now retains finite and zero point-set distances and reports MySQL error 3049
@@ -3872,39 +3850,19 @@ implementation effort:
    [machine-precision offsets](torture/findings/2026-10-14-geographic-edge-topology-audit.md#near-machine-precision-hole-edge-offsets)
    no longer allow crossing without an intersection, but MySQL's
    intersection and distance thresholds still differ from fsdb's.
-   A [point-distance decomposition](torture/findings/2026-10-14-geographic-edge-topology-audit.md#point-distance-decomposition-2026-11-04)
-   shows that all 34 sampled polygon-distance mismatches are already present
-   against the standalone hole line, narrowing that part of the gap to
-   geographic point-to-segment distance.
-   A segment-level probe finds different nearest hole edges in 10 of those 34
-   cases; MySQL's Boost geographic cross-track strategy is the concrete
-   algorithmic target.
-   A [cross-track refinement](torture/findings/2026-11-04-geographic-cross-track-trial.md)
-   reduces the near-hole distance differences from 34 to 22 of 189 while
-   preserving the audited relation counts. Longitude endpoint ordering then
-   resolves all 44 mismatches in the 100-case seeded point-to-line sample,
-   with 23 near-hole distance mismatches.
-   [Meridian endpoint ordering](torture/findings/2026-11-04-geographic-cross-track-trial.md#meridian-endpoint-ordering-follow-up)
-   further reduces near-hole distance differences to 10 of 189, while the
-   seeded point-to-line corpus remains at zero mismatches after longitude
-   endpoint ordering. A [spherical-seed operation-order check](torture/findings/2026-11-04-geographic-cross-track-trial.md#spherical-seed-operation-order-check)
-   left all residual counts unchanged. A [first-point and radian-path control](torture/findings/2026-11-04-geographic-cross-track-trial.md#first-newton-point-and-radian-path-control)
-   also found no gain by itself. The [contracted azimuth and radian-native
-   refinement](torture/findings/2026-11-05-geographic-cross-track-reduced-length.md#contracted-azimuth-and-radian-native-refinement)
-   resolves the zero-distance edge and lowered the residual near-hole distance
-   count to eight of 189 at that revision, while all 100 seeded point-to-line distances matched.
-   An [earlier rerun and winding-role control](torture/findings/2026-11-06-geographic-polar-hole-current-head.md)
-   measured five of 189 near-hole distance differences, 12 of 412 line
-   relations, and one of 189 point relations. Switching all holes to the
-   standalone-ring winding role regresses those relation counts and was reverted.
-   A recorded Release replay of the [geographic edge oracle](torture/findings/2026-11-06-geographic-residual-vertex-audit.md)
-   found 11/448 line/polygon relation differences, with zero differences in
-   189 point relations, 189 near-hole point distances, 49 polar-corner points,
-   and 100 seeded point-to-line distances. The two long-edge disagreements in
-   the earlier 300-ring validity corpus are now resolved by the
-   [shared-endpoint and Sjöberg corrections](torture/findings/2026-11-17-geographic-intersection-fix.md);
-   the expanded 3,000-ring corpus agrees.
-   Numerical and topology gaps remain open.
+   The [point-distance decomposition](torture/findings/2026-10-14-geographic-edge-topology-audit.md#point-distance-decomposition-2026-11-04)
+   traced the original 34 near-hole differences to the standalone hole line.
+   [Endpoint ordering](torture/findings/2026-11-04-geographic-cross-track-trial.md#meridian-endpoint-ordering-follow-up),
+   [radian refinement](torture/findings/2026-11-05-geographic-cross-track-reduced-length.md),
+   and [vertex arithmetic](torture/findings/2026-11-06-geographic-residual-vertex-audit.md)
+   narrowed the differences. The [winding control](torture/findings/2026-11-06-geographic-polar-hole-current-head.md)
+   exposed regressions when all holes used standalone-ring orientation.
+   The [platform comparison](torture/findings/2026-12-16-geographic-linux-distances.md)
+   now matches the original point and line samples. It records remaining
+   differences for lines just inside holes and a near-endpoint distance.
+   [Shared-endpoint and Sjöberg corrections](torture/findings/2026-11-17-geographic-intersection-fix.md)
+   fixed two long-edge failures in the earlier 300-ring validity corpus.
+   The expanded 3,000-ring corpus agrees.
    The coordinate-side line/polygon crossing candidates now retain ordered
    fractions, interpolated points, and boundary segments for the relation
    predicates. The overlay uses geodesic crossings and returns the short

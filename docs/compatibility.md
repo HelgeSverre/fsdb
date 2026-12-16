@@ -213,18 +213,31 @@ Scalar MBR predicates also include `MBRCovers` and `MBRCoveredBy`.
 | Area | Implemented operations |
 |---|---|
 | Constructors and accessors | Numeric `POINT(x, y)`, `ST_MakeEnvelope`, point coordinate getters and setters `ST_X` and `ST_Y`, and the geohash family `ST_GeoHash`, `ST_LatFromGeoHash`, `ST_LongFromGeoHash`, and `ST_PointFromGeoHash` |
-| Measurement | `ST_Area` for polygons and multipolygons, discrete `ST_FrechetDistance` for lines, and `ST_HausdorffDistance` for supported point and line types |
+| Distance and length | `ST_Distance` for supported point, line, and polygon combinations including geographic polygons with holes, `ST_Length` for lines, and `ST_Distance_Sphere` for points and multipoints |
+| Area and shape comparison | `ST_Area` for polygons and multipolygons, discrete `ST_FrechetDistance` for lines, and `ST_HausdorffDistance` for supported point and line types |
 | Validation and collection | `ST_IsSimple`, `ST_Validate`, planar `ST_Simplify`, and grouped or windowed `ST_Collect` |
 | Overlay | Intersection, union, difference, and symmetric difference for audited Cartesian and geographic shapes, including selected mixed collections |
 
-Supported geometry types and SRSs vary by function. Geographic topology
-and numerical edge cases still differ in some fixtures. The
-[spatial gap ledger](../GAPS.md#3-built-in-functions) links the operation-specific probes.
+With EPSG 4326, the default input order is latitude then longitude.
+Geographic `ST_Distance` returns metres unless you specify a supported
+linear unit. Here the point lies on the line at longitude 1, so the
+distance is zero.
 
 ```sql
+SELECT ST_Distance(
+  ST_GeomFromText('POINT(2 1)', 4326),
+  ST_GeomFromText('LINESTRING(1 1,3 1)', 4326)
+) AS metres;
+
 SELECT ST_Area(ST_GeomFromText('POLYGON((0 0,2 0,2 3,0 3,0 0))')) AS area,
        ST_GeoHash(10.75, 59.91, 8) AS geohash;
 ```
+
+Use `ST_Intersects` to test intersection. A short distance can round to
+zero even when the geometries are disjoint. Near a hole or a segment
+endpoint, [MySQL results can vary by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
+The [spatial gap ledger](../GAPS.md#3-built-in-functions) tracks the remaining
+differences and the reference systems tested for each operation.
 
 ## Full-text search
 

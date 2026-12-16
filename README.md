@@ -592,14 +592,13 @@ current boundaries live in [GAPS.md](GAPS.md).
 
 - Queries: joins including `NATURAL`/`USING`, derived and lateral tables,
   `GROUP BY`/`HAVING`, window functions, `UNION [ALL]`, expression subqueries,
-  ordinary and recursive CTEs, JSON paths, `JSON_TABLE`, planar and selected
-  geographic spatial predicates and overlays, configurable buffer strategies, and
-  EPSG 4326 point distance and line length with axis-order and linear-unit
-  handling, EPSG 3857/3395 projected planar distance and length,
-  `ST_Transform` among 4326/3857/3395, line interpolation across supported
-  SRSs, plus spherical
-  point and multipoint distance. The [spatial guide](docs/compatibility.md#spatial-sql)
-  lists the additional measurement, constructor, validation, and aggregation functions.
+  ordinary and recursive CTEs, JSON paths, and `JSON_TABLE`.
+- [Spatial SQL](docs/compatibility.md#spatial-sql) includes planar and selected
+  geographic predicates and overlays, configurable buffers, line interpolation,
+  and `ST_Transform` among EPSG 4326, 3857, and 3395. Measurements include
+  geographic point, line, and polygon distances, line length, projected
+  distance and length in 3857 and 3395, and spherical point and multipoint
+  distances. Supported units and axis order depend on the reference system.
 - Writes and schema: `INSERT`, `INSERT ... SELECT`, `REPLACE`, multi-table
   `UPDATE`/`DELETE`, generated columns, foreign keys, HASH partition metadata,
   persisted database character defaults, atomic multi-pair and cross-database table renames, foreign-server catalog
