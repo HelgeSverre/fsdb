@@ -7261,7 +7261,7 @@ let tests =
                     | other -> failtestf "expected the composite unique row, got %A" other
 
                     match runDefault store "EXPLAIN SELECT id FROM assignments WHERE team_id = 4 AND slot_id = 8" with
-                    | ResultSet(_, [ [ Some "1"; Some "SIMPLE"; Some "assignments"; None; Some "const"; Some "uq_team_slot"; Some "uq_team_slot"; Some "10"; Some "const,const"; Some "1"; Some "100.00"; None ] ]) ->
+                    | ResultSet(_, [ [ Some "1"; Some "SIMPLE"; Some "assignments"; None; Some "const"; Some "uq_team_slot"; Some "uq_team_slot"; Some "10"; Some "const,const"; Some "1"; Some "100.00"; Some "Using index" ] ]) ->
                         ()
                     | other -> failtestf "expected a composite const plan, got %A" other
 
@@ -7465,7 +7465,7 @@ let tests =
                     | other -> failtestf "expected a secondary-index range plan, got %A" other
 
                     match runDefault store "EXPLAIN SELECT id FROM indexed WHERE score >= 10 + 10 AND score < ABS(-40)" with
-                    | ResultSet(_, [ [ _; _; _; _; Some "range"; _; Some "ix_score"; _; _; Some "2"; _; Some "Using where" ] ]) ->
+                    | ResultSet(_, [ [ _; _; _; _; Some "range"; _; Some "ix_score"; _; _; Some "2"; _; Some "Using where; Using index" ] ]) ->
                         ()
                     | other -> failtestf "expected constant-expression bounds to use the range index, got %A" other
 
