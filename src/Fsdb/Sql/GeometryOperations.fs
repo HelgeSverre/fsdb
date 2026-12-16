@@ -1218,6 +1218,11 @@ let private tryGeographicSegmentCrossingWith rounding referenceSystem first seco
 
 let private tryGeographicSegmentCrossing = tryGeographicSegmentCrossingWith ContractedCrossing
 
+let private lineAreaCrossingRounding =
+    if usesPinnedLinuxGeographicRounding then LinuxOverlayCrossing else ContractedCrossing
+
+let private tryGeographicLineAreaCrossing = tryGeographicSegmentCrossingWith lineAreaCrossingRounding
+
 let private geographicSegmentsProperlyCross referenceSystem first second =
     tryGeographicSegmentCrossing referenceSystem first second |> Option.isSome
 
@@ -2121,10 +2126,14 @@ let private sampleGeographicLinePolygonTopology referenceSystem lines polygons =
           Touches = intersects && not hasInterior
           LineWithinPolygon = hasInterior && not hasOutside }
 
+let private geographicTurnMeasurements referenceSystem =
+    let _, flattening = geographicIntersectionSpheroid referenceSystem
+    let distance = andoyerDistance distanceMultiplyAdd false 1.0 flattening
+    let azimuth first last = distanceAzimuths flattening first last |> fst
+    distance, azimuth
+
 let private geographicTurnRejectsRoundedEndpoint referenceSystem source boundary =
-    let spheroid, flattening = geographicIntersectionSpheroid referenceSystem
-    let distance = geographicInverseDistanceRadians false spheroid
-    let azimuth first last = geographicSegmentAzimuthsRadians flattening first last |> fst
+    let distance, azimuth = geographicTurnMeasurements referenceSystem
     let a, b = geographicLatitudeOrderedSegment source
     let c, d = geographicLatitudeOrderedSegment boundary
     // A rounded coincidence is handled before the proper-intersection
@@ -2166,9 +2175,7 @@ let private geographicTurnArrivesFromInside side first following point sourceSta
     else side point following sourceStart = -1
 
 let private tryGeographicPairedTurns referenceSystem ((start, endpoint) as segment) rings =
-    let spheroid, flattening = geographicIntersectionSpheroid referenceSystem
-    let distance = geographicInverseDistanceRadians false spheroid
-    let azimuth first last = geographicSegmentAzimuthsRadians flattening first last |> fst
+    let distance, azimuth = geographicTurnMeasurements referenceSystem
     let a, b = geographicLatitudeOrderedSegment segment
     let sourceAzimuth = azimuth a b
     let coincides first last =
@@ -2206,7 +2213,7 @@ let private tryGeographicPairedTurns referenceSystem ((start, endpoint) as segme
     let tryMixed properEdge endpointEdge =
         let first, last = properEdge
         let first, last = geographicPointRadians first, geographicPointRadians last
-        tryGeographicSegmentCrossing referenceSystem segment properEdge
+        tryGeographicLineAreaCrossing referenceSystem segment properEdge
         |> Option.bind (fun point ->
             // The proper cut and the contact at b must be distinct turns.
             if boostGeoEqual (distance b point) 0.0
@@ -2217,7 +2224,7 @@ let private tryGeographicPairedTurns referenceSystem ((start, endpoint) as segme
                     boundary
                     |> List.exists (List.exists (fun edge ->
                         edge <> properEdge && edge <> endpointEdge
-                        && ((tryGeographicSegmentCrossing referenceSystem segment edge).IsSome
+                        && ((tryGeographicLineAreaCrossing referenceSystem segment edge).IsSome
                             || not (List.isEmpty (geographicSharedSegmentEndpoints referenceSystem segment edge)))))
                 if otherTurn then None
                 else
@@ -2266,7 +2273,7 @@ let private tryGeographicLineAreaTurns referenceSystem ((start, endpoint) as seg
     let crossings =
         edges
         |> Seq.choose (fun edge ->
-            tryGeographicSegmentCrossing referenceSystem segment edge
+            tryGeographicLineAreaCrossing referenceSystem segment edge
             // A solved intersection can still be rejected by the relation's endpoint rule.
             |> Option.filter (fun _ -> not (rejectsRoundedTurn edge))
             |> Option.map (fun point -> edge, point))
@@ -2277,9 +2284,7 @@ let private tryGeographicLineAreaTurns referenceSystem ((start, endpoint) as seg
         geographicSharedSegmentEndpoints referenceSystem segment edge |> List.isEmpty |> not
 
     let sourceStart, sourceEnd = geographicPointRadians start, geographicPointRadians endpoint
-    let intersectionDistance () =
-        let spheroid, _ = geographicIntersectionSpheroid referenceSystem
-        geographicInverseDistanceRadians false spheroid
+    let intersectionDistance () = geographicTurnMeasurements referenceSystem |> fst
 
     let directedPosition () =
         let distance = intersectionDistance ()

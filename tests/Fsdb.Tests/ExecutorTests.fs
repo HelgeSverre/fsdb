@@ -20144,7 +20144,7 @@ let tests =
                     let area = "POLYGON((63.49470848831635 -125.36064951331429,63.49470848831635 -123.07468354461439,63.75262171538674 -123.07468354461439,63.75262171538674 -125.36064951331429,63.49470848831635 -125.36064951331429),(63.55918679508395 -124.78915802113931,63.68814340861914 -124.78915802113931,63.68814340861914 -123.64617503678936,63.55918679508395 -123.64617503678936,63.55918679508395 -124.78915802113931))"
                     let a = "63.55918679508395 -123.64617626538595"
                     let b = "63.68814340861914 -123.64617626538595"
-                    expectGeographicTurn store area a b Touching
+                    expectGeographicTurn store area a b (geographicOracle Crossing Touching)
                     expectGeographicTurn store area b a Crossing
 
                 testCase "a proper geographic turn can be separated from a rounded endpoint"
@@ -20182,6 +20182,9 @@ let tests =
                     let area = "POLYGON((40 0,40 4,44 4,44 0,40 0),(41 1,43 1,43 3,41 3,41 1))"
                     expectGeographicTurn store area "41 2.99999" "43 2.99999" Touching
                     expectGeographicTurn store area "43 2.99999" "41 2.99999" Crossing
+                    let southern = "POLYGON((-72 0,-72 4,-68 4,-68 0,-72 0),(-71 1,-69 1,-69 3,-71 3,-71 1))"
+                    expectGeographicTurn store southern "-71 1.000001" "-69 1.000001" Crossing
+                    expectGeographicTurn store southern "-69 1.000001" "-71 1.000001" Touching
 
                 testCase "geographic line with a rejected turn follows its first point"
                 <| fun _ ->
@@ -20191,6 +20194,14 @@ let tests =
                     let inside = "-31.48666191289076 -69.61704067586956"
                     expectGeographicTurn store area outside inside Disjoint
                     expectGeographicTurn store area inside outside Inside
+
+                testCase "geographic endpoint rounding can reject the only turn along a meridian"
+                <| fun _ ->
+                    let store = newStore ()
+                    let area = "POLYGON((-55 0,-55 4,-51 4,-51 0,-55 0),(-54 1,-52 1,-52 3,-54 3,-54 1))"
+                    let south, north = "-54 2.999999", "-52 2.999999"
+                    expectGeographicTurn store area south north (geographicOracle Disjoint Crossing)
+                    expectGeographicTurn store area north south (geographicOracle Inside Crossing)
 
                 testCase "a solved geographic intersection can be rejected as a rounded turn"
                 <| fun _ ->
@@ -20212,16 +20223,18 @@ let tests =
                         for start, endpoint in [ first, last; last, first ] do
                             expectGeographicTurn store area start endpoint expected
 
-                testCase "geographic turns retain the separation from a nearby hole vertex"
+                testCase "geographic turns account for rounded separation from a nearby hole vertex"
                 <| fun _ ->
                     let store = newStore ()
-                    for polygon, first, last in
-                        [ "POLYGON((-32.70509094861362 -173.67760838979825,-32.70509094861362 -173.00663066532113,-30.56218198660672 -173.00663066532113,-30.56218198660672 -173.67760838979825,-32.70509094861362 -173.67760838979825),(-32.16936370811190 -173.50986395867898,-31.09790922710845 -173.50986395867898,-31.09790922710845 -173.17437509644040,-32.16936370811190 -173.17437509644040,-32.16936370811190 -173.50986395867898))",
-                          "-31.09790922710845 -173.17437516353817", "-32.16936370811190 -173.17437516353817"
-                          "POLYGON((-45.72724884151095 -119.90362220404167,-45.72724884151095 -118.49928781728492,-43.60480673981800 -118.49928781728492,-43.60480673981800 -119.90362220404167,-45.72724884151095 -119.90362220404167),(-45.19663831608771 -119.55253860735247,-44.13541726524124 -119.55253860735247,-44.13541726524124 -118.85037141397410,-45.19663831608771 -118.85037141397410,-45.19663831608771 -119.55253860735247))",
-                          "-44.13541726524124 -118.85037155440754", "-45.19663831608771 -118.85037155440754" ] do
-                        for start, endpoint in [ first, last; last, first ] do
-                            expectGeographicTurn store polygon start endpoint Crossing
+                    let area = "POLYGON((-32.70509094861362 -173.67760838979825,-32.70509094861362 -173.00663066532113,-30.56218198660672 -173.00663066532113,-30.56218198660672 -173.67760838979825,-32.70509094861362 -173.67760838979825),(-32.16936370811190 -173.50986395867898,-31.09790922710845 -173.50986395867898,-31.09790922710845 -173.17437509644040,-32.16936370811190 -173.17437509644040,-32.16936370811190 -173.50986395867898))"
+                    let a, b = "-31.09790922710845 -173.17437516353817", "-32.16936370811190 -173.17437516353817"
+                    expectGeographicTurn store area a b (geographicOracle Inside Crossing)
+                    expectGeographicTurn store area b a (geographicOracle Disjoint Crossing)
+
+                    let otherArea = "POLYGON((-45.72724884151095 -119.90362220404167,-45.72724884151095 -118.49928781728492,-43.60480673981800 -118.49928781728492,-43.60480673981800 -119.90362220404167,-45.72724884151095 -119.90362220404167),(-45.19663831608771 -119.55253860735247,-44.13541726524124 -119.55253860735247,-44.13541726524124 -118.85037141397410,-45.19663831608771 -118.85037141397410,-45.19663831608771 -119.55253860735247))"
+                    let c, d = "-44.13541726524124 -118.85037155440754", "-45.19663831608771 -118.85037155440754"
+                    expectGeographicTurn store otherArea c d Crossing
+                    expectGeographicTurn store otherArea d c Crossing
 
                 testCase "geographic line-polygon topology distinguishes crossing and boundaries"
                 <| fun _ ->
