@@ -6569,7 +6569,7 @@ let private compatibleEqualityColumns (left: ColumnDef) (right: ColumnDef) =
 // Each alternative keeps its own equality graph and optional join owners.
 // Limit the product of independent ORs. An unsupported or over-budget OR
 // contributes no bounds, but other conjuncts can still restrict the search.
-let private extendFullTextConstraints owners constraintFor paths predicate =
+let private extendJoinConstraints constraintFor paths predicate =
     let maxAlternatives = 64
     let rec extend paths = function
         | BinOp(And, left, right) ->
@@ -6582,9 +6582,12 @@ let private extendFullTextConstraints owners constraintFor paths predicate =
             | _ -> None
         | term ->
             constraintFor term
-            |> Option.map (fun bound -> paths |> List.map (fun path -> (owners, bound) :: path))
+            |> Option.map (fun bound -> paths |> List.map (fun path -> bound :: path))
 
     extend paths predicate |> Option.defaultValue paths
+
+let private extendFullTextConstraints owners constraintFor =
+    extendJoinConstraints (constraintFor >> Option.map (fun bound -> owners, bound))
 
 // A real document implies that every join on its optional side matched.
 // Ordinary equality and literal comparisons also require both operands to
@@ -40898,79 +40901,166 @@ let private outerViewBounds columns columnTypes equalities conditions =
 type private ViewKeyProbe =
     { Reference: TableRef
       Table: Table
-      Values: Value list }
-    member probe.TryClaims store = Storage.tryPrimaryWriteLockTargets store probe.Table probe.Values
+      Points: Value list list
+      ScanPrefix: Value list option }
 
-type private OuterViewPoint =
+    member probe.TryClaims store =
+        probe.Points
+        |> List.map (Storage.tryPrimaryWriteLockTargets store probe.Table)
+        |> tryAllSome
+        |> Option.map (fun claims ->
+            { RowIds = claims |> List.collect _.RowIds
+              Keys = claims |> List.collect _.Keys })
+
+type private ViewPrimary =
+    { Projection: PhysicalProjection
+      Parts: ((string * string) * ColumnDef) list }
+
+    member key.Probe points prefix =
+        { Reference = key.Projection.PhysicalTableRef
+          Table = key.Projection.PhysicalTable
+          Points = points
+          ScanPrefix = prefix }
+
+type private OuterViewKeys =
     { Driver: ViewKeyProbe
-      Partner: ViewKeyProbe }
+      Partner: ViewKeyProbe
+      DriverPredicates: Lazy<Expr list list> }
 
-let private tryOuterViewPoint store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
-    let primary input =
-        lockProjection store registry dbName input
-        |> Option.bind (fun projection ->
-            let source = projection.PhysicalTableRef
-            let keys = Storage.primaryKeyColumns projection.PhysicalTable
-            let projectedKey alias key =
-                projection.OutputColumns
-                |> List.choose (fun column ->
-                    tryPhysicalProjectionColumn projection column.Name
-                    |> Option.filter (fun stored -> equalsIgnoreCase stored.Name key && isPointLockKey stored.Type)
-                    |> Option.map (fun stored -> mutationColumnKey (alias, column.Name), stored))
-                |> List.tryExactlyOne
-            match FromItem.tryQualifier input with
-            | Some alias when not keys.IsEmpty && source.IndexHints.IsEmpty && source.Partitions.IsEmpty ->
-                keys |> List.map (projectedKey alias) |> tryAllSome |> Option.map (fun keys -> projection, keys)
-            | _ -> None)
+let private tryViewPrimary store registry dbName input =
+    lockProjection store registry dbName input
+    |> Option.bind (fun projection ->
+        let source = projection.PhysicalTableRef
+        let keys = Storage.primaryKeyColumns projection.PhysicalTable
+        let projectedKey alias key =
+            projection.OutputColumns
+            |> List.choose (fun column ->
+                tryPhysicalProjectionColumn projection column.Name
+                |> Option.filter (fun stored -> equalsIgnoreCase stored.Name key && isPointLockKey stored.Type)
+                |> Option.map (fun stored -> mutationColumnKey (alias, column.Name), stored))
+            |> List.tryExactlyOne
+        match FromItem.tryQualifier input with
+        | Some alias when not keys.IsEmpty && source.IndexHints.IsEmpty && source.Partitions.IsEmpty ->
+            keys
+            |> List.map (projectedKey alias)
+            |> tryAllSome
+            |> Option.map (fun parts -> { Projection = projection; Parts = parts })
+        | _ -> None)
 
-    let resolve (join: Join) (source, leftKeys) (target, rightKeys) =
-        let edges =
-            join.On |> conjuncts |> qualifiedColumnEqualities
-            |> List.map (fun (left, right) -> mutationColumnKey left, mutationColumnKey right)
-        let joined ((_, x) as left) ((_, y) as right) =
-            match join.Kind, join.Using with
-            | (NaturalLeftJoin | NaturalRightJoin), _ -> x = y
-            | _, keys when not keys.IsEmpty -> x = y && List.exists (equalsIgnoreCase x) keys
-            | _ -> List.contains (left, right) edges || List.contains (right, left) edges
+let private viewKeyEdges (join: Join) (left: ViewPrimary) (right: ViewPrimary) conditions =
+    let explicit =
+        conditions |> qualifiedColumnEqualities
+        |> List.map (fun (a, b) -> mutationColumnKey a, mutationColumnKey b)
+    let joined ((_, x) as a) ((_, y) as b) =
+        match join.Kind, join.Using with
+        | (NaturalLeftJoin | NaturalRightJoin), _ -> x = y
+        | _, keys when not keys.IsEmpty -> x = y && List.exists (equalsIgnoreCase x) keys
+        | _ -> List.contains (a, b) explicit || List.contains (b, a) explicit
 
-        // A bound on the optional input is usable only when the outer query
-        // itself requires a non-NULL match. The view's ON alone cannot do that.
-        let required =
+    [ for a, first in left.Parts do
+        for b, second in right.Parts do
+            if joined a b && compatibleEqualityColumns first second then yield a, b ]
+
+let private tryViewKeyScan store (key: ViewPrimary) parts =
+    let prefix = parts |> List.takeWhile Option.isSome |> List.choose id
+    let matches row =
+        List.forall2 (fun expected value ->
+            expected |> Option.forall (fun bound -> Storage.comparePrimaryRangeValues None bound value = 0)) parts row
+    if key.Projection.Steps.IsEmpty && key.Parts |> List.forall (fun (_, column) -> Storage.isIntegerKeyType column.Type) then
+        Storage.tryPrimaryPrefixKeys store key.Projection.PhysicalTable prefix
+        |> Option.map (fun (canonical, rows) -> key.Probe (List.filter matches rows) (Some canonical))
+    else None
+
+let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
+    let resolve (join: Join) (left: ViewPrimary) (right: ViewPrimary) =
+        let exposed =
             view.Expressions
             |> Map.toList
             |> List.choose (function
-                | name, QualifiedCol(owner, column) ->
-                    Map.tryFind (mutationColumnKey (qualifier, name)) bounds.Value
-                    |> Option.map (fun value -> mutationColumnKey (owner, column), value)
+                | name, QualifiedCol(owner, column) -> Some(name, mutationColumnKey (owner, column))
                 | _ -> None)
-        let bind otherKeys (key, column) =
-            otherKeys
-            |> List.filter (fun (other, stored) -> joined key other && compatibleEqualityColumns column stored)
-            |> List.tryExactlyOne
-            |> Option.bind (fun (other, _) ->
-                required
-                |> List.choose (fun (name, value) -> if name = key || name = other then Some value else None)
-                |> List.distinct
-                |> List.tryExactlyOne)
+        let required =
+            exposed |> List.choose (fun (name, key) ->
+                Map.tryFind (mutationColumnKey (qualifier, name)) bounds.Value
+                |> Option.map (fun value -> key, value))
 
-        // Each index has its own order, independent of the ON or USING list.
-        let probe (projection: PhysicalProjection) keys otherKeys =
-            keys
-            |> List.map (bind otherKeys)
-            |> tryAllSome
-            |> Option.map (fun values ->
-                { Reference = projection.PhysicalTableRef
-                  Table = projection.PhysicalTable
-                  Values = values })
-        Option.map2 (fun driver partner -> { Driver = driver; Partner = partner })
-            (probe source leftKeys rightKeys) (probe target rightKeys leftKeys)
+        // Only a non-NULL equality required by the outer query can bind the
+        // preserved input from its optional partner. ON alone cannot do so.
+        let mandatory = viewKeyEdges join left right (conjuncts join.On)
+        let driverPart (key, _) =
+            required
+            |> List.choose (fun (name, value) ->
+                if name = key || List.contains (key, name) mandatory then Some value else None)
+            |> List.distinct
+            |> List.tryExactlyOne
+
+        let driverParts = List.map driverPart left.Parts
+        let driver =
+            match tryAllSome driverParts with
+            | Some values -> Some(left.Probe [ values ] None)
+            | None when view.Predicate.IsNone && driverParts |> List.exists Option.isSome ->
+                tryViewKeyScan store left driverParts
+            | _ -> None
+
+        let partnerKeys (driver: ViewKeyProbe) =
+            let types = right.Parts |> Map.ofList |> Map.map (fun _ column -> column.Type)
+            let alternatives =
+                extendJoinConstraints (function BinOp(Eq, _, _) as term -> Some term | _ -> None) [ [] ] join.On
+                |> List.map (fun terms ->
+                    let edges = viewKeyEdges join left right terms
+                    let constants =
+                        terms |> qualifiedLiteralEqualities
+                        |> List.choose (fun (owner, column, expr) ->
+                            let key = mutationColumnKey (owner, column)
+                            match expr with
+                            | LiteralValue value when acceptsLockLiteral types key expr -> Some(key, value)
+                            | _ -> None)
+                    edges, constants)
+
+            // Never combine key parts from different drivers or OR branches.
+            let keys =
+                [ for values in driver.Points do
+                    let bindings = List.zip (List.map fst left.Parts) values
+                    for edges, constants in alternatives do
+                        let part (key, _) =
+                            bindings
+                            |> List.choose (fun (name, value) ->
+                                if List.contains (name, key) edges then Some value else None)
+                            |> List.append (constants |> List.choose (fun (name, value) -> if name = key then Some value else None))
+                            |> List.distinct
+                            |> List.tryExactlyOne
+                        yield List.map part right.Parts ]
+                |> List.distinct
+
+            match keys |> List.map tryAllSome |> tryAllSome with
+            | Some points -> Some(right.Probe points None)
+            | None ->
+                match keys with
+                | [ (Some _ :: _ as parts) ] when driver.ScanPrefix.IsNone ->
+                    // A residual ON condition can reject a row after the index
+                    // lookup. The lookup visits the whole contiguous prefix.
+                    let prefix = parts |> List.takeWhile Option.isSome
+                    tryViewKeyScan store right (prefix @ List.replicate (parts.Length - prefix.Length) None)
+                | _ -> None
+
+        let predicates (driver: ViewKeyProbe) =
+            driver.Points |> List.map (fun values ->
+                let bindings = List.zip (List.map fst left.Parts) values
+                exposed |> List.choose (fun (name, key) ->
+                    List.tryFind (fst >> (=) key) bindings
+                    |> Option.map (fun (_, value) -> BinOp(Eq, QualifiedCol(qualifier, name), Lit value))))
+
+        driver |> Option.bind (fun probe ->
+            partnerKeys probe |> Option.map (fun partner ->
+                { Driver = probe; Partner = partner; DriverPredicates = lazy (predicates probe) }))
 
     match singleOuterViewJoin view with
     | Some(driver, partner, join) when not bounds.Value.IsEmpty ->
+        let primary = tryViewPrimary store registry dbName
         match primary driver, primary partner with
-        | Some(source, leftKeys), Some(target, rightKeys)
-            when physicalTableKey dbName source.PhysicalTableRef <> physicalTableKey dbName target.PhysicalTableRef ->
-            resolve join (source, leftKeys) (target, rightKeys)
+        | Some source, Some target
+            when physicalTableKey dbName source.Projection.PhysicalTableRef <> physicalTableKey dbName target.Projection.PhysicalTableRef ->
+            resolve join source target
         | _ -> None
     | _ -> None
 
@@ -41828,7 +41918,7 @@ let private transactionWriteTargetsIn
                             | None ->
                                 searchTarget ()
                                 |> Option.orElseWith (fun () ->
-                                    tryOuterViewPoint store registry dbName view viewQualifier primaryBounds
+                                    tryOuterViewKeys store registry dbName view viewQualifier primaryBounds
                                     |> Option.bind (fun point ->
                                         [ point.Driver; point.Partner ]
                                         |> List.tryFind (fun probe ->
@@ -42201,11 +42291,12 @@ type internal WriteReadDependencies =
       WaitKeys: string list
       WaitRows: RowId list
       PrimaryProbes: PrimaryWriteReadProbe list
+      PrimaryPrefixes: (LockingReadStrength * Value list) list
       DrivingPoints: DrivingWritePoint list
       Materialized: MaterializedWriteRead option }
 
 let private noWriteReadDependencies =
-    { RetainedRows = []; WaitKeys = []; WaitRows = []; PrimaryProbes = []; DrivingPoints = []; Materialized = None }
+    { RetainedRows = []; WaitKeys = []; WaitRows = []; PrimaryProbes = []; PrimaryPrefixes = []; DrivingPoints = []; Materialized = None }
 
 let private materializedWriteScan store registry scope (reference: TableRef) (select: SelectStmt) (table: Table) =
     let select = orderLimitedScan table reference select
@@ -42482,6 +42573,7 @@ let private tryJoinedRangeReadTargets scope store database (source: BoundUpdateS
             (if transientBoundary then rows @ Option.toList range.FollowingRow else [])
             @ (pending |> List.collect _.WaitRows)
           PrimaryProbes = []
+          PrimaryPrefixes = []
           DrivingPoints = []
           Materialized = None })
 
@@ -42650,6 +42742,11 @@ let internal transactionWriteReadClaims
                     signedJoinBounds outerColumnTypes.Value outerJoins (optionalConjuncts update.Where)
                 else Map.empty)
 
+        let keyPlans = lazy (Dictionary<string, OuterViewKeys option>())
+        let viewKeys view qualifier =
+            getMemoized keyPlans.Value qualifier (fun () ->
+                tryOuterViewKeys store registry dbName view qualifier outerPointBounds)
+
         let primaryRead (source: TableRef) table values =
             Storage.tryPrimaryWriteLockTargets store table values
             |> Option.map (fun target ->
@@ -42773,10 +42870,7 @@ let internal transactionWriteReadClaims
                             else None)
                         |> tryAllSome
 
-                    let bounds = readBounds ()
-
-                    match written with
-                    | Some targets when not targets.IsEmpty && not bounds.IsEmpty ->
+                    let readsAt (targets: ViewColumnTarget list) bounds =
                         sources
                         |> List.choose (fun (alias, projection) ->
                             let source, table = projection.PhysicalTableRef, projection.PhysicalTable
@@ -42815,6 +42909,18 @@ let internal transactionWriteReadClaims
                                         sourceDb, source.Table,
                                         { noWriteReadDependencies with DrivingPoints = [ driver ] })
                                 | _ -> None)
+
+                    match written with
+                    | Some targets when not targets.IsEmpty ->
+                        match viewKeys view (qualifier viewRef) with
+                        | Some plan when plan.Driver.ScanPrefix.IsSome ->
+                            plan.DriverPredicates.Value
+                            |> List.collect (fun predicates ->
+                                outerViewBounds outerColumns.Value outerColumnTypes.Value outerJoins (predicates @ outerConditions)
+                                |> readsAt targets)
+                        | _ ->
+                            let bounds = readBounds ()
+                            if bounds.IsEmpty then [] else readsAt targets bounds
                     | _ -> []
 
                 if allInner || singleLeft then sources |> Option.map planReads |> Option.defaultValue []
@@ -42951,7 +43057,7 @@ let internal transactionWriteReadClaims
                             tryMaterializedReadTargets scope store registry dbName select source pendingConnection
                             |> Option.map List.singleton
                         | Some(_, partner, _) ->
-                            tryOuterViewPoint store registry dbName view viewQualifier outerPointBounds
+                            viewKeys view viewQualifier
                             |> Option.bind (fun point ->
                                 let readPartner = isPartner point.Partner.Reference
                                 let probe = if readPartner then point.Partner else point.Driver
@@ -42963,10 +43069,22 @@ let internal transactionWriteReadClaims
                                         point.Driver.TryClaims store
                                         |> Option.exists (fun claim -> claim.RowIds.IsEmpty)
                                     | _ -> false
-                                if skipDerived then Some []
+                                // At READ COMMITTED the driver starts with visible rows.
+                                // A dependent ref lookup still waits for incoming keys.
+                                let scans =
+                                    [ if scope = WriteReadScope.LockingPartners then point.Driver
+                                      point.Partner ]
+                                    |> List.choose (fun key ->
+                                        key.ScanPrefix |> Option.map (fun prefix ->
+                                            let strength = if isPartner key.Reference then ShareLock else UpdateLock
+                                            key.Reference.Database |> Option.defaultValue dbName, key.Reference.Table,
+                                            { noWriteReadDependencies with PrimaryPrefixes = [ strength, prefix ] }))
+                                if skipDerived then Some scans
                                 else
-                                    primaryRead probe.Reference probe.Table probe.Values
-                                    |> Option.map List.singleton)
+                                    probe.Points
+                                    |> List.map (primaryRead probe.Reference probe.Table)
+                                    |> tryAllSome
+                                    |> Option.map (List.append scans))
                         | None -> None
 
                     let partnerReads () =
@@ -43049,6 +43167,7 @@ let internal transactionWriteReadClaims
               WaitKeys = collect _.WaitKeys
               WaitRows = collect _.WaitRows
               PrimaryProbes = collect _.PrimaryProbes
+              PrimaryPrefixes = collect _.PrimaryPrefixes
               DrivingPoints = collect _.DrivingPoints
               Materialized =
                   match sources |> List.choose (fun (_, _, claims) -> claims.Materialized) with

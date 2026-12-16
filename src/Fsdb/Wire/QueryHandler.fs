@@ -3142,6 +3142,25 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
 
         let initialReadSnapshot = readSnapshot transaction
         let plannedReads = readClaims pendingConnection initialReadSnapshot
+        let prefixes =
+            plannedReads |> List.collect (fun (database, table, claims) ->
+                claims.PrimaryPrefixes |> List.map (fun (strength, prefix) -> database, table, strength, prefix))
+        let initialReadSnapshot, plannedReads =
+            if prefixes.IsEmpty || not canRefresh then initialReadSnapshot, plannedReads
+            else
+                let mutable current = initialReadSnapshot
+                let refreshScan () =
+                    current <- refreshCommitted current
+                    current.Snapshot
+                for database, name, strength, prefix in prefixes do
+                    match tableAt database name current with
+                    | Some table ->
+                        Storage.lockJoinedPrimaryPrefix timeout session.Store refreshScan strength database table protectGaps prefix
+                        |> ignore
+                    | None -> ()
+                // A writer can enter or leave the prefix while the cursor waits.
+                // Derive all dependent lookups from the now locked rows.
+                current, readClaims pendingConnection current
         let drivingPoints = plannedReads |> List.collect (fun (_, _, claim) -> claim.DrivingPoints) |> List.distinct
         let initialReadSnapshot, plannedReads =
             if drivingPoints.IsEmpty then initialReadSnapshot, plannedReads

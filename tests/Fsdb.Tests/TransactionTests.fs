@@ -314,6 +314,66 @@ let private outerViewWaits =
                         Expect.equal waited expected $"{kind}, {hold}, {sql}"
                         Expect.equal result (Affected 1UL) sql
 
+        testCase "partial view keys probe both joined tables for each matching driver" <| fun _ ->
+            let definition = "SELECT a.tenant,a.id,x,y,b.tenant AS bt FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"
+            for isolation in [ "REPEATABLE READ"; "READ COMMITTED" ] do
+                for tenant, id, predicate, count, expected in
+                    [ 1, 20, "v.tenant=1", 2UL, "229"
+                      3, 10, "v.bt IS NULL AND v.id=10", 1UL, "72" ] do
+                    let hold = $"UPDATE steps SET delta=delta+7 WHERE tenant={tenant} AND id={id}"
+                    let sql = updatePair "x" predicate
+                    let store, waited, result = runContended (composite definition) isolation (hold, 1UL) "COMMIT" sql
+                    Expect.isTrue waited $"{isolation}, {hold}, {sql}"
+                    Expect.equal result (Affected count) sql
+                    Expect.equal (TestSupport.Sql.rows store $"SELECT x FROM a WHERE tenant={tenant} AND id={id}")
+                        [ [ Some expected ] ] sql
+
+                for column in [ "x"; "y" ] do
+                    for tenant, expected in [ 1, true; 2, false ] do
+                        let hold = $"UPDATE b SET y=y+7 WHERE tenant={tenant} AND id=10"
+                        let sql = updatePair column "v.tenant=1"
+                        let _, waited, result = runContended (composite definition) isolation (hold, 1UL) "COMMIT" sql
+                        Expect.equal waited expected $"{isolation}, {hold}, {sql}"
+                        Expect.equal result (Affected 2UL) sql
+
+        testCase "partial view keys distinguish an index prefix from alternative complete keys" <| fun _ ->
+            for condition, column, hold, wait, count in
+                [ "b.id=a.id", "x", "UPDATE b SET y=y+7 WHERE tenant=1 AND id=10", true, 1UL
+                  "b.id=a.id", "y", "UPDATE b SET y=y+7 WHERE tenant=1 AND id=20", false, 3UL
+                  "b.id=a.id AND a.tenant=b.tenant+0", "y", "UPDATE a SET x=x+7 WHERE tenant=1 AND id=10", true, 1UL
+                  "b.id=a.id AND (b.tenant=a.tenant OR b.tenant=2)", "y", "UPDATE b SET y=y+7 WHERE tenant=4 AND id=10", false, 2UL ] do
+                let definition = $"SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON {condition}"
+                let sql = updatePair column "v.tenant=1 AND v.id=10"
+                let store, waited, result = runContended (composite definition) "READ COMMITTED" (hold, 1UL) "COMMIT" sql
+                Expect.equal waited wait $"{hold}, {condition}, {sql}"
+                Expect.equal result (Affected count) sql
+                let table = if column = "x" then "a" else "b"
+                let expected = if wait then "118" else "111"
+                Expect.equal (TestSupport.Sql.rows store $"SELECT {column} FROM {table} WHERE tenant=1 AND id=10")
+                    [ [ Some expected ] ] sql
+
+        testCase "a pending insert into a view prefix depends on which input drives the update" <| fun _ ->
+            let direct = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"
+            let prefix = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id"
+            for isolation, wait, affected, expected in
+                [ "REPEATABLE READ", true, 1UL, "652"
+                  "READ COMMITTED", false, 0UL, "46" ] do
+                let driver = "INSERT INTO a VALUES(4,10,46)"
+                let sql = updatePair "x" "v.tenant=4"
+                let store, waited, result = runContended (composite direct) isolation (driver, 1UL) "COMMIT" sql
+                Expect.equal waited wait $"{isolation}, {driver}, {sql}"
+                Expect.equal result (Affected affected) sql
+                Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE tenant=4 AND id=10")
+                    [ [ Some expected ] ] sql
+
+                let partner = "INSERT INTO b VALUES(3,10,91)"
+                let sql = updatePair "y" "v.tenant=1 AND v.id=10"
+                let store, waited, result = runContended (composite prefix) isolation (partner, 1UL) "COMMIT" sql
+                Expect.isTrue waited $"{isolation}, {partner}, {sql}"
+                Expect.equal result (Affected 4UL) sql
+                Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE tenant=3 AND id=10")
+                    [ [ Some "102" ] ] sql
+
         testCase "a pending composite partner is resolved before assigning either component" <| fun _ ->
             let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"
             for isolation in [ "REPEATABLE READ"; "READ COMMITTED" ] do

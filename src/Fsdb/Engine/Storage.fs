@@ -7341,6 +7341,7 @@ let internal tryLockingPrimaryPoint store (table: Table) values =
 
 type private PrimaryGapScan =
     | OrdinaryGap
+    | JoinPrefixGap
     | WritePointGap
     | WriteRangeGap
     | ReadPointGap of LockingReadWait
@@ -7719,6 +7720,28 @@ let private primaryRangeBounds (entries: ImmutableSortedSet<SecondaryOrderEntry>
         |> Option.defaultValue entries.Count
     start, finish
 
+let private prefixEdges = function
+    | [] -> None, None
+    | prefix ->
+        let edge = Some(prefix, true)
+        edge, edge
+
+// The ordered index contains canonical comparison keys. A dependent lookup
+// needs the original values from the row, in primary-key order.
+let internal tryPrimaryPrefixKeys store (table: Table) prefix =
+    match Map.tryFind "PRIMARY" table.SecondaryOrder, tryPrimaryRangePrefix store table prefix with
+    | Some entries, Some canonical ->
+        let lower, upper = prefixEdges canonical
+        let start, finish = primaryRangeBounds entries lower upper
+        let indices = uniqueKeyGroups table |> List.find (fun group -> group.Name = "PRIMARY") |> _.Indices
+        let keys =
+            [ for position in start .. finish - 1 do
+                match table.RowsArray.TryFind entries.[position].RowId with
+                | Some row -> yield indices |> List.map (fun index -> row[index])
+                | None -> () ]
+        Some(canonical, keys)
+    | _ -> None
+
 let private primaryRangeRows (table: Table) lower upper limit probeForwardEnd =
     let empty = { Rows = []; Stop = None; EndRecord = None }
     match Map.tryFind "PRIMARY" table.SecondaryOrder with
@@ -7819,7 +7842,9 @@ let private lockPrimaryRange timeout (live: Store) (refresh: unit -> Store) stre
             acquireTransactionReadTargets budget snapshot database tableName strength wait rowIds |> ignore
     let rows snapshot =
         primaryReadTable plan snapshot
-        |> Option.map (fun table -> primaryRangeRows table lower upper plan.ReadRangeLimit (not plan.ReadGaps))
+        // A ref lookup stops at the prefix boundary without visiting the
+        // next record, even under READ COMMITTED.
+        |> Option.map (fun table -> primaryRangeRows table lower upper plan.ReadRangeLimit (not plan.ReadGaps && gapScope <> JoinPrefixGap))
 
     let narrowScanGap snapshot savedGaps gap =
         let provisional = transactionGapLocks snapshot
@@ -8108,17 +8133,24 @@ let internal lockPrimaryRead timeout live refresh strength (plan: PrimaryReadPla
         lockPrimarySkipRange live refresh strength plan lower upper direction count
     | PrimaryRange(lower, upper) -> ReadPrimary(lockPrimaryRange timeout live refresh strength OrdinaryGap plan lower upper)
 
-let internal lockUnindexedPrimaryWrite timeout live refresh database (table: Table) protectGaps =
+let private lockPrimaryScan timeout live refresh strength scope database (table: Table) protectGaps prefix =
+    let lower, upper = prefixEdges prefix
     let plan =
         { ReadDatabase = database
           ReadTableName = table.OriginalName
           ReadSchemaRevision = table.SchemaRevision
-          ReadAccess = PrimaryRange(None, None)
+          ReadAccess = PrimaryRange(lower, upper)
           ReadGaps = protectGaps
           ReadWait = WaitForLocks
           ReadOffset = 0
           ReadRangeLimit = None }
-    lockPrimaryRange timeout live refresh UpdateLock WriteRangeGap plan None None
+    lockPrimaryRange timeout live refresh strength scope plan lower upper
+
+let internal lockUnindexedPrimaryWrite timeout live refresh database table protectGaps =
+    lockPrimaryScan timeout live refresh UpdateLock WriteRangeGap database table protectGaps []
+
+let internal lockJoinedPrimaryPrefix timeout live refresh strength database table protectGaps prefix =
+    lockPrimaryScan timeout live refresh strength JoinPrefixGap database table protectGaps prefix
 
 /// Read either side of an indexed NULL test after any exact bound leading key
 /// parts. The NULL slice is contiguous in both ascending and descending keys.
