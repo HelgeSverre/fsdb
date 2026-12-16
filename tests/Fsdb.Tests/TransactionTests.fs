@@ -324,6 +324,24 @@ let private sharedReadWaits =
                   "UPDATE items SET x=" + point + " WHERE id=88", update, false ] do
                 check "SERIALIZABLE" [] [ sql ] change waits |> ignore
 
+        testCase "only evaluated assignment branches contribute reads to commit validation" <| fun _ ->
+            for expression, waits in
+                [ $"IF(id=1,0,{point})", false
+                  $"IF(id=2,0,{point})", true
+                  $"COALESCE(5,{point})", false
+                  $"CASE WHEN 0 THEN {point} ELSE 0 END", false ] do
+                check "SERIALIZABLE" [] [ $"UPDATE items SET x={expression} WHERE id=1" ] update waits |> ignore
+            check "SERIALIZABLE" [] [ write; $"SET @n=IF(FALSE,{point},0)" ] update false |> ignore
+
+        testCase "an unprotected scalar input still requires snapshot validation" <| fun _ ->
+            let initial = TestSupport.Sql.sessionWith fixture
+            let owner = beginReader "SERIALIZABLE" initial
+            let assignment = "UPDATE items SET x=(SELECT COUNT(*) FROM other WHERE id=1 GROUP BY id) WHERE id=1"
+            let owner = run owner assignment
+            run (create 2 initial.Store) update |> ignore
+            let _, result = handle owner "COMMIT"
+            TestSupport.Sql.expectError 1205 result "the grouping scan has no shared cursor"
+
         testCase "a waiting scalar read sees the committed source in SET, assignments and triggers" <| fun _ ->
             for setup, sql, select in
                 [ [], "SET @n=" + point, "SELECT @n"

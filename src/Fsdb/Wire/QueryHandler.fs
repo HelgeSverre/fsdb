@@ -995,18 +995,7 @@ let private tableDefinitionChanged before after database table =
         |> Result.toOption |> Option.map _.SchemaRevision
     revision before <> revision after
 
-// A subquery can execute many times with different outer keys. Every probe
-// must acquire its lock, and every required subquery must actually run.
-type private ExpressionReadLocks() =
-    let mutable pending: SelectStmt list = []
-    let mutable failed = false
-    member _.Require query = pending <- query :: pending
-    member _.Observe query acquired =
-        if not acquired then failed <- true
-        elif not pending.IsEmpty then pending <- List.filter ((<>) query) pending
-    member _.Covered = not failed && pending.IsEmpty
-
-let private withExpressionReadLocks (session: Session) (transaction: Transaction) (checks: ExpressionReadLocks option) body =
+let private withExpressionReadLocks (session: Session) (transaction: Transaction) onUnprotected body =
     let protectGaps = transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable
     let refresh () =
         if transaction.Seeded then rebaseTransactionSnapshot session transaction |> snd
@@ -1014,15 +1003,13 @@ let private withExpressionReadLocks (session: Session) (transaction: Transaction
             // SET can read a table before the first data statement seeds the snapshot.
             Storage.beginTransactionSnapshotWithBase session.Store
             |> snd |> Storage.carryTransactionLocks transaction.Snapshot
-    let prepare original store registry dbName (lookup: SelectStmt) =
+    let prepare store registry dbName (lookup: SelectStmt) =
         let access = prepareSharedPrimaryRead protectGaps session refresh store registry dbName lookup
-        match checks, lookup.From with
-        | Some checks, Some(FromTable source) ->
-            let acquired =
-                access |> Option.exists (fun (current, _) ->
-                    not (tableDefinitionChanged store current (defaultArg source.Database dbName) source.Table))
-            checks.Observe original acquired
-        | _ -> ()
+        match access, lookup.From with
+        | Some(current, _), Some(FromTable source) ->
+            if transaction.Isolation = Serializable && tableDefinitionChanged store current (defaultArg source.Database dbName) source.Table then
+                onUnprotected ()
+        | _ -> onUnprotected ()
         access
     Executor.withExpressionReadLocks prepare body
 
@@ -1043,14 +1030,13 @@ let private evaluateSessionExpression
             let evaluate () = Executor.evaluateExpression store registry database expression
             try
                 match session.Tx with
-                | Some tx when SerializableReads.covered tx ->
-                    let checks = ExpressionReadLocks()
-                    let untracked = Expression.exists (Executor.requiresSnapshot registry checks.Require) expression
+                | Some tx when tx.Isolation <> ReadUncommitted ->
+                    let mutable covered =
+                        SerializableReads.covered tx && not (Expression.exists (Executor.untrackedRead registry) expression)
                     SerializableReads.invalidate tx
-                    let result = withExpressionReadLocks session tx (Some checks) evaluate
-                    if not untracked && checks.Covered && Result.isOk result then SerializableReads.record tx.Snapshot
+                    let result = withExpressionReadLocks session tx (fun () -> covered <- false) evaluate
+                    if covered && Result.isOk result then SerializableReads.record tx.Snapshot
                     result
-                | Some tx when tx.Isolation <> ReadUncommitted -> withExpressionReadLocks session tx None evaluate
                 | _ -> evaluate ()
             with Diagnostics.RaisedCondition error -> Error(ErrInfo error)))
 
@@ -3110,7 +3096,7 @@ let private safeUpdatesEnabled session =
     | Some("1" | "ON") -> true
     | _ -> false
 
-let private prepareTransactionWrite (checks: ExpressionReadLocks option) (temporaryCatalog: Catalog option) (statement: Statement) (session: Session) =
+let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statement: Statement) (session: Session) =
     let dbName = session.Database |> Option.defaultValue defaultDatabase
     let registry = registryFor session
     match session.Tx with
@@ -3502,13 +3488,12 @@ let private prepareTransactionWrite (checks: ExpressionReadLocks option) (tempor
                     if viewScans reads |> List.forall (fun scan -> List.contains scan lockedScans) then Some reads
                     else None
                 let locked =
-                    checks |> Option.exists (fun checks ->
-                        Executor.writeReadsAreLocked refreshed.Snapshot registry dbName statement
-                            { RequireRead = checks.Require
-                              ScannedTable = scanned
-                              PointSearches = pointSearches
-                              Targets = targets
-                              JoinedReads = joinedReads })
+                    transaction.Isolation = Serializable && temporaryCatalog.IsNone
+                    && Executor.writeReadsAreLocked refreshed.Snapshot registry dbName statement
+                        { ScannedTable = scanned
+                          PointSearches = pointSearches
+                          Targets = targets
+                          JoinedReads = joinedReads }
                 { session with Tx = Some refreshed }, locked
             else session, false
 
@@ -3944,7 +3929,7 @@ let private withInsertSourceReadView session refresh body =
     let preparePrimary = prepareSharedPrimaryRead true session refresh
     withStatementLockingReadView session refresh (Some preparePrimary) false body
 
-let private withTransactionLockingReads (session: Session) statement checks body =
+let private withTransactionLockingReads (session: Session) statement onUnprotected body =
     let refresh transaction () = rebaseTransactionSnapshot session transaction |> snd
     match session.Tx with
     | Some transaction when usesLockingInsertSources transaction statement ->
@@ -3960,7 +3945,7 @@ let private withTransactionLockingReads (session: Session) statement checks body
             | Serializable -> retainsTransactionAfterStatement session || isDataChangeStatement statement
             | RepeatableRead -> isDataChangeStatement statement
             | _ -> false
-        if share then withExpressionReadLocks session transaction checks execute else execute ()
+        if share then withExpressionReadLocks session transaction onUnprotected execute else execute ()
     | None -> body ()
 
 let private executeParsedStatement readOverlay accesses (session: Session) (stmt: Statement) : Session * QueryResult =
@@ -4011,10 +3996,9 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
         if retainsTransactionMetadata current then
             TableLocks.retainOpenedStatementAccess current.Store (Session.currentStore current) current.ConnectionId accesses
 
-    let checks =
-        match session.Tx with
-        | Some tx when SerializableReads.covered tx && not (insideFunctionOrTrigger session) -> Some(ExpressionReadLocks())
-        | _ -> None
+    let mutable expressionsLocked =
+        session.Tx |> Option.exists SerializableReads.covered && not (insideFunctionOrTrigger session)
+    let unprotected () = expressionsLocked <- false
     let mutable readsLocked = false
     let execute statement session =
         let originalStatement = stmt
@@ -4234,7 +4218,7 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
 
         let evaluateWithLockingView () =
             try
-                withSelectDeadline (fun () -> withTransactionLockingReads session stmt checks evaluate)
+                withSelectDeadline (fun () -> withTransactionLockingReads session stmt unprotected evaluate)
             with
             | Limits.SelectTimeoutExpired ->
                 session.LastInsertId, session.LastGeneratedId,
@@ -4281,11 +4265,6 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
 
     match session.Tx with
     | Some tx ->
-        let selectCovered =
-            match checks, stmt with
-            | Some locks, Select _ ->
-                not (Expression.statementExists (Executor.requiresSnapshot (registryFor session) locks.Require) stmt)
-            | _ -> false
         let executed, result =
             match access with
             | Error _ -> execute stmt session
@@ -4298,7 +4277,7 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                         | bound, Ok(Executor.EmptyMutationScan statement) ->
                             bound |> syncTransactionView |> execute statement
                         | bound, Ok(Executor.MutationScan statement) ->
-                            let prepared, locked = prepareTransactionWrite checks None statement bound
+                            let prepared, locked = prepareTransactionWrite None statement bound
                             readsLocked <- locked
                             prepared |> syncTransactionView |> execute statement
                     with
@@ -4312,16 +4291,15 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                 | Some _ -> retainOpenedAccess executed
                 executed, result
 
-        match checks with
-        | Some locks when locks.Covered && (terminalErrorInfo result).IsNone ->
+        if expressionsLocked && (terminalErrorInfo result).IsNone then
             let covered =
                 match stmt with
                 | Select select ->
                     let noSource = select.From.IsNone && select.Ctes.IsEmpty && select.Joins.IsEmpty
-                    (readsLocked || noSource) && selectCovered
+                    (readsLocked || noSource)
+                    && not (Expression.statementExists (Executor.untrackedRead (registryFor session)) stmt)
                 | _ -> readsLocked
             if covered then SerializableReads.record tx.Snapshot
-        | _ -> ()
 
         let canAllocateAutoIncrement =
             match stmt with
@@ -5001,7 +4979,7 @@ let private executeTemporaryStatement (action: TemporaryAction option) dbName (s
                         working <- bindCurrentMutationTarget working transaction database table
                     | _ -> ()
                     match plan with
-                    | Some statement -> working <- prepareTransactionWrite None (Some working.TemporaryCatalog) statement working |> fst
+                    | Some statement -> working <- prepareTransactionWrite (Some working.TemporaryCatalog) statement working |> fst
                     | None -> ()
                     executeWithTemporaryCatalog action working stmt
             working <- executed
