@@ -42352,17 +42352,22 @@ type internal DrivingWritePoint =
       DriverColumnIndex: int
       DriverTarget: WriteLockTargets }
 
+type internal JoinedViewScan =
+    | DriverPrefix of Value list
+    | VisibleDriverRows of RowId list
+    | PartnerPrefix of Value list
+
 type internal WriteReadDependencies =
     { RetainedRows: RowId list
       WaitKeys: string list
       WaitRows: RowId list
       PrimaryProbes: PrimaryWriteReadProbe list
-      PrimaryPrefixes: (LockingReadStrength * Value list) list
+      ViewScans: (LockingReadStrength * JoinedViewScan) list
       DrivingPoints: DrivingWritePoint list
       Materialized: MaterializedWriteRead option }
 
 let private noWriteReadDependencies =
-    { RetainedRows = []; WaitKeys = []; WaitRows = []; PrimaryProbes = []; PrimaryPrefixes = []; DrivingPoints = []; Materialized = None }
+    { RetainedRows = []; WaitKeys = []; WaitRows = []; PrimaryProbes = []; ViewScans = []; DrivingPoints = []; Materialized = None }
 
 let private materializedWriteScan store registry scope (reference: TableRef) (select: SelectStmt) (table: Table) =
     let select = orderLimitedScan table reference select
@@ -42639,7 +42644,7 @@ let private tryJoinedRangeReadTargets scope store database (source: BoundUpdateS
             (if transientBoundary then rows @ Option.toList range.FollowingRow else [])
             @ (pending |> List.collect _.WaitRows)
           PrimaryProbes = []
-          PrimaryPrefixes = []
+          ViewScans = []
           DrivingPoints = []
           Materialized = None })
 
@@ -43116,6 +43121,24 @@ let internal transactionWriteReadClaims
                         not (equalsIgnoreCase database (source.Database |> Option.defaultValue dbName)
                              && equalsIgnoreCase table source.Table)
 
+                    let viewScans (point: OuterViewKeys) =
+                        let claim (key: ViewKeyProbe) scans =
+                            let strength = if isPartner key.Reference then ShareLock else UpdateLock
+                            key.Reference.Database |> Option.defaultValue dbName, key.Reference.Table,
+                            { noWriteReadDependencies with ViewScans = List.map (fun scan -> strength, scan) scans }
+                        let driver = point.Driver
+                        let partner = point.Partner
+                        [ if not driver.ScanPrefixes.IsEmpty then
+                              if scope = WriteReadScope.LockingPartners then
+                                  yield claim driver (List.map DriverPrefix driver.ScanPrefixes)
+                              elif not partner.ScanPrefixes.IsEmpty then
+                                  // READ COMMITTED can revisit a moved row but skips a pending insert.
+                                  match driver.TryClaims store with
+                                  | Some { RowIds = _ :: _ as rows } -> yield claim driver [ VisibleDriverRows rows ]
+                                  | _ -> ()
+                          if not partner.ScanPrefixes.IsEmpty then
+                              yield claim partner (List.map PartnerPrefix partner.ScanPrefixes) ]
+
                     let optionalPartnerReads () =
                         match singleOuterViewJoin view with
                         | Some(_, FromSubquery(PlainSelect ({ From = Some(FromTable source); Limit = Some _ } as select), _), _)
@@ -43135,19 +43158,7 @@ let internal transactionWriteReadClaims
                                         point.Driver.TryClaims store
                                         |> Option.exists (fun claim -> claim.RowIds.IsEmpty)
                                     | _ -> false
-                                // At READ COMMITTED the driver starts with visible rows.
-                                // A dependent ref lookup still waits for incoming keys.
-                                let scans =
-                                    [ if scope = WriteReadScope.LockingPartners then point.Driver
-                                      point.Partner ]
-                                    |> List.choose (fun key ->
-                                        let strength = if isPartner key.Reference then ShareLock else UpdateLock
-                                        match key.ScanPrefixes with
-                                        | [] -> None
-                                        | prefixes ->
-                                            let scans = prefixes |> List.map (fun prefix -> strength, prefix)
-                                            Some(key.Reference.Database |> Option.defaultValue dbName, key.Reference.Table,
-                                                 { noWriteReadDependencies with PrimaryPrefixes = scans }))
+                                let scans = viewScans point
                                 if skipDerived then Some scans
                                 else
                                     probe.Points
@@ -43236,7 +43247,7 @@ let internal transactionWriteReadClaims
               WaitKeys = collect _.WaitKeys
               WaitRows = collect _.WaitRows
               PrimaryProbes = collect _.PrimaryProbes
-              PrimaryPrefixes = collect _.PrimaryPrefixes
+              ViewScans = collect _.ViewScans
               DrivingPoints = collect _.DrivingPoints
               Materialized =
                   match sources |> List.choose (fun (_, _, claims) -> claims.Materialized) with

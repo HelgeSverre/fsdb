@@ -3147,22 +3147,35 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
 
         let initialReadSnapshot = readSnapshot transaction
         let plannedReads = readClaims pendingConnection initialReadSnapshot
-        let prefixes =
-            plannedReads |> List.collect (fun (database, table, claims) ->
-                claims.PrimaryPrefixes |> List.map (fun (strength, prefix) -> database, table, strength, prefix))
+        let viewScans reads =
+            reads |> List.collect (fun (database, table, claims: WriteReadDependencies) ->
+                claims.ViewScans |> List.map (fun (strength, scan) -> database, table, strength, scan))
+        let scans = if canRefresh then viewScans plannedReads else []
         let initialReadSnapshot, plannedReads =
-            if prefixes.IsEmpty || not canRefresh then initialReadSnapshot, plannedReads
+            if scans.IsEmpty then initialReadSnapshot, plannedReads
             else
-                let lockPrefix current (database, name, strength, prefix) =
-                    match tableAt database name current with
-                    | Some table ->
-                        scanWithRefresh current (fun refreshScan ->
-                            Storage.lockJoinedPrimaryPrefix timeout session.Store refreshScan strength database table protectGaps prefix
-                            |> ignore)
-                    | None -> current
-                // A writer can enter or leave the prefix while the cursor waits.
-                // Derive all dependent lookups from the now locked rows.
-                let refreshed = List.fold lockPrefix initialReadSnapshot prefixes
+                let lockScan (current: Transaction) (database, name, strength, scan) =
+                    match scan with
+                    | VisibleDriverRows rows ->
+                        Storage.acquireTransactionReadTargets timeout current.Snapshot database name strength WaitForLocks rows |> ignore
+                        refreshCommitted current
+                    | DriverPrefix prefix | PartnerPrefix prefix ->
+                        match tableAt database name current with
+                        | Some table ->
+                            scanWithRefresh current (fun refreshScan ->
+                                Storage.lockJoinedPrimaryPrefix timeout session.Store refreshScan strength database table protectGaps prefix
+                                |> ignore)
+                        | None -> current
+
+                let isPartner (_, _, _, scan) = match scan with PartnerPrefix _ -> true | _ -> false
+                let partners, drivers = List.partition isPartner scans
+                // At READ COMMITTED the join visits partners of visible rows first.
+                // A locking driver scan can add or remove rows before any partner lookup.
+                let visited = if protectGaps then [] else partners
+                let locked = List.fold lockScan initialReadSnapshot (visited @ drivers)
+                let reads = if drivers.IsEmpty then plannedReads else readClaims pendingConnection locked
+                let remaining = viewScans reads |> List.filter isPartner |> List.except visited
+                let refreshed = List.fold lockScan locked remaining
                 refreshed, readClaims pendingConnection refreshed
         let drivingPoints = plannedReads |> List.collect (fun (_, _, claim) -> claim.DrivingPoints) |> List.distinct
         let initialReadSnapshot, plannedReads =

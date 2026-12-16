@@ -404,6 +404,39 @@ let private outerViewWaits =
                     Expect.equal result (Affected count) sql
                     Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE tenant='xxx'") [ [ Some expected ] ] hold
 
+        testCase "a moved view key waits for its new partner only after the move commits" <| fun _ ->
+            let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON a.id=b.id"
+            let sql = updatePair "y" "v.tenant='CAFE'"
+            for isolation in [ "REPEATABLE READ"; "READ COMMITTED" ] do
+                for finish, wait, count, expected in [ "COMMIT", true, 4UL, "108"; "ROLLBACK", false, 5UL, "80" ] do
+                    let store = textPairs "id,tenant" definition
+                    let run session sql =
+                        let next, result = handle session sql
+                        TestSupport.Sql.expectOk result sql
+                        next
+                    run (create 1 store) "INSERT INTO steps VALUES('cafe',30,8)" |> ignore
+                    let beginChange id sql = run (run (create id store) "BEGIN") sql
+                    let move = beginChange 2 "UPDATE a SET id=30 WHERE tenant='cafe' AND id=20"
+                    let insert = beginChange 3 "INSERT INTO b VALUES('xxx',30,80)"
+                    let waiter = run (create 4 store) $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
+                    let pending = Threading.Tasks.Task.Run(fun () -> handle waiter sql |> snd)
+                    let waitsFor (owner: Session) =
+                        let id = owner.Tx.Value.Snapshot.TransactionLocks.Value.Owner
+                        let blocked () =
+                            lock store.LockWaits.SyncRoot (fun () ->
+                                store.LockWaits.Edges.Values |> Seq.exists (fun edge -> edge.Blockers.Contains id))
+                        Threading.SpinWait.SpinUntil((fun () -> pending.IsCompleted || blocked ()), TimeSpan.FromSeconds 3.)
+                        && blocked ()
+                    let first = waitsFor move
+                    run move finish |> ignore
+                    let second = waitsFor insert
+                    run insert "COMMIT" |> ignore
+                    Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 5.)) sql
+                    Expect.isTrue first $"the driver is pending at {isolation}"
+                    Expect.equal second wait $"{isolation}, {finish}"
+                    Expect.equal pending.Result (Affected count) sql
+                    Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE tenant='xxx'") [ [ Some expected ] ] finish
+
         testCase "partial view keys distinguish an index prefix from alternative complete keys" <| fun _ ->
             for condition, column, hold, wait, count in
                 [ "b.id=a.id", "x", "UPDATE b SET y=y+7 WHERE tenant=1 AND id=10", true, 1UL
