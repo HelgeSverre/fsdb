@@ -3167,16 +3167,21 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                                 |> ignore)
                         | None -> current
 
-                let isPartner (_, _, _, scan) = match scan with PartnerPrefix _ -> true | _ -> false
+                let lockAndReplan current scans =
+                    let locked = List.fold lockScan current scans
+                    locked, readClaims pendingConnection locked
+
+                let isPartner = function _, _, _, PartnerPrefix _ -> true | _ -> false
                 let partners, drivers = List.partition isPartner scans
-                // At READ COMMITTED the join visits partners of visible rows first.
-                // A locking driver scan can add or remove rows before any partner lookup.
-                let visited = if protectGaps then [] else partners
-                let locked = List.fold lockScan initialReadSnapshot (visited @ drivers)
-                let reads = if drivers.IsEmpty then plannedReads else readClaims pendingConnection locked
-                let remaining = viewScans reads |> List.filter isPartner |> List.except visited
-                let refreshed = List.fold lockScan locked remaining
-                refreshed, readClaims pendingConnection refreshed
+                if drivers.IsEmpty then lockAndReplan initialReadSnapshot partners
+                else
+                    // READ COMMITTED visits the partners of visible rows first.
+                    // A locking driver scan can change the keys before any partner lookup.
+                    let visited = if protectGaps then [] else partners
+                    let locked, reads = lockAndReplan initialReadSnapshot (visited @ drivers)
+                    match viewScans reads |> List.filter isPartner |> List.except visited with
+                    | [] -> locked, reads
+                    | remaining -> lockAndReplan locked remaining
         let drivingPoints = plannedReads |> List.collect (fun (_, _, claim) -> claim.DrivingPoints) |> List.distinct
         let initialReadSnapshot, plannedReads =
             if drivingPoints.IsEmpty then initialReadSnapshot, plannedReads

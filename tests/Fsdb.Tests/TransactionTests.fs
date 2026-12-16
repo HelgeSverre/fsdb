@@ -34,10 +34,13 @@ let private runConcurrentInserts store writerCount insertSql =
 
 /// Wait for the contending task to block or finish while the owner still
 /// holds its lock. Tests can distinguish a timeout from an immediate result.
-let private observeLockWait (store: Fsdb.Storage.Store) (pending: Threading.Tasks.Task) (seconds: float) =
-    let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Count > 0)
+let private observeLockWaitWhere (store: Fsdb.Storage.Store) (pending: Threading.Tasks.Task) (seconds: float) matches =
+    let blocked () = lock store.LockWaits.SyncRoot (fun () -> store.LockWaits.Edges.Values |> Seq.exists matches)
     let observed = Threading.SpinWait.SpinUntil((fun () -> blocked () || pending.IsCompleted), TimeSpan.FromSeconds seconds)
     observed, observed && blocked ()
+
+let private observeLockWait store pending seconds =
+    observeLockWaitWhere store pending seconds (fun _ -> true)
 
 let private globalReadLockTests =
     let run session sql expected =
@@ -231,19 +234,22 @@ let private fullTextWriteWaits =
     ]
 
 let private outerViewWaits =
+    let run session sql =
+        let next, result = handle session sql
+        TestSupport.Sql.expectOk result sql
+        next
+
+    let connection store isolation id =
+        run (create id store) $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
+
     let runContended store isolation (hold, affected) finish sql =
-        let connection id =
-            let session, configured = handle (create id store) $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
-            TestSupport.Sql.expectOk configured isolation
-            session
-        let owner, started = handle (connection 2) "BEGIN"
-        TestSupport.Sql.expectOk started "start the owner"
+        let owner = run (connection store isolation 2) "BEGIN"
         let owner, held = handle owner hold
         Expect.equal held (Affected affected) hold
-        let waiter = connection 3
+        let waiter = connection store isolation 3
         let writer = Threading.Tasks.Task.Run(fun () -> handle waiter sql |> snd)
         let observed, waited = observeLockWait store writer 3.0
-        TestSupport.Sql.expectOk (handle owner finish |> snd) finish
+        run owner finish |> ignore
         Expect.isTrue observed sql
         Expect.isTrue (writer.Wait(TimeSpan.FromSeconds 5.)) sql
         store, waited, writer.Result
@@ -410,30 +416,22 @@ let private outerViewWaits =
             for isolation in [ "REPEATABLE READ"; "READ COMMITTED" ] do
                 for finish, wait, count, expected in [ "COMMIT", true, 4UL, "108"; "ROLLBACK", false, 5UL, "80" ] do
                     let store = textPairs "id,tenant" definition
-                    let run session sql =
-                        let next, result = handle session sql
-                        TestSupport.Sql.expectOk result sql
-                        next
                     run (create 1 store) "INSERT INTO steps VALUES('cafe',30,8)" |> ignore
                     let beginChange id sql = run (run (create id store) "BEGIN") sql
                     let move = beginChange 2 "UPDATE a SET id=30 WHERE tenant='cafe' AND id=20"
                     let insert = beginChange 3 "INSERT INTO b VALUES('xxx',30,80)"
-                    let waiter = run (create 4 store) $"SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
+                    let waiter = connection store isolation 4
                     let pending = Threading.Tasks.Task.Run(fun () -> handle waiter sql |> snd)
                     let waitsFor (owner: Session) =
                         let id = owner.Tx.Value.Snapshot.TransactionLocks.Value.Owner
-                        let blocked () =
-                            lock store.LockWaits.SyncRoot (fun () ->
-                                store.LockWaits.Edges.Values |> Seq.exists (fun edge -> edge.Blockers.Contains id))
-                        Threading.SpinWait.SpinUntil((fun () -> pending.IsCompleted || blocked ()), TimeSpan.FromSeconds 3.)
-                        && blocked ()
+                        observeLockWaitWhere store pending 3.0 (fun edge -> edge.Blockers.Contains id)
                     let first = waitsFor move
                     run move finish |> ignore
                     let second = waitsFor insert
                     run insert "COMMIT" |> ignore
                     Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 5.)) sql
-                    Expect.isTrue first $"the driver is pending at {isolation}"
-                    Expect.equal second wait $"{isolation}, {finish}"
+                    Expect.equal first (true, true) $"the driver is pending at {isolation}"
+                    Expect.equal second (true, wait) $"{isolation}, {finish}"
                     Expect.equal pending.Result (Affected count) sql
                     Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE tenant='xxx'") [ [ Some expected ] ] finish
 

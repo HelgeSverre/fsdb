@@ -40923,10 +40923,6 @@ let private singleOuterViewJoin (view: UpdatableView) =
 let private isNumericLockKey columnType =
     Storage.isIntegerKeyType columnType || isDecimalType columnType
 
-let private isPointLockKey = function
-    | TBinary _ | TVarBinary _ | TChar _ | TVarchar _ | TDate -> true
-    | columnType -> isNumericLockKey columnType
-
 let private acceptsLockLiteral columnTypes key expression =
     match Map.tryFind key columnTypes, expression with
     | Some(TBinary _ | TVarBinary _), LiteralValue(VBytes _ | VBinaryLiteral _)
@@ -40937,11 +40933,11 @@ let private acceptsLockLiteral columnTypes key expression =
 
 let private sameLockDomain (columns: Map<_, ColumnDef>) (left, right) =
     match Map.tryFind (mutationColumnKey left) columns, Map.tryFind (mutationColumnKey right) columns with
-    | Some first, Some second -> isPointLockKey first.Type && compatibleEqualityColumns first second
+    | Some first, Some second -> Storage.supportsPrimaryLockKey first.Type && compatibleEqualityColumns first second
     | _ -> false
 
 let private consistentLockBounds (columns: Map<_, ColumnDef>) columnTypes edges predicates =
-    let bounds = joinBounds isPointLockKey (fun _ -> true) columnTypes edges predicates
+    let bounds = joinBounds Storage.supportsPrimaryLockKey (fun _ -> true) columnTypes edges predicates
 
     // Contradictory equalities must not choose a lock by predicate order.
     let conflicts =
@@ -40998,7 +40994,7 @@ let private tryViewPrimary store registry dbName input =
             projection.OutputColumns
             |> List.choose (fun column ->
                 tryPhysicalProjectionColumn projection column.Name
-                |> Option.filter (fun stored -> equalsIgnoreCase stored.Name key && isPointLockKey stored.Type)
+                |> Option.filter (fun stored -> equalsIgnoreCase stored.Name key && Storage.supportsPrimaryLockKey stored.Type)
                 |> Option.map (fun stored -> mutationColumnKey (alias, column.Name), stored))
             |> List.tryExactlyOne
         match FromItem.tryQualifier input with
@@ -41023,12 +41019,12 @@ let private viewKeyEdges (join: Join) (left: ViewPrimary) (right: ViewPrimary) c
         for b, second in right.Parts do
             if joined a b && compatibleEqualityColumns first second then yield a, b ]
 
-let private tryViewKeyScan store (key: ViewPrimary) parts matches =
-    if not key.Projection.Steps.IsEmpty then None
-    else
-        let prefix = parts |> List.takeWhile Option.isSome |> List.choose id
-        Storage.tryPrimaryPrefixKeys store key.Projection.PhysicalTable prefix
-        |> Option.map (fun (canonical, rows) -> key.Probe (List.filter matches rows) [ canonical ])
+let private boundViewPrefix parts =
+    parts |> List.takeWhile Option.isSome |> List.choose id
+
+let private tryViewKeyScan store (key: ViewPrimary) prefix =
+    if key.Projection.Steps.IsEmpty then Storage.tryPrimaryPrefixKeys store key.Projection.PhysicalTable prefix
+    else None
 
 let private uniqueViewKeyPart matches bindings =
     bindings
@@ -41050,7 +41046,8 @@ let private tryViewDriver store (view: UpdatableView) (left: ViewPrimary) mandat
         let matches row =
             List.forall2 (fun (collation, expected) value ->
                 expected |> Option.forall (fun bound -> Storage.comparePrimaryRangeValues collation bound value = 0)) filters row
-        tryViewKeyScan store left parts matches
+        tryViewKeyScan store left (boundViewPrefix parts)
+        |> Option.map (fun (prefix, rows) -> left.Probe (List.filter matches rows) [ prefix ])
     | _ -> None
 
 let private tryViewPartner store (join: Join) (left: ViewPrimary) (right: ViewPrimary) (driver: ViewKeyProbe) =
@@ -41076,22 +41073,21 @@ let private tryViewPartner store (join: Join) (left: ViewPrimary) (right: ViewPr
     let keys =
         [ for values in driver.Points do
             let bindings = left.Bind values
-            for bind in alternatives do yield bind bindings ]
+            for bind in alternatives do yield boundViewPrefix (bind bindings) ]
         |> List.distinct
 
-    let probe parts =
-        match tryAllSome parts, parts with
-        | Some values, _ -> Some(right.Probe [ values ] [])
+    let points, prefixes = List.partition (sameLength right.Parts) keys
+    match prefixes with
+    | [] -> Some(right.Probe points [])
+    | _ when List.exists List.isEmpty prefixes -> None
+    | _ ->
         // Residual ON conditions run after visiting the whole index prefix.
-        | None, Some _ :: _ -> tryViewKeyScan store right parts (fun _ -> true)
-        | _ -> None
-    keys
-    |> List.map probe
-    |> tryAllSome
-    |> Option.map (fun probes ->
-        let points = probes |> List.collect _.Points |> List.distinct
-        let prefixes = probes |> List.collect _.ScanPrefixes |> List.distinct
-        right.Probe points prefixes)
+        prefixes
+        |> List.map (tryViewKeyScan store right)
+        |> tryAllSome
+        |> Option.map (fun scans ->
+            let rows = scans |> List.collect snd
+            right.Probe (List.distinct (points @ rows)) (scans |> List.map fst |> List.distinct))
 
 let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
     let resolve join (left: ViewPrimary) right =
@@ -42856,7 +42852,7 @@ let internal transactionWriteReadClaims
                     let isText = function TChar _ | TVarchar _ -> true | _ -> false
                     let columnTypes = outerColumnTypes.Value
                     let comparesAsBinary edge =
-                        joinEdge isPointLockKey columnTypes edge
+                        joinEdge Storage.supportsPrimaryLockKey columnTypes edge
                         |> Option.exists (fun (left, right) ->
                             let first, second = outerColumns.Value.[left], outerColumns.Value.[right]
                             if not (allInner && isText first.Type && first.Charset = second.Charset) then false

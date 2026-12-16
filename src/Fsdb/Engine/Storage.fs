@@ -7290,7 +7290,7 @@ let private supportsNonTextPrimaryRange = function
 let private supportsPrimaryRangeSuffix columnType =
     supportsNonTextPrimaryRange columnType || isTextPrimaryKeyType columnType
 
-let private supportsPrimaryGap columnType =
+let internal supportsPrimaryLockKey columnType =
     supportsPrimaryRangeSuffix columnType || columnType = TDate
 
 // Physical text ties can break by spelling before the suffix. A text
@@ -7335,7 +7335,7 @@ let internal tryLockingPrimaryPoint store (table: Table) values =
     uniqueKeyGroups table
     |> List.tryFind (fun group ->
         group.Name = "PRIMARY" && indexesWholeColumns group && sameLength values group.Indices
-        && List.forall (fun index -> supportsPrimaryGap table.Columns.[index].Type) group.Indices)
+        && List.forall (fun index -> supportsPrimaryLockKey table.Columns.[index].Type) group.Indices)
     |> Option.bind (fun group ->
         let values = normalizePrimaryBounds table group.Indices values
         exactPrimaryValues store table group.Indices values
@@ -7394,7 +7394,7 @@ let private acquirePrimaryGap timeout (live: Store) (snapshot: Store) (database:
         let tableKey = normalizeTableName tableName
         let database = database.ToLowerInvariant()
         let supportsKeyTypes indices =
-            indices |> List.forall (fun index -> supportsPrimaryGap observed.Columns.[index].Type)
+            indices |> List.forall (fun index -> supportsPrimaryLockKey observed.Columns.[index].Type)
         uniqueKeyGroups observed
         |> List.tryFind (fun group ->
             group.Name = "PRIMARY" && indexesWholeColumns group
