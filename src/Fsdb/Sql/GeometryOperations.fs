@@ -1157,9 +1157,29 @@ type private GeographicCrossingRounding =
     | ContractedCrossing
     | LinuxCrossing
 
+let private geographicForwardBearing baseline azimuth =
+    abs (normalizedLongitudeRadians (azimuth - baseline)) <= Math.PI / 2.0
+
+let private geographicArcContains distance azimuth (start, endpoint, baseline) point =
+    let offset = distance start point
+    let along = if geographicForwardBearing baseline (azimuth start point) then offset else -offset
+    // An inverse that rounds to signed zero is still on the segment.
+    along >= 0.0 && along <= distance start endpoint
+
+let private solveGeographicCrossing rounding flattening (a, b, firstAzimuth) (c, d, secondAzimuth) =
+    let multiplyAdd, firstBearing, secondBearing =
+        match rounding with
+        | LinuxCrossing ->
+            // A paired line/area turn can change ownership when the
+            // initial bearing or spherical guess rounds differently.
+            let bearing first last =
+                geographicSegmentAzimuthsUsing (geographicAzimuthsFromRadians separateSubtractProduct)
+                    flattening first last |> fst
+            separateMultiplyAdd, bearing a b, bearing c d
+        | ContractedCrossing -> Math.FusedMultiplyAdd, firstAzimuth, secondAzimuth
+    GeographicIntersection.intersect multiplyAdd flattening a b firstBearing c d secondBearing
+
 let private tryGeographicSegmentCrossingWith rounding referenceSystem first second =
-    let firstStart, firstEnd = first
-    let secondStart, secondEnd = second
     if geographicSegmentsShareEndpoint first second then None
     else
         let normalized, flattening = geographicIntersectionSpheroid referenceSystem
@@ -1171,27 +1191,10 @@ let private tryGeographicSegmentCrossingWith rounding referenceSystem first seco
         if side firstAzimuth a c * side firstAzimuth a d >= 0
            || side secondAzimuth c a * side secondAzimuth c b >= 0 then None
         else
-            let multiplyAdd, firstBearing, secondBearing =
-                match rounding with
-                | LinuxCrossing ->
-                    // A paired line/area turn can change ownership when the
-                    // initial bearing or spherical guess rounds differently.
-                    let bearing first last =
-                        geographicSegmentAzimuthsUsing (geographicAzimuthsFromRadians separateSubtractProduct)
-                            flattening first last |> fst
-                    separateMultiplyAdd, bearing a b, bearing c d
-                | ContractedCrossing -> Math.FusedMultiplyAdd, firstAzimuth, secondAzimuth
-            GeographicIntersection.intersect multiplyAdd flattening a b firstBearing c d secondBearing
-            |> Option.filter (fun point ->
-                let inside start endpoint baseline =
-                    let distance = geographicPointDistanceRadians normalized start point
-                    let length = geographicPointDistanceRadians normalized start endpoint
-                    let directedDistance =
-                        if abs (normalizedLongitudeRadians (azimuth start point - baseline)) > Math.PI / 2.0 then -distance
-                        else distance
-                    // An inverse that rounds to signed zero is still on the segment.
-                    directedDistance >= 0.0 && directedDistance <= length
-                inside a b firstAzimuth && inside c d secondAzimuth)
+            let source, target = (a, b, firstAzimuth), (c, d, secondAzimuth)
+            let inside = geographicArcContains (geographicPointDistanceRadians normalized) azimuth
+            solveGeographicCrossing rounding flattening source target
+            |> Option.filter (fun point -> inside source point && inside target point)
 
 let private tryGeographicSegmentCrossing = tryGeographicSegmentCrossingWith ContractedCrossing
 
