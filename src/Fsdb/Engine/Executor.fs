@@ -41126,11 +41126,11 @@ type internal JoinedViewPrefix =
 type private ViewKeyProbe =
     { Reference: TableRef
       Table: Table
-      Points: Value list list
+      PrimaryPoints: Value list list
       ScanPrefixes: JoinedViewPrefix list }
 
     member probe.TryClaims store =
-        probe.Points
+        probe.PrimaryPoints
         |> List.map (Storage.tryPrimaryWriteLockTargets store probe.Table)
         |> tryAllSome
         |> Option.map (fun claims ->
@@ -41147,7 +41147,7 @@ type private ViewLookupKey =
     member key.Probe points prefixes =
         { Reference = key.Projection.PhysicalTableRef
           Table = key.Projection.PhysicalTable
-          Points = points
+          PrimaryPoints = points
           ScanPrefixes = prefixes }
 
 type private OuterViewKeys =
@@ -41160,13 +41160,14 @@ let private viewLookupKeys store registry dbName input =
     | Some alias, Some projection
         when projection.PhysicalTableRef.IndexHints.IsEmpty && projection.PhysicalTableRef.Partitions.IsEmpty ->
         let table = projection.PhysicalTable
-        let part key =
+        let projected =
             projection.OutputColumns
             |> List.choose (fun column ->
                 tryPhysicalProjectionColumn projection column.Name
-                |> Option.filter (fun stored -> equalsIgnoreCase stored.Name key && Storage.supportsPrimaryLockKey stored.Type)
+                |> Option.filter (fun stored -> Storage.supportsPrimaryLockKey stored.Type)
                 |> Option.map (fun stored -> mutationColumnKey (alias, column.Name), stored))
-            |> List.tryExactlyOne
+        let part key =
+            projected |> List.filter (fun (_, stored) -> equalsIgnoreCase stored.Name key) |> List.tryExactlyOne
         let lookup secondary names =
             names |> List.map part |> tryAllSome
             |> Option.filter (not << List.isEmpty)
@@ -41174,8 +41175,7 @@ let private viewLookupKeys store registry dbName input =
 
         [ yield! lookup None (Storage.primaryKeyColumns table) |> Option.toList
           for index in Storage.joinedSecondaryIndexes table do
-              let names = index.KeyTerms |> List.map _.OrderedColumnName
-              yield! lookup (Some index) names |> Option.toList ]
+              yield! lookup (Some index) index.ColumnNames |> Option.toList ]
     | _ -> []
 
 let private viewKeyEdges (join: Join) (left: ViewLookupKey) (right: ViewLookupKey) conditions =
@@ -41200,10 +41200,11 @@ let private tryViewKeyScan store (key: ViewLookupKey) prefix =
     match key.Secondary with
     | Some index ->
         Storage.trySecondaryPrefixKeys store table index prefix
-        |> Option.map (fun keys -> SecondaryPrefix(index, prefix), keys)
+        |> Option.map (fun rows -> SecondaryPrefix(index, prefix), Seq.toList rows)
     | None when key.Projection.Steps.IsEmpty ->
         Storage.tryPrimaryPrefixKeys store table prefix
-        |> Option.map (fun (canonical, keys) -> PrimaryPrefix canonical, List.map (fun key -> key, key) keys)
+        |> Option.map (fun (canonical, keys) ->
+            PrimaryPrefix canonical, keys |> List.map (fun values -> { LookupValues = values; PrimaryValues = values }))
     | None -> None
 
 let private uniqueViewKeyPart matches bindings =
@@ -41232,10 +41233,8 @@ let private tryViewDriver store (view: UpdatableView) (left: ViewLookupKey) part
         else
             tryViewKeyScan store left prefix
             |> Option.map (fun (scan, rows) ->
-                // Join bindings come from the lookup key. Writes address
-                // the same rows by their (possibly unrelated) primary key.
-                let values, primary = rows |> List.filter (fst >> matches) |> List.unzip
-                left.Probe primary [ scan ], values)
+                let selected = rows |> List.filter (fun row -> matches row.LookupValues)
+                left.Probe (List.map _.PrimaryValues selected) [ scan ], List.map _.LookupValues selected)
     | _ -> None
 
 let private tryViewPartner store (join: Join) (left: ViewLookupKey) (right: ViewLookupKey) driverValues =
@@ -41276,25 +41275,24 @@ let private tryViewPartner store (join: Join) (left: ViewLookupKey) (right: View
         |> List.map (tryViewKeyScan store right)
         |> tryAllSome
         |> Option.map (fun scans ->
-            let rows = scans |> List.collect snd |> List.map snd
+            let rows = scans |> List.collect snd |> List.map _.PrimaryValues
             right.Probe (List.distinct (points @ rows)) (scans |> List.map fst |> List.distinct))
 
-let private viewAccessOrder (key: ViewLookupKey) width =
-    let unique = key.Secondary |> Option.forall _.IsUnique
-    let point = unique && width = key.Parts.Length
-    not point, -width, key.Secondary.IsSome
+// Prefer an exact unique lookup, then the longest prefix, then the primary key.
+let private viewAccessOrder (secondary: SecondaryLockIndex option) keyWidth prefixWidth =
+    let point = prefixWidth = keyWidth && secondary |> Option.forall _.IsUnique
+    not point, -prefixWidth, secondary.IsSome
 
-let private tryOuterSecondaryRead store database name table bound =
+let private tryOuterSecondaryRead store table bound =
     Storage.joinedSecondaryIndexes table
     |> List.choose (fun index ->
-        let prefix = index.KeyTerms |> List.map (_.OrderedColumnName >> bound) |> boundViewPrefix
+        let columns = index.ColumnNames
+        let prefix = columns |> List.map bound |> boundViewPrefix
         if prefix.IsEmpty then None
-        else Some(index, prefix))
-    |> List.sortBy (fun (index, prefix) ->
-        let point = index.IsUnique && sameLength index.KeyTerms prefix
-        not point, -prefix.Length)
-    |> List.tryPick (fun (index, prefix) ->
-        Storage.tryOrderedIndexPrefixLookupWith ((=) index.IndexName) store database name index.KeyTerms prefix
+        else Some(viewAccessOrder (Some index) columns.Length prefix.Length, index, prefix))
+    |> List.sortBy (fun (order, _, _) -> order)
+    |> List.tryPick (fun (_, index, prefix) ->
+        Storage.trySecondaryPrefixKeys store table index prefix
         |> Option.map (fun _ -> SecondaryPrefix(index, prefix)))
 
 let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
@@ -41320,6 +41318,7 @@ let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifi
         let partners = viewLookupKeys store registry dbName partner
         let table (key: ViewLookupKey) = physicalTableKey dbName key.Projection.PhysicalTableRef
         let terms = conjuncts join.On
+        let rank (key: ViewLookupKey) = viewAccessOrder key.Secondary key.Parts.Length
         let plans =
             [ for left in drivers do
                 for right in partners do
@@ -41329,7 +41328,7 @@ let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifi
                         let driverWidth = (boundViewPrefix parts).Length
                         let partnerWidth =
                             right.Parts |> List.takeWhile (fun (key, _) -> edges |> List.exists (snd >> (=) key)) |> List.length
-                        let order = viewAccessOrder left driverWidth, viewAccessOrder right partnerWidth
+                        let order = rank left driverWidth, rank right partnerWidth
                         yield order, left, right, parts ]
 
         plans
@@ -43185,7 +43184,7 @@ let internal transactionWriteReadClaims
                                 match primary |> List.map bound |> tryAllSome with
                                 | Some values -> primaryRead source table values
                                 | None ->
-                                    match tryOuterSecondaryRead store sourceDb source.Table table bound, primary with
+                                    match tryOuterSecondaryRead store table bound, primary with
                                     | Some prefix, _ ->
                                         Some(sourceDb, source.Table,
                                              { noWriteReadDependencies with ViewScans = [ ShareLock, PartnerPrefix prefix ] })
@@ -43377,7 +43376,7 @@ let internal transactionWriteReadClaims
                                 let scans = viewScans point
                                 if skipDerived then Some scans
                                 else
-                                    probe.Points
+                                    probe.PrimaryPoints
                                     |> List.map (primaryRead probe.Reference probe.Table)
                                     |> tryAllSome
                                     |> Option.map (List.append scans))

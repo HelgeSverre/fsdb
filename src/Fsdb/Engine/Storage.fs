@@ -9116,11 +9116,19 @@ let internal orderedSecondaryLockKeys (table: Table) =
             effective.Name, parts)
 
 type internal SecondaryLockIndex =
-    { IndexName: string
-      KeyTerms: OrderedKeyTerm list
-      KeyIndices: int list
-      PrimaryIndices: int list
-      IsUnique: bool }
+    private
+        { IndexName: string
+          KeyTerms: OrderedKeyTerm list
+          KeyIndices: int list
+          PrimaryIndices: int list
+          Unique: bool }
+
+    member index.ColumnNames = index.KeyTerms |> List.map _.OrderedColumnName
+    member index.IsUnique = index.Unique
+
+let private isUniqueSecondary (table: Table) name =
+    table.Indexes |> List.exists (fun index ->
+        index.Unique && index.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
 
 /// Joined writes bind the declared parts. The locking cursor supplies the
 /// implicit primary suffix that orders records with the same secondary key.
@@ -9138,7 +9146,12 @@ let internal joinedSecondaryIndexes (table: Table) =
               KeyTerms = terms
               KeyIndices = declared.Indices
               PrimaryIndices = primary
-              IsUnique = table.Indexes |> List.exists (fun index -> index.Name = declared.Name && index.Unique) })
+              Unique = isUniqueSecondary table declared.Name })
+
+/// The join binds the lookup values. The update addresses the same row by primary key.
+type internal JoinedKeyRow =
+    { LookupValues: Value list
+      PrimaryValues: Value list }
 
 let internal trySecondaryPrefixKeys store table (index: SecondaryLockIndex) prefix =
     tryOrderedIndexSliceWithPrefix ((=) index.IndexName) store (Some table) index.KeyTerms prefix None None
@@ -9146,8 +9159,8 @@ let internal trySecondaryPrefixKeys store table (index: SecondaryLockIndex) pref
         (orderedLookup slice).OrderedRows
         |> Seq.map (fun row ->
             let values indices = indices |> List.map (fun column -> row.[column])
-            values index.KeyIndices, values index.PrimaryIndices)
-        |> List.ofSeq)
+            { LookupValues = values index.KeyIndices
+              PrimaryValues = values index.PrimaryIndices }))
 
 let internal tryLockOrderedSecondaryRead
     timeout (store: Store) (live: Store) refresh database tableName indexName terms prefixValues lower upper strength wait releaseOffset offset limit =
@@ -9217,8 +9230,7 @@ let internal tryLockOrderedSecondaryRead
                                 extendClaim key primaryKey |> Option.map (fun expanded -> expanded, claim)))
                         let selected = slice (orderedPrefixBounds entries prefix)
                         let exactUnique =
-                            (table.Indexes |> List.exists (fun index ->
-                                index.Unique && index.Name.Equals(group.Name, StringComparison.OrdinalIgnoreCase)))
+                            isUniqueSecondary table group.Name
                             && (claimPrefix |> List.truncate declared.Indices.Length |> List.forall ((<>) OrderedNull))
                             && (claimPrefix.Length >= declared.Indices.Length
                                 || (claimPrefix.Length + 1 = declared.Indices.Length
@@ -9438,6 +9450,11 @@ let internal tryLockOrderedSecondaryRead
         | None -> None
 
     acquire store
+
+let internal lockJoinedSecondaryPrefix timeout store live refresh strength database name protectGaps (index: SecondaryLockIndex) prefix =
+    tryLockOrderedSecondaryRead timeout store live refresh database name index.IndexName index.KeyTerms
+        prefix None None strength WaitForLocks (not protectGaps) 0 None
+    |> ignore
 
 let private tryOrderedIndexPrefixRangeSliceInTableWith
     (allowed: string -> bool)
