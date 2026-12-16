@@ -1837,9 +1837,89 @@ let tests =
               for column in [ "i.k"; "i.u" ] do
                   check $"{column}='{exact}'" "1" [ truncatedDouble exact ] [ truncatedDouble exact ]
                   check $"{column} IN ('{lower}','2x')" "0" listWarnings listWarnings
+                  let fractional = "9007199254740993.1x"
+                  let warning = truncatedDouble fractional
+                  check $"{column}='{fractional}'" "0" [ warning; warning ] [ warning ]
+                  let list = [ warning; truncatedDouble "2x"; warning ]
+                  check $"{column} IN ('{fractional}','2x')" "0" list list
+                  check $"{column} BETWEEN '1.1x' AND '1.1x'" "0"
+                      (List.replicate 4 (truncatedDouble "1.1x")) (List.replicate 3 (truncatedDouble "1.1x"))
+              check "i.u='-1.1x'" "0" [ truncatedDouble "-1.1x" ] []
               check $"i.d='{exact}'" "1" [ truncatedDecimal exact ] []
               check $"i.d IN ('{lower}')" "0" [ truncatedDecimal lower ] []
               check $"i.d IN ('{lower}','2x')" "1" listWarnings listWarnings
+              check "i.d='1e309'" "0" [ truncatedDecimal "1"; truncatedDecimal "1e309" ] []
+              check "i.d='1e-999'" "0" [ truncatedDecimal "1e-999" ] []
+
+          testCase "correlated comparisons preserve fractional tails when choosing adjacent keys"
+          <| fun _ ->
+              let session =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE o(id INT PRIMARY KEY)"
+                        "INSERT INTO o VALUES(1),(2)"
+                        "CREATE TABLE i(owner INT, mark INT, k BIGINT, d DECIMAL(23,3), u BIGINT UNSIGNED)"
+                        "INSERT INTO i VALUES(1,1,9007199254740992,9007199254740992,9007199254740992),
+                                             (1,2,9007199254740993,9007199254740993,9007199254740993),
+                                             (1,4,9007199254740994,9007199254740994,9007199254740994),
+                                             (2,8,1,1,1),(2,16,0,0,0)" ]
+              let checkFrom source predicate first second =
+                  let sql = $"SELECT (SELECT SUM(i.mark) FROM {source} WHERE i.owner=o.id AND {predicate}) AS n FROM o ORDER BY o.id"
+                  let current, result = handle session sql
+                  Expect.equal result (ResultSet([ "n" ], [ [ first ]; [ second ] ])) sql
+                  Expect.isEmpty (conditionTriples current) sql
+              let check = checkFrom "i"
+              let bound = "'9007199254740993.00000000000001'"
+              for column in [ "i.k"; "i.u" ] do
+                  check $"{column}={bound}" (Some "4") None
+                  check $"{bound}={column}" (Some "4") None
+                  check $"{column} IN ({bound},'8')" (Some "4") None
+                  check $"{column} BETWEEN {bound} AND {bound}" (Some "4") None
+                  check $"{column}='9007199254740993.00000000000000'" (Some "2") None
+                  check $"{column}='1e-31'" None None
+              for column in [ "i.d"; "i.d+0" ] do
+                  check $"{column}={bound}" None None
+                  check $"{column} IN ({bound})" None None
+                  check $"{column} BETWEEN {bound} AND {bound}" None None
+                  check $"{column}<{bound}" (Some "3") (Some "24")
+                  check $"{column} IN ({bound},'8')" (Some "4") None
+                  check $"{column}='1.000000000000000000000000000001'" None None
+              check "i.d<'-1e-80'" None (Some "16")
+              check "i.d+0<'-1e-80'" None None
+              let derived = checkFrom "(SELECT * FROM i LIMIT 999) i"
+              derived "i.k+0='9007199254740993'" (Some "3") None
+              derived $"i.k+0 IN ({bound},'8')" (Some "4") None
+              let sql = "SELECT (SELECT SUM(i.mark) FROM (SELECT * FROM i LIMIT 999) i WHERE i.owner=o.id AND i.d+0 BETWEEN '1e-82' AND '1e-82') AS n FROM o ORDER BY o.id"
+              let current, result = handle session sql
+              Expect.equal result (ResultSet([ "n" ], [ [ None ]; [ Some "16" ] ])) sql
+              Expect.equal (conditionTriples current) [ truncatedDecimal "1e-82" ] sql
+
+          testCase "correlated quoted IN keeps the stored index key separate from list comparison"
+          <| fun _ ->
+              let session =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE o(id INT PRIMARY KEY)"
+                        "INSERT INTO o VALUES(1),(2)"
+                        "CREATE TABLE i(owner INT, mark INT, k BIGINT, d DECIMAL(23,3), u BIGINT UNSIGNED,
+                                        KEY by_k(k), KEY by_d(d), KEY by_u(u))"
+                        "INSERT INTO i VALUES(1,1,9007199254740992,9007199254740992,9007199254740992),
+                                             (1,2,9007199254740993,9007199254740993,9007199254740993),
+                                             (1,4,9007199254740994,9007199254740994,9007199254740994),
+                                             (2,8,1,1,1),(2,16,0,0,0),
+                                             (2,32,-1,-1,18446744073709551615),(2,64,-2,-2,18446744073709551614)" ]
+              let check predicate indexed scanned =
+                  for hint, (first, second) in
+                      [ "", indexed
+                        "FORCE INDEX(by_k,by_d,by_u)", indexed
+                        "IGNORE INDEX(by_k,by_d,by_u)", scanned ] do
+                      let sql = $"SELECT (SELECT SUM(i.mark) FROM i {hint} WHERE i.owner=o.id AND {predicate}) AS n FROM o ORDER BY o.id"
+                      let current, result = handle session sql
+                      Expect.equal result (ResultSet([ "n" ], [ [ first ]; [ second ] ])) sql
+                      Expect.isEmpty (conditionTriples current) sql
+              check "i.d IN ('9007199254740993','10')" (Some "2", None) (Some "3", None)
+              check "i.k IN ('9007199254740993.1','10')" (None, None) (Some "4", None)
+              check "i.k IN ('9007199254740993','1.1')" (Some "2", None) (Some "3", None)
+              check "i.u IN ('18446744073709551616','9')" (None, None) (None, Some "96")
+              check "i.u IN ('18446744073709551615','1.1')" (None, None) (None, None)
 
           testCase "decorrelated nullable counts retain conversion warning cardinality"
           <| fun _ ->

@@ -1651,6 +1651,81 @@ let tryLeadingDecimal (text: string) =
 
 let private parseLeadingNumeric s = coerceLeadingDouble s |> fst
 
+// MySQL's temporary DECIMAL buffer has nine groups of nine digits.
+// Reserve whole groups for the integer part before shifting the point.
+let private decimalBufferDigits = 81
+
+let private decimalMagnitude (mantissa: string) exponent =
+    let point = mantissa.IndexOf '.'
+    let whole = if point < 0 then mantissa.Length else point
+    let digits = mantissa.Replace(".", "")
+    let scale = max 0 (decimalBufferDigits - (whole + 8) / 9 * 9)
+    let keep = min digits.Length (whole + scale)
+    let significant = digits.Substring(0, keep).TrimStart '0'
+    let position = whole - (keep - significant.Length) + exponent
+    let coefficient = significant.TrimEnd '0'
+    let truncated = keep < digits.Length || coefficient.Length - position > decimalBufferDigits
+    if coefficient.Length = 0 || position <= -decimalBufferDigits then 0, "", keep < digits.Length || coefficient.Length > 0
+    else position, coefficient, truncated
+
+let private decimalStringMagnitude (matched: Match) =
+    let suffix = matched.Groups.[2].Value
+    let exponent =
+        if suffix.Length = 0 then 0
+        else
+            match Int32.TryParse(suffix.AsSpan(1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture) with
+            | true, shift -> Math.Clamp(shift, -1000, 1000)
+            | _ -> if suffix.[1] = '-' then -1000 else 1000
+    decimalMagnitude matched.Groups.[1].Value exponent
+
+let internal oversizedDecimalExponentMantissa (prefix: string) =
+    let exponentIndex = prefix.IndexOfAny([| 'e'; 'E' |])
+    if exponentIndex < 0 then None
+    else
+        let mantissa = prefix.Substring(0, exponentIndex).Trim()
+        let unsigned = mantissa.TrimStart([| '+'; '-' |])
+        let digits = unsigned.Replace(".", "")
+        let integerDigits =
+            match unsigned.IndexOf('.') with
+            | -1 -> unsigned.Length
+            | index -> index
+        let leadingZeros = digits |> Seq.takeWhile ((=) '0') |> Seq.length
+        match System.Int64.TryParse(prefix.Substring(exponentIndex + 1)) with
+        | true, exponent when leadingZeros < digits.Length && exponent > int64 decimalBufferDigits - int64 integerDigits + int64 leadingZeros ->
+            let whole = unsigned.Substring(0, integerDigits).TrimStart([| '0' |])
+            let whole = if whole = "" && integerDigits > 0 then "0" else whole
+            let sign = if mantissa.StartsWith("-", System.StringComparison.Ordinal) then "-" else ""
+            Some(sign + whole + unsigned.Substring(integerDigits))
+        | _ -> None
+
+let internal decimalStringWarnings (text: string) =
+    let matched = leadingNumeric.Match text
+    if not matched.Success then [ text ]
+    else
+        match oversizedDecimalExponentMantissa matched.Value with
+        | Some mantissa -> [ mantissa; text ]
+        | None when not (String.IsNullOrWhiteSpace(text.Substring matched.Length)) -> [ text ]
+        | None ->
+            let position, _, truncated = decimalStringMagnitude matched
+            if truncated || position > decimalBufferDigits then [ text ] else []
+
+// Only resolve a tie past System.Decimal's precision when the source
+// could carry more significant digits or a smaller nonzero magnitude.
+let private compareDecimalTie (value: decimal) (matched: Match) =
+    let position, digits, _ = decimalStringMagnitude matched
+    let textSign =
+        if digits = "" then 0
+        elif matched.Value.TrimStart().StartsWith("-", StringComparison.Ordinal) then -1
+        else 1
+    let valueSign = Decimal.Sign value
+    if valueSign <> textSign then Operators.compare valueSign textSign
+    elif valueSign = 0 then 0
+    else
+        let actual = (abs value).ToString(CultureInfo.InvariantCulture)
+        let places, coefficient, _ = decimalMagnitude actual 0
+        let order = if places = position then String.CompareOrdinal(coefficient, digits) else Operators.compare places position
+        valueSign * sign order
+
 let private compareDecimalString (value: decimal) (text: string) =
     let matched = leadingNumeric.Match text
 
@@ -1660,6 +1735,13 @@ let private compareDecimalString (value: decimal) (text: string) =
         match Decimal.TryParse(matched.Value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture) with
         | true, number -> Decimal.Compare(value, number)
         | false, _ -> Operators.compare (float value) (parseLeadingNumeric text)
+
+let internal compareDecimalLiteral (value: decimal) (text: string) =
+    let order = compareDecimalString value text
+    if order = 0 && (text.Length > 28 || text.AsSpan().IndexOfAny('e', 'E') >= 0) then
+        let matched = leadingNumeric.Match text
+        if matched.Success then compareDecimalTie value matched else order
+    else order
 
 let private compareBitString (value: uint64) (text: string) =
     compareDecimalString (decimal value) text

@@ -997,11 +997,11 @@ type private DecorrelatedGroups =
       Values: Dictionary<Value list, Value> }
 
 type private CorrelatedNumericWarningState =
-    | Pending of target: string * text: string
+    | Pending of target: string * texts: string list
     | Reported
 
 type private NumericStringDomain =
-    | BigIntField
+    | BigIntField of unsigned: bool
     | DecimalOperand
     | DoubleOperand
 
@@ -1139,52 +1139,83 @@ let private currentStatementMemo () = DynamicScope.getOrCreate freshStatementMem
 let private metadataProbe = System.Threading.AsyncLocal<bool>()
 
 /// A probe may discover a constant conversion before real rows exist. Keep
-/// that condition pending until the enclosing SELECT commits its diagnostics.
-let private recordCorrelatedNumericWarning expression target text =
-    let warnings = (currentStatementMemo ()).CorrelatedNumericWarnings
-    match warnings.TryGetValue expression with
-    | true, Reported -> ()
-    | found, previous ->
-        let target, text =
-            match found, previous with
-            | true, Pending(kind, original) -> kind, original
-            | _ -> target, text
-        if Diagnostics.isSuppressed () || metadataProbe.Value then
-            warnings.[expression] <- Pending(target, text)
-        else
+/// only setup warnings pending. A real evaluation reports the full sequence.
+let private recordCorrelatedNumericWarnings expression target texts =
+    if not (List.isEmpty texts) then
+        let warnings = (currentStatementMemo ()).CorrelatedNumericWarnings
+        match warnings.TryGetValue expression with
+        | true, Reported -> ()
+        | _ when Diagnostics.isSuppressed () || metadataProbe.Value ->
+            warnings.[expression] <- Pending(target, texts)
+        | _ ->
             warnings.[expression] <- Reported
-            Diagnostics.numericConversion target text
+            texts |> List.iter (Diagnostics.numericConversion target)
 
 let private fieldStringDomain evaluateBound = function
-    | TBigInt _ -> Some BigIntField
+    | TBigInt unsigned -> Some(BigIntField unsigned)
     | TFloat _ | TDouble _ -> Some DoubleOperand
     | TTinyInt _ | TSmallInt _ | TMediumInt _ | TInt _ when evaluateBound -> Some DoubleOperand
     | TDecimal _ when evaluateBound -> Some DecimalOperand
     | _ -> None
 
-let private correlatedStringBound domain expression text =
+let private inBigIntRange unsigned key =
+    if unsigned then key >= 0m && key <= decimal System.UInt64.MaxValue
+    else key >= decimal System.Int64.MinValue && key <= decimal System.Int64.MaxValue
+
+let private roundedStringKey scale text =
+    Value.tryLeadingDecimal text
+    |> Option.map (fun value -> System.Decimal.Round(value, min scale 28, System.MidpointRounding.AwayFromZero))
+
+let private quotedList = function
+    | _ :: _ :: _ as candidates -> List.forall (function LiteralValue(VString _) -> true | _ -> false) candidates
+    | _ -> false
+
+/// MySQL tries to store a BIGINT constant before comparing it as DOUBLE.
+/// The integer key is usable only if it round-trips to the same DOUBLE.
+/// A truncated input can warn at both steps, in that order across an IN list.
+let private bigIntStringBound unsigned text =
     let number, truncated = Value.coerceLeadingDouble text
+    let warning = if truncated then [ text ] else []
+    let key = roundedStringKey 0 text |> Option.filter (inBigIntRange unsigned)
+    match key with
+    | Some value when Value.toDouble (VDecimal value) = number -> VDecimal value, warning, []
+    | Some _ -> VDouble number, warning, warning
+    | None -> VDouble number, [], warning
+
+let private correlatedStringBound domain expression text =
     match domain with
     | DecimalOperand ->
-        // Value.compare reads the prefix exactly, including values above 2^53.
-        if truncated || System.String.IsNullOrWhiteSpace text then
-            recordCorrelatedNumericWarning expression "DECIMAL" text
+        recordCorrelatedNumericWarnings expression "DECIMAL" (Value.decimalStringWarnings text)
         VString text
-    | BigIntField | DoubleOperand ->
-        if truncated then recordCorrelatedNumericWarning expression "DOUBLE" text
-        // A BIGINT field preserves an integral constant even when parsing
-        // that constant as a double would round it to an adjacent key.
-        match domain with
-        | BigIntField ->
-            match Value.tryLeadingDecimal text with
-            | Some exact when System.Decimal.Truncate exact = exact -> VDecimal exact
-            | _ -> VDouble number
-        | _ -> VDouble number
+    | BigIntField unsigned ->
+        let bound, setup, fallback = bigIntStringBound unsigned text
+        let warnings = if metadataProbe.Value || Diagnostics.isSuppressed () then setup else setup @ fallback
+        recordCorrelatedNumericWarnings expression "DOUBLE" warnings
+        bound
+    | DoubleOperand ->
+        let number, truncated = Value.coerceLeadingDouble text
+        if truncated then recordCorrelatedNumericWarnings expression "DOUBLE" [ text ]
+        VDouble number
 
-let private normalizeCorrelatedInList domain candidates =
-    candidates |> List.map (function
-        | LiteralValue(VString text) as literal -> Lit(correlatedStringBound domain literal text)
-        | other -> other)
+let private normalizeBigIntInList unsigned operand first candidates =
+    let convert = function
+        | LiteralValue(VString text) ->
+            let bound, setup, fallback = bigIntStringBound unsigned text
+            Lit bound, setup, fallback
+        | other -> other, [], []
+    let values, setup, fallback = candidates |> List.map convert |> List.unzip3
+    let warnings = List.concat setup @ List.concat fallback
+    recordCorrelatedNumericWarnings first "DOUBLE" warnings
+
+    // A failed conversion switches the list to DOUBLE. MySQL reads
+    // already converted integer constants through their signed keys.
+    let approximate = function
+        | Lit(VDecimal number) when unsigned && number > decimal System.Int64.MaxValue ->
+            Lit(VDouble(float (int64 (uint64 number))))
+        | value -> value
+    if quotedList candidates && List.exists (function Lit(VDouble _) -> true | _ -> false) values then
+        Cast(operand, TDouble false), List.map approximate values
+    else operand, values
 
 let private pendingCorrelatedNumericWarningCheckpoint () =
     let pending =
@@ -1211,11 +1242,11 @@ let private flushCorrelatedNumericWarnings () =
             let pending =
                 warnings
                 |> Seq.choose (fun (KeyValue(expression, state)) ->
-                    match state with Pending(target, text) -> Some(expression, target, text) | Reported -> None)
+                    match state with Pending(target, texts) -> Some(expression, target, texts) | Reported -> None)
                 |> Seq.toArray
-            for expression, target, text in pending do
+            for expression, target, texts in pending do
                 warnings.[expression] <- Reported
-                Diagnostics.numericConversion target text
+                texts |> List.iter (Diagnostics.numericConversion target)
 
 let private compileStatementRegex
     (expression: Expr)
@@ -4976,6 +5007,10 @@ let private (|DecimalFilterBound|_|) = function
     | _ -> None
 
 let private truncatesToZero scale = function
+    | VString text ->
+        let number, truncated = Value.coerceLeadingDouble text
+        number < 0.0 && number > -System.Math.Pow(10.0, float -scale)
+        && not truncated && List.isEmpty (Value.decimalStringWarnings text)
     | VDouble n -> n < 0.0 && n > -System.Math.Pow(10.0, float -scale)
     | VDecimal n -> n < 0m && scale <= 28 && n > -(1m / pown 10m scale)
     | _ -> false
@@ -5002,6 +5037,10 @@ let private foldDecimalPredicate columnType expression =
     | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq as op), column, DecimalFilterBound bound) ->
         fold op column bound
     | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq as op), DecimalFilterBound bound, column) ->
+        fold (reverseComparison op) column bound
+    | BinOp((Lt | Lte | Gt | Gte as op), column, LiteralValue(VString _ as bound)) ->
+        fold op column bound
+    | BinOp((Lt | Lte | Gt | Gte as op), LiteralValue(VString _ as bound), column) ->
         fold (reverseComparison op) column bound
     | In(column, [ SignedDoubleLiteral number ]) ->
         fold Eq column (VDouble number)
@@ -5211,26 +5250,6 @@ let private numericCastTextInput ctx expr source =
           Truncated = prefix = "" || not (text.Trim().Equals(prefix, System.StringComparison.Ordinal))
           DecimalWarnings = decimalWarnings
           WarnOnDouble = warnOnDouble })
-
-let private oversizedDecimalExponentMantissa (prefix: string) =
-    let exponentIndex = prefix.IndexOfAny([| 'e'; 'E' |])
-    if exponentIndex < 0 then None
-    else
-        let mantissa = prefix.Substring(0, exponentIndex).Trim()
-        let unsigned = mantissa.TrimStart([| '+'; '-' |])
-        let digits = unsigned.Replace(".", "")
-        let integerDigits =
-            match unsigned.IndexOf('.') with
-            | -1 -> unsigned.Length
-            | index -> index
-        let leadingZeros = digits |> Seq.takeWhile ((=) '0') |> Seq.length
-        match System.Int64.TryParse(prefix.Substring(exponentIndex + 1)) with
-        | true, exponent when leadingZeros < digits.Length && exponent > 81L - int64 integerDigits + int64 leadingZeros ->
-            let whole = unsigned.Substring(0, integerDigits).TrimStart([| '0' |])
-            let whole = if whole = "" && integerDigits > 0 then "0" else whole
-            let sign = if mantissa.StartsWith("-", System.StringComparison.Ordinal) then "-" else ""
-            Some(sign + whole + unsigned.Substring(integerDigits))
-        | _ -> None
 
 let private castYearValue source =
     let sourceText = toText source |> Option.defaultValue ""
@@ -7483,6 +7502,8 @@ let private compareWithColumnDomain
         Operators.compare (Value.toDouble (VDecimal number)) (Value.toDouble (VString text))
     | VString text, VDecimal number when isTextColumn leftColumn ->
         Operators.compare (Value.toDouble (VString text)) (Value.toDouble (VDecimal number))
+    | VDecimal number, VString text when ctx.Outer.IsSome -> Value.compareDecimalLiteral number text
+    | VString text, VDecimal number when ctx.Outer.IsSome -> -(Value.compareDecimalLiteral number text)
     | _ -> Value.compare left right
 
 // CAST/CONVERT retain encoded bytes for charset-aware functions, but their
@@ -8277,11 +8298,11 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
     | In(e, [ LiteralValue(VString _) as candidate ]) when ctx.Outer.IsSome && (tryNumericStringDomain ctx e |> Option.isSome) ->
         eval (BinOp(Eq, e, candidate))
     | (In(e, xs) as membershipExpression) ->
-        let xs =
+        let e, xs =
             match e with
-            | (Col _ | QualifiedCol _) when ctx.Clause = WhereClause -> xs
+            | (Col _ | QualifiedCol _) when ctx.Clause = WhereClause -> e, xs
             | _ when ctx.Outer.IsSome -> normalizeConstantInList ctx e xs
-            | _ -> xs
+            | _ -> e, xs
         eval e
         |> Result.bind (fun ve ->
             match ve with
@@ -8926,7 +8947,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                 match numericText with
                 | Some input ->
                     let warnSource () = warnTruncated (numericCastDiagnosticText source input.Text)
-                    match oversizedDecimalExponentMantissa input.Prefix with
+                    match Value.oversizedDecimalExponentMantissa input.Prefix with
                     | Some mantissa when input.DecimalWarnings = QuietBinary ->
                         warnTruncated mantissa
                     | Some mantissa ->
@@ -13748,13 +13769,17 @@ and private tryNumericStringDomain context expression : NumericStringDomain opti
 /// A single candidate keeps the comparison domain of ordinary equality.
 and private normalizeConstantInList context operand candidates =
     match candidates with
-    | _ :: _ :: _ when List.exists (function LiteralValue(VString _) -> true | _ -> false) candidates
-                       && List.forall (function LiteralValue _ -> true | _ -> false) candidates ->
+    | first :: _ :: _ when List.exists (function LiteralValue(VString _) -> true | _ -> false) candidates
+                           && List.forall (function LiteralValue _ -> true | _ -> false) candidates ->
         match tryNumericStringDomain context operand with
-        | Some BigIntField -> normalizeCorrelatedInList BigIntField candidates
-        | Some _ -> normalizeCorrelatedInList DoubleOperand candidates
-        | None -> candidates
-    | _ -> candidates
+        | Some(BigIntField unsigned) -> normalizeBigIntInList unsigned operand first candidates
+        | Some _ ->
+            let convert = function
+                | LiteralValue(VString text) as literal -> Lit(correlatedStringBound DoubleOperand literal text)
+                | other -> other
+            operand, List.map convert candidates
+        | None -> operand, candidates
+    | _ -> operand, candidates
 
 and private comparisonStringBound context operand literal text =
     match tryNumericStringDomain context operand with
@@ -13853,7 +13878,7 @@ and private prepareWhereMatches
                         | _ -> bound))
             let preconvert =
                 match domain, constantExpression with
-                | Some BigIntField, LiteralValue(VString _) -> true
+                | Some(BigIntField _), LiteralValue(VString _) -> true
                 | _ -> eager
             if preconvert then ignore boundResult.Value
             Some(fun (row: Value[]) ->
@@ -13887,13 +13912,25 @@ and private prepareWhereMatches
             directComparison eager evaluateBound op left right true
             |> Option.orElseWith (fun () -> directComparison eager evaluateBound op right left false)
             |> Option.defaultWith (fun () -> evaluate expression)
+        | Between(value, (LiteralValue(VString text) as lo), hi)
+            when correlatedBounds && lo = hi && (tryNumericStringDomain context value).IsSome ->
+            // The optimizer tries both endpoints before folding a constant
+            // interval to equality. A rejected key is tried again by equality.
+            match tryNumericStringDomain context value with
+            | Some(BigIntField unsigned) ->
+                let _, setup, fallback = bigIntStringBound unsigned text
+                let warnings = if List.isEmpty fallback then setup else setup @ setup
+                recordCorrelatedNumericWarnings hi "DOUBLE" warnings
+            | _ -> ()
+            prepare eager evaluateBound (BinOp(Eq, value, lo))
         | In(value, [ LiteralValue(VString _) as candidate ])
             when correlatedBounds && (tryNumericStringDomain context value).IsSome ->
             directComparison eager evaluateBound Eq value candidate true
             |> Option.defaultWith (fun () -> evaluate expression)
         | In(value, candidates) when correlatedBounds ->
             // MySQL converts a constant IN list at setup, even on an empty scan.
-            evaluate (In(value, normalizeConstantInList context value candidates))
+            let operand, bounds = normalizeConstantInList context value candidates
+            evaluate (In(operand, bounds))
         | _ -> evaluate expression
 
     match where, elidedWhereTruth context where with
@@ -18758,14 +18795,15 @@ and private inProbesWithEligible indexedColumn eligible valueFor (whereExpr: Exp
             |> tryAllSome
             |> Option.filter eligible
             |> Option.bind (fun columns ->
+                let convert = valueFor candidates
                 candidates
-                |> List.map (candidateTuple indexedExpressions >> Option.bind (List.map2 valueFor columns >> tryAllSome))
+                |> List.map (candidateTuple indexedExpressions >> Option.bind (List.map2 convert columns >> tryAllSome))
                 |> tryAllSome
                 |> Option.map (fun values -> { Columns = columns; Values = values }))
         | _ -> None)
 
 and private inProbesWith indexedColumn valueFor whereExpr =
-    inProbesWithEligible indexedColumn (fun _ -> true) valueFor whereExpr
+    inProbesWithEligible indexedColumn (fun _ -> true) (fun _ -> valueFor) whereExpr
 
 and private literalInProbesWith indexedColumn =
     let literalValue _ = function
@@ -20496,7 +20534,7 @@ and private tryProjectedPhysicalCorrelatedInRowIds store (projection: PhysicalPr
             let number = Value.toDouble value
             if System.Double.IsFinite number then Some(VDouble number) else None
         | _ -> None
-    let boundValue (name, _) expression =
+    let boundValue quoted (name, _) expression =
         let value =
             match expression with
             | LiteralValue value -> Some value
@@ -20510,8 +20548,15 @@ and private tryProjectedPhysicalCorrelatedInRowIds store (projection: PhysicalPr
                 let outputColumn = projection.OutputColumns.[index]
                 tryPhysicalProjectionColumn projection name
                 |> Option.bind (fun physicalColumn ->
-                    match physicalColumn.Type with
-                    | TDouble _ -> doubleBound value
+                    // A range scan probes each stored key before applying
+                    // the original IN predicate in its comparison domain.
+                    match physicalColumn.Type, value with
+                    | TBigInt unsigned, VString text when quoted ->
+                        roundedStringKey 0 text
+                        |> Option.map (fun key -> if inBigIntRange unsigned key then VDecimal key else VNull)
+                    | TDecimal(_, scale, _), VString text when quoted ->
+                        roundedStringKey scale text |> Option.map VDecimal
+                    | TDouble _, _ -> doubleBound value
                     | _ ->
                         equalityMembershipDomain store physicalColumn
                         |> Option.filter (fun domain ->
@@ -20531,7 +20576,7 @@ and private tryProjectedPhysicalCorrelatedInRowIds store (projection: PhysicalPr
             |> tryAllSome
             |> Option.map Set.unionMany)
 
-    inProbesWithEligible indexedColumn (List.map fst >> tryIndex >> Option.isSome) boundValue whereExpr
+    inProbesWithEligible indexedColumn (List.map fst >> tryIndex >> Option.isSome) (quotedList >> boundValue) whereExpr
     |> List.choose candidateIds
     |> function
         | [] -> None
@@ -21033,10 +21078,19 @@ and private tryMaterializedCorrelatedLookup
                 | expression -> tryCorrelatedProbeValue probeSource context expression
 
             let expressionEqualityCandidates indexable lookup acceptsEqualityBound acceptsInBound predicate =
+                // A quoted literal beside integer arithmetic compares as
+                // DOUBLE. Probe the same bucket as the residual predicate
+                // so adjacent integers above 2^53 remain candidates.
+                let equalityBound = function
+                    | LiteralValue(VString text) ->
+                        let number, truncated = Value.coerceLeadingDouble text
+                        if truncated then None else Some(VDouble number)
+                    | expression -> correlatedBoundValue expression
+
                 let candidate indexed bound =
                     if not (indexable indexed) then None
                     else
-                        tryCorrelatedProbeValue probeSource context bound
+                        equalityBound bound
                         |> Option.bind (fun value ->
                             if acceptsEqualityBound value then
                                 lookup indexed |> Option.bind (fun keyLookup -> keyLookup [ value ])
@@ -21046,7 +21100,7 @@ and private tryMaterializedCorrelatedLookup
                     if not (indexable indexed) then None
                     else
                         bounds
-                        |> List.map correlatedBoundValue
+                        |> List.map equalityBound
                         |> tryAllSome
                         |> Option.bind (fun values ->
                             if values |> List.forall acceptsInBound then
@@ -21358,6 +21412,10 @@ and private tryMaterializedCorrelatedLookup
                                     groups |> List.collect id |> List.filter seen.Add))
                             |> Option.toList
                         | _ -> regular ()
+                    | Between(_, (LiteralValue(VString _) as lower), upper) when lower = upper ->
+                        // This interval folds to exact DECIMAL equality. A
+                        // rounded DOUBLE range could discard a matching zero.
+                        []
                     | Between(indexedExpression, lowerExpression, upperExpression) ->
                         match indexed indexedExpression, bound lowerExpression, bound upperExpression with
                         | Some indexedExpression, Some(_, lower), Some(_, upper)
