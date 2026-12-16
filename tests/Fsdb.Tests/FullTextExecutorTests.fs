@@ -286,6 +286,10 @@ let private correlatedBounds =
             check key counts
         check "(d.owner_id=r.id OR d.id=43)" [ 11; 10; 1; 1; 1 ]
         check "d.id>=r.id AND d.id<=r.high_id" [ 3; 2; 2; 1; 0 ]
+        check "d.owner_id IN (42,r.id,r.id,NULL)" [ 10; 20; 10; 10; 10 ]
+        check "d.owner_id IN (r.id,r.high_id)" [ 20; 10; 10; 0; 0 ]
+        check "d.id BETWEEN r.id AND r.high_id" [ 3; 2; 2; 1; 0 ]
+        check "d.owner_id BETWEEN r.id AND 44" [ 30; 20; 0; 0; 0 ]
         verify "owner_id=id" [ 80; 80; 80; 80; 80 ]
         verify "d.owner_id=r.str_id" counts
         verify "(d.owner_id=r.id OR d.id+0=43)" [ 11; 10; 1; 1; 1 ]
@@ -319,6 +323,9 @@ let private correlatedJoinBounds =
         check inner "r.id=o.id" hits
         check inner "o.id=ref" hits
         check inner "d.id>=r.id AND d.id<=r.high_id" [ 2; 1; 0; 0; 0 ]
+        check inner "o.id IN (r.id,43)" [ 20; 10; 10; 10; 10 ]
+        check inner "o.id BETWEEN r.id AND r.high_id" [ 20; 10; 0; 0; 0 ]
+        check optional "d.owner_id BETWEEN r.id AND r.high_id OR d.id=43" [ 20; 10; 1; 1; 1 ]
         check inner "o.id=r.id OR d.id=43" [ 11; 10; 1; 1; 1 ]
         check (optional + " OR d.id=43") "o.id=r.id" [ 11; 10; 1; 1; 0 ]
         check (optional + " AND o.id=r.id") "TRUE" hits

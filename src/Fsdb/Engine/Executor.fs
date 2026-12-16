@@ -6692,34 +6692,25 @@ let private fullTextJoinBounds (sources: FullTextPhysicalSource list) from joins
         | (TTinyInt _ | TBool | TSmallInt _ | TMediumInt _ | TInt _ | TBigInt _ | TBit _ | TDecimal _ | TDouble _ | TFloat _),
           (VInt _ | VUInt _ | VDecimal _ | VDouble _) -> true
         | _ -> false
-    let literalBound = function
-        | BinOp((Eq | Lt | Lte | Gt | Gte), column, LiteralValue value)
-        | BinOp((Eq | Lt | Lte | Gt | Gte), LiteralValue value, column) -> Some(column, [ value ])
-        | Between(column, LiteralValue lo, LiteralValue hi) -> Some(column, [ lo; hi ])
-        | In(column, candidates) ->
-            candidates
-            |> List.map (function LiteralValue value -> Some value | _ -> None)
-            |> tryAllSome
-            |> Option.map (fun values -> column, values)
-        | _ -> None
 
     let constraintFor visible predicate =
-        match literalBound predicate with
-        | Some(column, values) ->
-            match ownedColumn visible column with
-            | Some(identity, definition) when values |> List.forall (compatibleLiteral definition) ->
-                Some(JoinKeyBound(identity, column, predicate))
+        let bound column operands (identity, definition) =
+            let usable = function
+                | LiteralValue value -> compatibleLiteral definition value
+                | expression -> isOuterColumn expression
+            if List.forall usable operands then Some(JoinKeyBound(identity, column, predicate))
+            else None
+        match predicate with
+        | BinOp((Eq | Lt | Lte | Gt | Gte as op), left, right) ->
+            match ownedColumn visible left, ownedColumn visible right with
+            | Some(a, leftColumn), Some(b, rightColumn) when op = Eq && compatibleEqualityColumns leftColumn rightColumn ->
+                Some(JoinKeyEquality(a, b))
+            | Some column, None -> bound left [ right ] column
+            | None, Some column -> bound right [ left ] column
             | _ -> None
-        | None ->
-            match predicate with
-            | BinOp((Eq | Lt | Lte | Gt | Gte as op), left, right) ->
-                match ownedColumn visible left, ownedColumn visible right with
-                | Some(a, leftColumn), Some(b, rightColumn) when op = Eq && compatibleEqualityColumns leftColumn rightColumn ->
-                    Some(JoinKeyEquality(a, b))
-                | Some(identity, _), None when isOuterColumn right -> Some(JoinKeyBound(identity, left, predicate))
-                | None, Some(identity, _) when isOuterColumn left -> Some(JoinKeyBound(identity, right, predicate))
-                | _ -> None
-            | _ -> None
+        | Between(column, lo, hi) -> ownedColumn visible column |> Option.bind (bound column [ lo; hi ])
+        | In(column, candidates) -> ownedColumn visible column |> Option.bind (bound column candidates)
+        | _ -> None
 
     let paths =
         if not eligible then [ [] ]
@@ -28126,6 +28117,10 @@ and private bindFullTextProbe (source: FullTextPhysicalSource) context predicate
             |> Option.bind (fun _ -> tryCorrelatedOuterValue scope context bound)
         | _ -> None
 
+    let operand indexed = function
+        | LiteralValue _ as literal -> Some literal
+        | expression -> tryBound indexed expression |> Option.map Lit
+
     let rec bind = function
         | BinOp(And, left, right) ->
             Option.map2 (fun a b -> BinOp(And, a, b)) (bind left) (bind right)
@@ -28139,6 +28134,20 @@ and private bindFullTextProbe (source: FullTextPhysicalSource) context predicate
             | Some value, _ -> Some(BinOp(op, left, Lit value))
             | _, Some value -> Some(BinOp(op, Lit value, right))
             | _ -> Some comparison
+        | Between(column, lo, hi) as range ->
+            match operand column lo, operand column hi with
+            | Some(LiteralValue VNull), Some _ | Some _, Some(LiteralValue VNull) -> None
+            | Some lower, Some upper -> Some(Between(column, lower, upper))
+            | _ -> Some range
+        | In(column, candidates) as membership ->
+            // A NULL cannot satisfy positive IN. An unresolved term could,
+            // so the index needs every other candidate or the original list.
+            match candidates |> List.map (operand column) |> tryAllSome with
+            | None -> Some membership
+            | Some terms ->
+                match terms |> List.filter (function LiteralValue VNull -> false | _ -> true) with
+                | [] -> None
+                | values -> Some(In(column, values))
         | term -> Some term
     bind predicate
 
