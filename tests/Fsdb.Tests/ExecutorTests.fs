@@ -20451,6 +20451,28 @@ let tests =
                     expectGeographicTurn store hole b a Touching
                     expectGeographicTurn store hole "2 0.5" "3.5 0.5" Touching
 
+                testCase "geographic meridian turns keep the direction of a line between two corners"
+                <| fun _ ->
+                    let store = newStore ()
+                    let ring = "(62 3,64 3,64 5,62 5,62 3)"
+                    let shell = $"POLYGON({ring})"
+                    let hole = $"POLYGON((61 2,61 6,65 6,65 2,61 2),{ring})"
+                    let a, b = "62.25 2.999999999999999", "63.75 2.999999999999999"
+                    expectGeographicTurn store shell a b Inside
+                    expectGeographicTurn store shell b a Touching
+                    expectGeographicTurn store hole a b IntersectionOnly
+                    expectGeographicTurn store hole b a IntersectionOnly
+
+                testCase "geographic meridian turns follow consecutive edges across a ring vertex"
+                <| fun _ ->
+                    let store = newStore ()
+                    let hole = "POLYGON((0 0,0 4,4 4,4 0,0 0),(0.5 0.5,2 0.5,3.5 0.5,3.5 3.5,2 3.5,0.5 3.5,0.5 0.5))"
+                    let a, b = "0.5 0.49999999999999", "3.5 0.49999999999999"
+                    expectGeographicTurn store hole a b Inside
+                    expectGeographicTurn store hole b a Inside
+                    let shell = "POLYGON((60 2,60 1,62 1,62 2,61 2,60 2))"
+                    expectGeographicTurn store shell "61 1.9999999999999998" "60.5 1.9999999999999998" Crossing
+
                 testCase "geographic meridians can align at high latitudes despite different input longitudes"
                 <| fun _ ->
                     let store = newStore ()
