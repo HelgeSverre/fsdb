@@ -27,6 +27,14 @@ let withDirectory (category: string) action =
 let processGlobalCase name body =
     testCase name body |> testSequenced
 
+// The pinned Linux MySQL builds and native macOS MySQL round some
+// near-coincident geographic coordinates differently.
+let usesLinuxGeographicOracle =
+    OperatingSystem.IsLinux()
+    && (match Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
+        | Runtime.InteropServices.Architecture.Arm64 | Runtime.InteropServices.Architecture.X64 -> true
+        | _ -> false)
+
 module Sql =
     type ExplainPlan =
         { Id: string option

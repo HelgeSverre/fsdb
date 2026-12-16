@@ -189,9 +189,16 @@ let internal minimumPointSetDistance pointDistance firstPoints secondPoints =
 let internal sphericalPointSetDistance radius toRadians firstPoints secondPoints =
     minimumPointSetDistance (sphericalPointDistance radius toRadians) firstPoints secondPoints
 
+let private separateMultiplyAdd (factor, value, addend) = factor * value + addend
+
+let private andoyerCosine multiplyAdd sin1 cos1 sin2 cos2 cosLongitude =
+    multiplyAdd (sin1, sin2, cos1 * cos2 * cosLongitude)
+    |> max -1.0
+    |> min 1.0
+
 /// Boost's first-order Andoyer inverse consumes radians. Cross-track Newton
 /// points must stay in radians here; a degree round trip changes edge distances.
-let private geographicInverseDistanceRadians preserveTinyMeridians referenceSystem first second =
+let private geographicInverseDistanceUsing multiplyAdd preserveTinyMeridians referenceSystem first second =
     match referenceSystem.SemiMajorAxis, referenceSystem.InverseFlattening with
     | Some semiMajorAxis, Some inverseFlattening ->
         let flattening = 1.0 / inverseFlattening
@@ -202,11 +209,7 @@ let private geographicInverseDistanceRadians preserveTinyMeridians referenceSyst
         let struct (sinFirst, cosFirst) = Math.SinCos firstLatitude
         let struct (sinSecond, cosSecond) = Math.SinCos secondLatitude
 
-        let cosineDistance =
-            Math.FusedMultiplyAdd(sinFirst, sinSecond,
-                                  cosFirst * cosSecond * cos longitudeDelta)
-            |> max -1.0
-            |> min 1.0
+        let cosineDistance = andoyerCosine multiplyAdd sinFirst cosFirst sinSecond cosSecond (cos longitudeDelta)
 
         let tinyMeridionalDistance =
             if preserveTinyMeridians && cosineDistance = 1.0 && firstLongitude = secondLongitude && firstLatitude <> secondLatitude then
@@ -243,7 +246,14 @@ let private geographicInverseDistanceRadians preserveTinyMeridians referenceSyst
         |> Option.defaultValue (semiMajorAxis * (angularDistance + flatteningCorrection))
     | _ -> invalidArg (nameof referenceSystem) "a geographic reference system requires an ellipsoid"
 
+let private geographicInverseDistanceRadians = geographicInverseDistanceUsing Math.FusedMultiplyAdd
 let private geographicPointDistanceRadians = geographicInverseDistanceRadians true
+
+// The pinned Linux point strategy rounds the sine product before adding it.
+// At short distances that last bit can move the cosine to or from 1.
+let private geographicVertexDistanceRadians =
+    if usesPinnedLinuxGeographicRounding then geographicInverseDistanceUsing separateMultiplyAdd true
+    else geographicPointDistanceRadians
 
 /// MySQL converts each geographic coordinate with its SRS angular unit before
 /// calling Boost's Andoyer strategy.
@@ -253,7 +263,7 @@ let internal geographicPointDistance referenceSystem (firstLatitude, firstLongit
         (mysqlRadians secondLatitude, mysqlRadians secondLongitude)
 
 let private geographicAzimuthsUsing multiplyAdd subtractProduct flattening (struct (sin1, cos1)) (struct (sin2, cos2)) (struct (sinLongitude, cosLongitude)) =
-    let cosineDistance = max -1.0 (min 1.0 (multiplyAdd (sin1, sin2, cos1 * cos2 * cosLongitude)))
+    let cosineDistance = andoyerCosine multiplyAdd sin1 cos1 sin2 cos2 cosLongitude
     let angularDistance = acos cosineDistance
     let sineDistance = sin angularDistance
 
@@ -297,7 +307,6 @@ let private geographicAzimuthsUsing multiplyAdd subtractProduct flattening (stru
 let private fusedSubtractProduct factor value subtract =
     Math.FusedMultiplyAdd(factor, value, -subtract)
 
-let private separateMultiplyAdd (factor, value, addend) = factor * value + addend
 let private separateSubtractProduct factor value subtract = factor * value - subtract
 
 let private geographicAzimuthsFromRadiansWith multiplyAdd subtractProduct flattening latitude1 latitude2 longitudeDelta =
@@ -650,7 +659,7 @@ let internal geographicVertexDistance referenceSystem firstPoint secondPoint =
             else
                 let poleArc = if south + north < 0.0 then -(arc pole) else arc pole
                 abs (2.0 * poleArc - arc south - arc north)
-        | _ -> geographicPointDistanceRadians referenceSystem first second
+        | _ -> geographicVertexDistanceRadians referenceSystem first second
 
 // MySQL corrects WKB geographic rings with Boost's ellipsoidal area strategy.
 // This retains its Andoyer spherical term and prime-meridian correction for

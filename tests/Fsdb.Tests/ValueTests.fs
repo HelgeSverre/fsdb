@@ -946,10 +946,7 @@ let tests =
                     let result = call "ST_Difference" [ source; clip ]
                     Expect.equal (call "ST_IsValid" [ result ]) (VInt 1L) "the clipped ring is valid"
 
-                    if OperatingSystem.IsLinux()
-                       && (match Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
-                           | Runtime.InteropServices.Architecture.Arm64 | Runtime.InteropServices.Architecture.X64 -> true
-                           | _ -> false) then
+                    if TestSupport.usesLinuxGeographicOracle then
                         let expected = "POLYGON((3.709962863325782 1.9691077543159308,3.767147834832065 1.6928406656768045,4.3 2.1,3.709962863325782 1.9691077543159308))"
                         Expect.equal (call "ST_AsText" [ result; axis ]) (VString expected) "the crossing has the oracle's exact coordinates"
 
@@ -1217,13 +1214,8 @@ let tests =
                     let geometry wkt = call "ST_GeomFromText" [ VString wkt; VInt 4326L ]
                     let area = geometry "POLYGON((85 0,85 4,89 4,89 0,85 0),(86 1,88 1,88 3,86 3,86 1))"
                     let overlay name first second = call "ST_AsText" [ call name [ first; second ] ]
-                    let linuxOracle =
-                        OperatingSystem.IsLinux()
-                        && (match Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
-                            | Runtime.InteropServices.Architecture.Arm64 | Runtime.InteropServices.Architecture.X64 -> true
-                            | _ -> false)
                     let intersection =
-                        if linuxOracle then
+                        if TestSupport.usesLinuxGeographicOracle then
                             VString "GEOMETRYCOLLECTION(POINT(88 1.00001),POINT(86 1))"
                         else VString "POINT(86 1)"
 
