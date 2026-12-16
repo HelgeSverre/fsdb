@@ -2080,17 +2080,25 @@ let tests =
                         Expect.equal (call "ST_Within" [ antipode; polygon ]) (VInt 0L) "antipodal exterior"
                         Expect.equal (call "ST_Intersects" [ antipode; polygon ]) (VInt 0L) "antipodal disjointness"
 
-                testCase "geographic hole winding excludes near-polar corner points"
+                testCase "geographic winding at polar corners distinguishes a hole from a standalone ring"
                 <| fun _ ->
                     let geography text = call "ST_GeomFromText" [ VString text; VInt 4326L ]
-                    let polygon =
-                        geography "POLYGON((85 0,85 4,89 4,89 0,85 0),(86 1,88 1,88 3,86 3,86 1))"
-                    for coordinates in [ "86 1.00001"; "88 1.00001"; "88 2.99999" ] do
-                        let point = geography ("POINT(" + coordinates + ")")
-                        Expect.equal (call "ST_Within" [ point; polygon ]) (VInt 0L)
-                            ("near-polar hole excludes " + coordinates)
-                        Expect.equal (call "ST_Intersects" [ point; polygon ]) (VInt 0L)
-                            ("near-polar hole is disjoint from " + coordinates)
+                    let linux = TestSupport.usesLinuxGeographicOracle
+                    let check point polygon inside =
+                        let expected = VInt(if inside then 1L else 0L)
+                        for name in [ "ST_Within"; "ST_Intersects" ] do
+                            Expect.equal (call name [ point; polygon ]) expected name
+                        Expect.equal (call "ST_Touches" [ point; polygon ]) (VInt 0L) "off the boundary"
+                    for ring in [ "(86 1,88 1,88 3,86 3,86 1)"; "(86 1,86 3,88 3,88 1,86 1)" ] do
+                        let standalone = geography $"POLYGON({ring})"
+                        let polygon = geography $"POLYGON((85 0,85 4,89 4,89 0,85 0),{ring})"
+                        for coordinates, inRing, inPolygon in
+                            [ "86 1.00001", false, false
+                              "88 1.00001", not linux, false
+                              "88 2.99999", true, linux ] do
+                            let point = geography $"POINT({coordinates})"
+                            check point standalone inRing
+                            check point polygon inPolygon
 
                 testCase "global geographic rings use MySQL geodesic winding"
                 <| fun _ ->

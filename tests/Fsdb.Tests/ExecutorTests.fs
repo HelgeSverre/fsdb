@@ -15,8 +15,28 @@ let private explainRows = TestSupport.Sql.explainRows
 
 let private newStore () = create ()
 
-let private geographicDistanceOracle linux native =
+let private geographicOracle linux native =
     if TestSupport.usesLinuxGeographicOracle then linux else native
+
+type private GeographicTurn =
+    | Crossing
+    | Touching
+    | Inside
+    | Disjoint
+
+let private expectGeographicTurn store polygon start endpoint expected =
+    let area = $"ST_GeomFromText('{polygon}',4326)"
+    let line = $"ST_GeomFromText('LINESTRING({start},{endpoint})',4326)"
+    let sql = $"SELECT ST_Intersects({line},{area}),ST_Crosses({line},{area}),ST_Touches({line},{area}),ST_Within({line},{area})"
+    let values =
+        match expected with
+        | Crossing -> [ "1"; "1"; "0"; "0" ]
+        | Touching -> [ "1"; "0"; "1"; "0" ]
+        | Inside -> [ "1"; "0"; "0"; "1" ]
+        | Disjoint -> [ "0"; "0"; "0"; "0" ]
+    match runDefault store sql with
+    | ResultSet(_, [ row ]) -> Expect.equal row (List.map Some values) line
+    | result -> failtestf "unexpected line topology for %s, got %A" line result
 
 let tests =
     testList
@@ -20121,106 +20141,76 @@ let tests =
                 testCase "proper and rounded geographic turns follow source direction"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "ST_GeomFromText('POLYGON((63.49470848831635 -125.36064951331429,63.49470848831635 -123.07468354461439,63.75262171538674 -123.07468354461439,63.75262171538674 -125.36064951331429,63.49470848831635 -125.36064951331429),(63.55918679508395 -124.78915802113931,63.68814340861914 -124.78915802113931,63.68814340861914 -123.64617503678936,63.55918679508395 -123.64617503678936,63.55918679508395 -124.78915802113931))',4326)"
-                    for wkt, crosses, touches in
-                        [ "LINESTRING(63.55918679508395 -123.64617626538595,63.68814340861914 -123.64617626538595)", "0", "1"
-                          "LINESTRING(63.68814340861914 -123.64617626538595,63.55918679508395 -123.64617626538595)", "1", "0" ] do
-                        let line = $"ST_GeomFromText('{wkt}',4326)"
-                        let sql = $"SELECT ST_Intersects({line},{area}),ST_Crosses({line},{area}),ST_Touches({line},{area}),ST_Within({line},{area})"
-                        match runDefault store sql with
-                        | ResultSet(_, [ [ Some "1"; Some crossing; Some touching; Some "0" ] ])
-                            when crossing = crosses && touching = touches -> ()
-                        | result -> failtestf "unexpected mixed turn topology for {wkt}: %A" result
+                    let area = "POLYGON((63.49470848831635 -125.36064951331429,63.49470848831635 -123.07468354461439,63.75262171538674 -123.07468354461439,63.75262171538674 -125.36064951331429,63.49470848831635 -125.36064951331429),(63.55918679508395 -124.78915802113931,63.68814340861914 -124.78915802113931,63.68814340861914 -123.64617503678936,63.55918679508395 -123.64617503678936,63.55918679508395 -124.78915802113931))"
+                    let a = "63.55918679508395 -123.64617626538595"
+                    let b = "63.68814340861914 -123.64617626538595"
+                    expectGeographicTurn store area a b Touching
+                    expectGeographicTurn store area b a Crossing
 
                 testCase "a proper geographic turn can be separated from a rounded endpoint"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "ST_GeomFromText('POLYGON((31.21868725301916 -148.57030646710416,31.21868725301916 -145.55367970540945,31.47996795038065 -145.55367970540945,31.47996795038065 -148.57030646710416,31.21868725301916 -148.57030646710416),(31.28400742735953 -147.81614977668048,31.41464777604028 -147.81614977668048,31.41464777604028 -146.30783639583314,31.28400742735953 -146.30783639583314,31.28400742735953 -147.81614977668048))',4326)"
+                    let area = "POLYGON((31.21868725301916 -148.57030646710416,31.21868725301916 -145.55367970540945,31.47996795038065 -145.55367970540945,31.47996795038065 -148.57030646710416,31.21868725301916 -148.57030646710416),(31.28400742735953 -147.81614977668048,31.41464777604028 -147.81614977668048,31.41464777604028 -146.30783639583314,31.28400742735953 -146.30783639583314,31.28400742735953 -147.81614977668048))"
                     let a = "31.28400742735953 -146.30783669749582"
                     let b = "31.41464777604028 -146.30783669749582"
                     for start, endpoint in [ a, b; b, a ] do
-                        let line = $"ST_GeomFromText('LINESTRING({start},{endpoint})',4326)"
-                        let sql = $"SELECT ST_Intersects({line},{area}),ST_Crosses({line},{area}),ST_Touches({line},{area}),ST_Within({line},{area})"
-                        match runDefault store sql with
-                        | ResultSet(_, [ row ]) ->
-                            Expect.equal row [ Some "1"; Some "1"; Some "0"; Some "0" ] line
-                        | result -> failtestf "unexpected line topology for {line}: %A" result
+                        expectGeographicTurn store area start endpoint Crossing
 
                 testCase "a rounded geographic corner uses the next edge to classify its incoming side"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "ST_GeomFromText('POLYGON((37.28359539931617 7.72044698181028,37.28359539931617 9.75316362299426,39.43140504709263 9.75316362299426,39.43140504709263 7.72044698181028,37.28359539931617 7.72044698181028),(37.82054781126028 8.22862614210628,38.89445263514852 8.22862614210628,38.89445263514852 9.24498446269827,37.82054781126028 9.24498446269827,37.82054781126028 8.22862614210628))',4326)"
+                    let area = "POLYGON((37.28359539931617 7.72044698181028,37.28359539931617 9.75316362299426,39.43140504709263 9.75316362299426,39.43140504709263 7.72044698181028,37.28359539931617 7.72044698181028),(37.82054781126028 8.22862614210628,38.89445263514852 8.22862614210628,38.89445263514852 9.24498446269827,37.82054781126028 9.24498446269827,37.82054781126028 8.22862614210628))"
                     let a = "37.82054781126028 9.24498425942660"
                     let b = "38.89445263514852 9.24498425942660"
-                    let otherArea = "ST_GeomFromText('POLYGON((-54.94803502836352 153.53250141784872,-54.94803502836352 155.05777203230238,-53.62278942810559 155.05777203230238,-53.62278942810559 153.53250141784872,-54.94803502836352 153.53250141784872),(-54.61672362829904 153.91381907146214,-53.95410082817008 153.91381907146214,-53.95410082817008 154.67645437868896,-54.61672362829904 154.67645437868896,-54.61672362829904 153.91381907146214))',4326)"
-                    for polygon, start, endpoint, crosses, touches in
-                        [ area, a, b, "1", "0"
-                          area, b, a, "1", "0"
-                          otherArea, "-53.95410082817008 153.91381922398921", "-54.61672362829904 153.91381922398921", "0", "1" ] do
-                        let line = $"ST_GeomFromText('LINESTRING({start},{endpoint})',4326)"
-                        let sql = $"SELECT ST_Intersects({line},{polygon}),ST_Crosses({line},{polygon}),ST_Touches({line},{polygon}),ST_Within({line},{polygon})"
-                        match runDefault store sql with
-                        | ResultSet(_, [ row ]) ->
-                            Expect.equal row [ Some "1"; Some crosses; Some touches; Some "0" ] line
-                        | result -> failtestf "unexpected line topology for {line}: %A" result
+                    let otherArea = "POLYGON((-54.94803502836352 153.53250141784872,-54.94803502836352 155.05777203230238,-53.62278942810559 155.05777203230238,-53.62278942810559 153.53250141784872,-54.94803502836352 153.53250141784872),(-54.61672362829904 153.91381907146214,-53.95410082817008 153.91381907146214,-53.95410082817008 154.67645437868896,-54.61672362829904 154.67645437868896,-54.61672362829904 153.91381907146214))"
+                    expectGeographicTurn store area a b (geographicOracle Touching Crossing)
+                    expectGeographicTurn store area b a Crossing
+                    expectGeographicTurn store otherArea "-53.95410082817008 153.91381922398921" "-54.61672362829904 153.91381922398921" Touching
 
                 testCase "geographic turns distinguish a near-hole crossing from a touch"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "ST_GeomFromText('POLYGON((5.41527870464324 12.88802131043172,5.41527870464324 12.96140523087901,5.67890365992841 12.96140523087901,5.67890365992841 12.88802131043172,5.41527870464324 12.88802131043172),(5.48118494346453 12.90636729054355,5.61299742110712 12.90636729054355,5.61299742110712 12.94305925076719,5.48118494346453 12.94305925076719,5.48118494346453 12.90636729054355))',4326)"
-                    for longitude, crosses, touches in
-                        [ "12.94305729342880", "0", "1"
-                          "12.94305734342880", "1", "0" ] do
-                        let line = $"ST_GeomFromText('LINESTRING(5.48118494346453 {longitude},5.61299742110712 {longitude})',4326)"
-                        let sql = $"SELECT ST_Intersects({line},{area}),ST_Crosses({line},{area}),ST_Touches({line},{area}),ST_Within({line},{area})"
-                        match runDefault store sql with
-                        | ResultSet(_, [ row ]) ->
-                            Expect.equal row [ Some "1"; Some crosses; Some touches; Some "0" ] longitude
-                        | result -> failtestf "unexpected line topology at {longitude}: %A" result
+                    let area = "POLYGON((5.41527870464324 12.88802131043172,5.41527870464324 12.96140523087901,5.67890365992841 12.96140523087901,5.67890365992841 12.88802131043172,5.41527870464324 12.88802131043172),(5.48118494346453 12.90636729054355,5.61299742110712 12.90636729054355,5.61299742110712 12.94305925076719,5.48118494346453 12.94305925076719,5.48118494346453 12.90636729054355))"
+                    for longitude, expected in
+                        [ "12.94305729342880", Touching
+                          "12.94305734342880", geographicOracle Touching Crossing ] do
+                        expectGeographicTurn store area $"5.48118494346453 {longitude}" $"5.61299742110712 {longitude}" expected
+
+                testCase "geographic turns distinguish opposite directions near a hole corner"
+                <| fun _ ->
+                    let store = newStore ()
+                    let area = "POLYGON((40 0,40 4,44 4,44 0,40 0),(41 1,43 1,43 3,41 3,41 1))"
+                    expectGeographicTurn store area "41 2.99999" "43 2.99999" Touching
+                    expectGeographicTurn store area "43 2.99999" "41 2.99999" Crossing
 
                 testCase "geographic line with a rejected turn follows its first point"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "ST_GeomFromText('POLYGON((-32.60622459143572 -70.64931959803101,-32.60622459143572 -69.27294751829946,-31.11347435337578 -69.27294751829946,-31.11347435337578 -70.64931959803101,-32.60622459143572 -70.64931959803101),(-32.23303703192074 -70.30522657809813,-31.48666191289076 -70.30522657809813,-31.48666191289076 -69.61704053823235,-32.23303703192074 -69.61704053823235,-32.23303703192074 -70.30522657809813))',4326)"
+                    let area = "POLYGON((-32.60622459143572 -70.64931959803101,-32.60622459143572 -69.27294751829946,-31.11347435337578 -69.27294751829946,-31.11347435337578 -70.64931959803101,-32.60622459143572 -70.64931959803101),(-32.23303703192074 -70.30522657809813,-31.48666191289076 -70.30522657809813,-31.48666191289076 -69.61704053823235,-32.23303703192074 -69.61704053823235,-32.23303703192074 -70.30522657809813))"
                     let outside = "-32.23303703192074 -69.61704067586956"
                     let inside = "-31.48666191289076 -69.61704067586956"
-                    for start, endpoint, expected in [ outside, inside, "0"; inside, outside, "1" ] do
-                        let line = $"ST_GeomFromText('LINESTRING({start},{endpoint})',4326)"
-                        let sql = $"SELECT ST_Intersects({line},{area}),ST_Crosses({line},{area}),ST_Touches({line},{area}),ST_Within({line},{area})"
-                        match runDefault store sql with
-                        | ResultSet(_, [ [ Some intersects; Some "0"; Some "0"; Some within ] ])
-                            when intersects = expected && within = expected -> ()
-                        | result -> failtestf "unexpected line topology for {start} to {endpoint}: %A" result
+                    expectGeographicTurn store area outside inside Disjoint
+                    expectGeographicTurn store area inside outside Inside
 
                 testCase "a solved geographic intersection can be rejected as a rounded turn"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "ST_GeomFromText('POLYGON((-31.07384154150151 0.43318300349310,-31.07384154150151 2.79408471972558,-30.46777238268116 2.79408471972558,-30.46777238268116 0.43318300349310,-31.07384154150151 0.43318300349310),(-30.92232425179642 1.02340843255122,-30.61928967238625 1.02340843255122,-30.61928967238625 2.20385929066746,-30.92232425179642 2.20385929066746,-30.92232425179642 1.02340843255122))',4326)"
+                    let area = "POLYGON((-31.07384154150151 0.43318300349310,-31.07384154150151 2.79408471972558,-30.46777238268116 2.79408471972558,-30.46777238268116 0.43318300349310,-31.07384154150151 0.43318300349310),(-30.92232425179642 1.02340843255122,-30.61928967238625 1.02340843255122,-30.61928967238625 2.20385929066746,-30.92232425179642 2.20385929066746,-30.92232425179642 1.02340843255122))"
                     let outside = "-30.92232425179642 2.20385905457729"
                     let inside = "-30.61928967238625 2.20385905457729"
-                    for start, endpoint, expected in [ outside, inside, "0"; inside, outside, "1" ] do
-                        let line = $"ST_GeomFromText('LINESTRING({start},{endpoint})',4326)"
-                        let sql = $"SELECT ST_Intersects({line},{area}),ST_Crosses({line},{area}),ST_Touches({line},{area}),ST_Within({line},{area})"
-                        match runDefault store sql with
-                        | ResultSet(_, [ row ]) ->
-                            Expect.equal row [ Some expected; Some "0"; Some "0"; Some expected ] start
-                        | result -> failtestf "unexpected line topology for {start} to {endpoint}: %A" result
+                    expectGeographicTurn store area outside inside Disjoint
+                    expectGeographicTurn store area inside outside Inside
 
                 testCase "geographic turns find a short interior interval near a polygon corner"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "ST_GeomFromText('POLYGON((-64.66343677320666 -113.02252068969167,-64.66343677320666 -109.64680091283840,-64.61057200504574 -109.64680091283840,-64.61057200504574 -113.02252068969167,-64.66343677320666 -113.02252068969167),(-64.65022058116642 -112.17859074547836,-64.62378819708597 -112.17859074547836,-64.62378819708597 -110.49073085705172,-64.65022058116642 -110.49073085705172,-64.65022058116642 -112.17859074547836))',4326)"
-                    for first, last, crossing in
-                        [ "-64.61712401172909 -115.20242344681758", "-64.60618158984728 -112.47547361907496", "1"
-                          "-64.61612401172908 -115.20242344681758", "-64.60518158984728 -112.47547361907496", "1"
-                          "-64.61512401172909 -115.20242344681758", "-64.60418158984729 -112.47547361907496", "0" ] do
+                    let area = "POLYGON((-64.66343677320666 -113.02252068969167,-64.66343677320666 -109.64680091283840,-64.61057200504574 -109.64680091283840,-64.61057200504574 -113.02252068969167,-64.66343677320666 -113.02252068969167),(-64.65022058116642 -112.17859074547836,-64.62378819708597 -112.17859074547836,-64.62378819708597 -110.49073085705172,-64.65022058116642 -110.49073085705172,-64.65022058116642 -112.17859074547836))"
+                    for first, last, expected in
+                        [ "-64.61712401172909 -115.20242344681758", "-64.60618158984728 -112.47547361907496", Crossing
+                          "-64.61612401172908 -115.20242344681758", "-64.60518158984728 -112.47547361907496", Crossing
+                          "-64.61512401172909 -115.20242344681758", "-64.60418158984729 -112.47547361907496", Disjoint ] do
                         for start, endpoint in [ first, last; last, first ] do
-                            let line = $"ST_GeomFromText('LINESTRING({start},{endpoint})',4326)"
-                            let sql = $"SELECT ST_Intersects({line},{area}),ST_Crosses({line},{area}),ST_Touches({line},{area}),ST_Within({line},{area})"
-                            match runDefault store sql with
-                            | ResultSet(_, [ row ]) ->
-                                Expect.equal row [ Some crossing; Some crossing; Some "0"; Some "0" ] line
-                            | result -> failtestf "unexpected line topology for {line}: %A" result
+                            expectGeographicTurn store area start endpoint expected
 
                 testCase "geographic turns retain the separation from a nearby hole vertex"
                 <| fun _ ->
@@ -20230,14 +20220,8 @@ let tests =
                           "-31.09790922710845 -173.17437516353817", "-32.16936370811190 -173.17437516353817"
                           "POLYGON((-45.72724884151095 -119.90362220404167,-45.72724884151095 -118.49928781728492,-43.60480673981800 -118.49928781728492,-43.60480673981800 -119.90362220404167,-45.72724884151095 -119.90362220404167),(-45.19663831608771 -119.55253860735247,-44.13541726524124 -119.55253860735247,-44.13541726524124 -118.85037141397410,-45.19663831608771 -118.85037141397410,-45.19663831608771 -119.55253860735247))",
                           "-44.13541726524124 -118.85037155440754", "-45.19663831608771 -118.85037155440754" ] do
-                        let area = $"ST_GeomFromText('{polygon}',4326)"
                         for start, endpoint in [ first, last; last, first ] do
-                            let line = $"ST_GeomFromText('LINESTRING({start},{endpoint})',4326)"
-                            let sql = $"SELECT ST_Intersects({line},{area}),ST_Crosses({line},{area}),ST_Touches({line},{area}),ST_Within({line},{area})"
-                            match runDefault store sql with
-                            | ResultSet(_, [ row ]) ->
-                                Expect.equal row [ Some "1"; Some "1"; Some "0"; Some "0" ] line
-                            | result -> failtestf "unexpected line topology for {line}: %A" result
+                            expectGeographicTurn store polygon start endpoint Crossing
 
                 testCase "geographic line-polygon topology distinguishes crossing and boundaries"
                 <| fun _ ->
@@ -20358,7 +20342,7 @@ let tests =
                 testCase "geographic point-to-line distance follows geodesic segments"
                 <| fun _ ->
                     let store = newStore ()
-                    let oracle = geographicDistanceOracle
+                    let oracle = geographicOracle
                     let point = "ST_GeomFromText('POINT(51 5)',4326)"
                     let line = "ST_GeomFromText('LINESTRING(50 0,50 10)',4326)"
                     let multiline = "ST_GeomFromText('MULTILINESTRING((50 0,50 10),(60 0,60 10))',4326)"
@@ -20431,7 +20415,7 @@ let tests =
                 testCase "geographic vertex distances use MySQL SRS radians and Andoyer rounding"
                 <| fun _ ->
                     let store = newStore ()
-                    let oracle = geographicDistanceOracle
+                    let oracle = geographicOracle
                     let cases =
                         [ "POINT(11 1)", "POINT(11 1.000001)", oracle 0.13442559420574163 0.09505324922791099
                           "POINT(43 2.99999)", "POINT(43 3)", 0.8188541524346334

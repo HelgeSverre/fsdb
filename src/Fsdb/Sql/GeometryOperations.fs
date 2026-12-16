@@ -324,6 +324,9 @@ let private fusedSubtractProduct factor value subtract =
 
 let private separateSubtractProduct factor value subtract = factor * value - subtract
 
+let private distanceSubtractProduct =
+    if usesPinnedLinuxGeographicRounding then separateSubtractProduct else fusedSubtractProduct
+
 let private geographicAzimuthsFromRadiansWith multiplyAdd subtractProduct flattening latitude1 latitude2 longitudeDelta =
     geographicAzimuthsUsing multiplyAdd subtractProduct flattening
         (struct (sin latitude1, cos latitude1))
@@ -340,7 +343,7 @@ let private geographicSegmentAzimuthsFromRadians =
 let private geographicTurnAzimuth flattening (latitude1, longitude1) (latitude2, longitude2) =
     // Paired trigonometry matches the native side strategy's rounding.
     // A single bit can keep a short, nonzero segment's azimuth intact.
-    geographicAzimuthsUsing Math.FusedMultiplyAdd fusedSubtractProduct flattening
+    geographicAzimuthsUsing distanceMultiplyAdd distanceSubtractProduct flattening
         (Math.SinCos latitude1)
         (Math.SinCos latitude2)
         (Math.SinCos(longitude2 - longitude1))
@@ -359,9 +362,7 @@ let private geographicSegmentAzimuth flattening first second =
     geographicSegmentAzimuths flattening first second |> fst
 
 let private distanceAzimuths =
-    if usesPinnedLinuxGeographicRounding then
-        geographicSegmentAzimuthsUsing (geographicAzimuthsFromRadiansWith separateMultiplyAdd separateSubtractProduct)
-    else geographicSegmentAzimuthsRadians
+    geographicSegmentAzimuthsUsing (geographicAzimuthsFromRadiansWith distanceMultiplyAdd distanceSubtractProduct)
 
 // The Thomas direct step is shared by line interpolation and distance.
 // Interpolation retains its original arithmetic and angular units.
@@ -992,8 +993,8 @@ let private geographicRingContains referenceSystem includeBoundary point ring =
     let side first second query =
         if query = first || query = second || first = second then 0
         else
-            let queryAzimuth = geographicSegmentAzimuthsRadians flattening first query |> fst
-            let segmentAzimuth = geographicSegmentAzimuthsRadians flattening first second |> fst
+            let queryAzimuth = distanceAzimuths flattening first query |> fst
+            let segmentAzimuth = distanceAzimuths flattening first second |> fst
             let difference =
                 let value = (queryAzimuth - segmentAzimuth + Math.PI) % (2.0 * Math.PI)
                 let value = if value < 0.0 then value + 2.0 * Math.PI else value
@@ -3672,12 +3673,7 @@ let private geographicOverlayLineCoverage lines =
     // MySQL subtracts the clipped linework using Boost's default spheroid.
     // Keep the solver's radians through this test to avoid rounding a turn twice.
     let segments = lines |> List.collect (List.map (fun point -> point.Radians) >> List.pairwise)
-    let azimuths =
-        if usesPinnedLinuxGeographicRounding then
-            // A clipped segment can round to zero in the point/line difference.
-            geographicSegmentAzimuthsUsing (geographicAzimuthsFromRadiansWith separateMultiplyAdd separateSubtractProduct)
-        else geographicSegmentAzimuthsRadians
-    let azimuth first second = azimuths defaultGeographicFlattening first second |> fst
+    let azimuth first second = distanceAzimuths defaultGeographicFlattening first second |> fst
     fun point ->
         segments |> List.exists (fun segment -> geographicSegmentCoversPoint azimuth segment point.Radians)
 
