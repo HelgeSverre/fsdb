@@ -327,6 +327,21 @@ let private sharedReadWaits =
                   "READ COMMITTED", "SELECT k FROM indexed FOR SHARE", payload, false ] do
                 check isolation setup [ query ] change waits |> ignore
 
+        testCase "a timed-out covering scan retains the records it already locked until rollback" <| fun _ ->
+            let initial = TestSupport.Sql.sessionWith (indexed "KEY by_k(k)")
+            let reader = List.fold run initial [ "SET SESSION innodb_lock_wait_timeout=1"; "BEGIN" ]
+            let update key = $"UPDATE indexed FORCE INDEX(by_k) SET x=x+1 WHERE k={key}"
+            let writer = List.fold run (create 2 initial.Store) [ "BEGIN"; update 102 ]
+            let reader, result = handle reader "SELECT k FROM indexed FOR SHARE"
+            TestSupport.Sql.expectError 1205 result "the second record is locked"
+            let writer = run writer "ROLLBACK"
+            let pending = Threading.Tasks.Task.Run(fun () -> handle writer (update 101) |> snd)
+            let _, blocked = observeLockWait initial.Store pending 3.0
+            run reader "ROLLBACK" |> ignore
+            Expect.isTrue blocked "the first record stays locked after the timeout"
+            Expect.isTrue (pending.Wait(TimeSpan.FromSeconds 5.0)) "rollback wakes the writer"
+            Expect.equal pending.Result (Affected 1UL) "the update resumes"
+
         testCase "a covering scan refreshes its keys when a pending writer finishes" <| fun _ ->
             for sql, expected in
                 [ "INSERT INTO indexed VALUES(3,103,30)", "306"
