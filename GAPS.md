@@ -978,8 +978,14 @@ can have different column orders. The audited [primary-key prefix scans](torture
 include text, binary, integer, decimal and date keys. Equivalent spellings
 can lead to different suffixes. Each matching driver row supplies its own
 lookups, including after a key move. The isolation level determines whether
-the initial scan waits for incoming driver rows. Plan-dependent waits on
-small tables, competing indexes and wider join trees remain open.
+the initial scan waits for incoming driver rows.
+
+[Secondary index lookups](torture/findings/2026-12-16-outer-view-secondary.md)
+can also wait on either input or on a table joined to the view. The tested
+integer keys include duplicate values and competing prefixes. Disjoint
+writes can now finish earlier, exposing more [SERIALIZABLE commit conflicts](torture/findings/2026-12-16-outer-view-secondary.md#remaining-serializable-conflicts).
+Plan-dependent waits on small tables, other competing indexes and wider
+join trees remain open.
 
 XA branches use the same private snapshots and conflict validation. Prepared
 branches detach from their sessions, survive WAL recovery, and remain invisible

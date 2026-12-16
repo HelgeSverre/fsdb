@@ -260,3 +260,24 @@ repeat with a longer first-query window confirm that result.
 | Executor and its read and write planners | Keep physical bound resolution separate from view alias mapping. Both use `viewAccessOrder` to rank exact unique lookups before longer prefixes. The private probe names its primary points explicitly. |
 | Wire handler and storage | The handler owns snapshot refresh and the order of driver and partner scans. `lockJoinedSecondaryPrefix` owns the ordered cursor's range, wait and offset arguments. The general SELECT cursor still needs its other modes. |
 | Transaction tests | Keep the shared schema and wait graph fixture. Test the same query with one composite index and with an additional shorter index. |
+
+The module review started at `5d044aa2`. Three reviews of `a75c9f36`
+checked the ranking rule, cursor arguments and remaining callers. The
+verification at `bbb5e1a3` also checked the table above. The SELECT path
+and its direct storage test still use the general ordered cursor. No
+joined-view caller reads raw index positions or unpacks a pair of key
+lists.
+
+### Local verification
+
+The final source is `a75c9f36`. Later commits in this pass update Markdown.
+These results use .NET SDK 10.0.401 on macOS 15.6 arm64. Artifact IDs are
+SHA-256 prefixes.
+
+| Check | Artifact | Result |
+| --- | --- | --- |
+| `just test --filter-test-list 'outer view waits' --sequenced --no-spinner` and `just check` | Debug Fsdb.Tests.dll `510f2c86f40a` | 23 focused tests and 4,444 total passed. No build warnings or errors. |
+| `just package-check` | Release Fsdb.dll `15a83e1e2cf4` at `bbb5e1a3` | Package and symbols built. The package consumer returned 42. |
+| [Joined updates](../torture/findings/2026-12-16-outer-view-secondary.md) against MySQL 8.4.11 | Release CLI with Fsdb.dll `591e86edb9a1` before and `8a5cf3dff575` after | In memory and with WAL, 452 differences fell to 29 in 1,130 schedules. All remaining differences are A5. A separate timeout run confirmed the same 29 rejected commits. |
+| Earlier primary-key fixtures | Final in-memory CLI | All 969 point and 1,430 prefix schedules matched their archived MySQL results. |
+| Torture `suite` and `contracts` | Release Fsdb.Torture with the same library hashes as the CLI comparison | The suite passed. Contracts exited 2 on both revisions with the same nine normalized identifier-case differences across 153 cases and 19,207 steps. Both servers restored state for every case. |

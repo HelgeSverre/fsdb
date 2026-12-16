@@ -552,7 +552,14 @@ example, under `utf8mb4_0900_ai_ci`, `tenant = 'CAFE'` can reach both
 make the statement wait for a new partner at 30. The exact waits can still
 differ when MySQL chooses a full scan on a small table.
 
-Only direct column projections are assignable; computed columns return 1348.
+A [secondary index lookup](../torture/findings/2026-12-16-outer-view-secondary.md)
+can wait for an insert before the matching row is visible. After the wait,
+the joined update uses the current lookup values and writes each matching
+primary key once. This path covers whole-column integer and decimal indexes
+with a supported numeric primary key. At SERIALIZABLE, an unrelated commit
+can still cause error 1205 when the first transaction tries to commit.
+
+Only direct column projections are assignable. Computed columns return 1348.
 A component is insertable only when each selected projection for that
 component is direct, no base column is repeated, and every required base column
 is exposed.
