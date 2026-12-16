@@ -19852,6 +19852,24 @@ let tests =
                     | ResultSet(_, [ [ Some "1"; Some "1"; Some "1"; Some "1"; Some "1"; Some "0"; None ] ]) -> ()
                     | result -> failtestf "expected MySQL point-set topology, got %A" result
 
+                testCase "geographic point predicates test path contact before counting line endpoints"
+                <| fun _ ->
+                    let store = newStore ()
+                    let check point line intersects touches within =
+                        let sql =
+                            "SELECT ST_Intersects(q,l),ST_Touches(q,l),ST_Within(q,l),ST_Contains(l,q) " +
+                            $"FROM (SELECT ST_GeomFromText('{point}',4326) q, ST_GeomFromText('{line}',4326) l) s"
+                        Expect.equal (TestSupport.Sql.rows store sql)
+                            [ List.map Some [ intersects; touches; within; within ] ] $"{point} against {line}"
+                    let near = "POINT(0 0.00000000000001)"
+                    check near "LINESTRING(0 0,0 4)" "1" "1" "0"
+                    check $"GEOMETRYCOLLECTION({near})" "LINESTRING(0 0,0 4)" "1" "1" "0"
+                    check near "MULTILINESTRING((0 4,0 0),(0 0,2 0))" "1" "0" "1"
+                    check "POINT(-0.00000000000001 0)" "LINESTRING(0 0,2 0)" "0" "0" "0"
+                    let beyond = "POINT(0 0.00000000000002)"
+                    check beyond "LINESTRING(0 0,0 4)" "0" "0" "0"
+                    check beyond "LINESTRING(0 4,0 0)" "1" "0" "1"
+
                 testCase "a geographic point on an equatorial hole edge touches the polygon"
                 <| fun _ ->
                     let store = newStore ()

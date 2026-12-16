@@ -7199,10 +7199,6 @@ let private geometryBufferFn: Scalar =
 let private geometryPredicateFn functionName predicate =
     let (|PointMembers|_|) = geographicPointMembers >> Option.filter (List.isEmpty >> not)
 
-    let (|EmptyGeography|_|) = function
-        | GEmpty | GGeometryCollection [] -> Some()
-        | _ -> None
-
     let orderedMultipointPredicate first second =
         let indexed, probed = if List.length first < List.length second then first, second else second, first
         let contains = geographicOrderedPointMembership indexed
@@ -7316,10 +7312,10 @@ let private geometryPredicateFn functionName predicate =
                 match geographicCollectionEquals referenceSystem first second with
                 | Some _ as result -> result
                 | None -> remainingGeographicPredicate referenceSystem first second
-            | Some _, EmptyGeography, EmptyGeography ->
+            | Some _, GEmpty, GEmpty ->
                 if functionName = "ST_EQUALS" then Some true else None
-            | Some _, EmptyGeography, _
-            | Some _, _, EmptyGeography ->
+            | Some _, GEmpty, _
+            | Some _, _, GEmpty ->
                 if functionName = "ST_EQUALS" then Some false else None
             | Some _, GMultiPoint (_ :: _ as first), GMultiPoint (_ :: _ as second)
                 when functionName = "ST_EQUALS" || functionName = "ST_OVERLAPS" ->

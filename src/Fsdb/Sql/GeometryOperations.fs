@@ -436,7 +436,18 @@ type internal GeographicPointPosition =
     | Interior
     | Boundary
 
-let internal geographicPointLinePosition referenceSystem point lines =
+// The boundary of a multiline consists of endpoints of odd multiplicity.
+let private geographicLineContact matches lines =
+    let endpoints = function
+        | [] -> 0
+        | first :: _ as line ->
+            (if matches first then 1 else 0) + (if matches (List.last line) then 1 else 0)
+    if List.sumBy endpoints lines % 2 = 0 then GeographicPointPosition.Interior
+    else GeographicPointPosition.Boundary
+
+// Turn and overlay calculations require alignment from both ends of a
+// segment. SQL point predicates follow the directed path winding below.
+let private geographicAlignedLinePosition referenceSystem point lines =
     let flattening = 1.0 / referenceSystem.InverseFlattening.Value
     let azimuthAligned start endpoint query =
         let segmentAzimuth = geographicSegmentAzimuth flattening start endpoint
@@ -456,16 +467,7 @@ let internal geographicPointLinePosition referenceSystem point lines =
         lines
         |> List.exists (List.pairwise >> List.exists (fun (start, endpoint) -> onSegment start endpoint))
     if onInterior then GeographicPointPosition.Interior
-    elif lines |> List.exists (List.contains point) then
-        let endpointCount =
-            lines
-            |> List.sumBy (function
-                | [] -> 0
-                | line ->
-                    (if List.head line = point then 1 else 0)
-                    + (if List.last line = point then 1 else 0))
-        if endpointCount % 2 = 0 then GeographicPointPosition.Interior
-        else GeographicPointPosition.Boundary
+    elif lines |> List.exists (List.contains point) then geographicLineContact ((=) point) lines
     else GeographicPointPosition.Outside
 
 let private sampleGeographicSegment referenceSystem start endpoint =
@@ -972,14 +974,8 @@ type private GeographicRingRole =
     | Shell
     | Hole
 
-let private geographicRingPosition referenceSystem role point ring =
+let private geographicWindingPosition referenceSystem windingPoint path =
     let flattening = referenceSystem.InverseFlattening |> Option.map (fun value -> 1.0 / value) |> Option.defaultValue 0.0
-    let area = geographicRingAreaSign referenceSystem ring
-    // Boost traverses each ring opposite its corrected storage order.
-    // Shells and holes have opposite winding even with identical input.
-    let followsStorageOrder = (area < 0.0) = (role = GeographicRingRole.Hole)
-    let windingRing = (if followsStorageOrder then List.rev ring else ring) |> List.map geographicPointRadians
-    let windingPoint = geographicPointRadians point
     let pointLatitude, pointLongitude = windingPoint
     let mutable count = 0
     let mutable southCount = 0
@@ -998,7 +994,7 @@ let private geographicRingPosition referenceSystem role point ring =
             if boostGeoEqual difference 0.0 || boostGeoEqual (abs difference) Math.PI then 0
             elif difference > 0.0 then -1
             else 1
-    for ((firstLatitude, firstLongitude), (secondLatitude, secondLongitude)) in List.pairwise windingRing do
+    for ((firstLatitude, firstLongitude), (secondLatitude, secondLongitude)) in List.pairwise path do
         let first = firstLatitude, firstLongitude
         let second = secondLatitude, secondLongitude
         if not touches then
@@ -1085,6 +1081,24 @@ let private geographicRingPosition referenceSystem role point ring =
         if winding = 0 then GeographicPointPosition.Outside
         else GeographicPointPosition.Interior
 
+let internal geographicPointLinePosition referenceSystem point lines =
+    let query = geographicPointRadians point
+    let onPath line =
+        // An open path can contribute winding without containing the point.
+        let path = List.map geographicPointRadians line
+        geographicWindingPosition referenceSystem query path = GeographicPointPosition.Boundary
+    if List.exists onPath lines then
+        geographicLineContact (geographicPointRadians >> equalGeographicCoordinates query) lines
+    else GeographicPointPosition.Outside
+
+let private geographicRingPosition referenceSystem role point ring =
+    let area = geographicRingAreaSign referenceSystem ring
+    // Boost traverses each ring opposite its corrected storage order.
+    // Shells and holes have opposite winding even with identical input.
+    let followsStorageOrder = (area < 0.0) = (role = GeographicRingRole.Hole)
+    let path = if followsStorageOrder then List.rev ring else ring
+    geographicWindingPosition referenceSystem (geographicPointRadians point) (List.map geographicPointRadians path)
+
 let private geographicPolygonPosition referenceSystem point rings =
     let position role = geographicRingPosition referenceSystem role point
     let rec outsideHoles = function
@@ -1120,7 +1134,7 @@ let internal geographicPointPolygonDistance referenceSystem point polygons =
 let private geographicLineSegments lines = lines |> List.collect List.pairwise
 
 let private geographicPointOnLineSegment referenceSystem point (start, endpoint) =
-    geographicPointLinePosition referenceSystem point [ [ start; endpoint ] ]
+    geographicAlignedLinePosition referenceSystem point [ [ start; endpoint ] ]
     <> GeographicPointPosition.Outside
 
 let private geographicSegmentsShareEndpoint (firstStart, firstEnd) (secondStart, secondEnd) =
@@ -1331,7 +1345,7 @@ let private geographicPathIsSimple referenceSystem closed points =
         let (c, d) as second = segments.[secondIndex]
         let adjacent = secondIndex = firstIndex + 1 || (closed && firstIndex = 0 && secondIndex = last)
         let invalidContact point (start, endpoint) =
-            match geographicPointLinePosition referenceSystem point [ [ start; endpoint ] ] with
+            match geographicAlignedLinePosition referenceSystem point [ [ start; endpoint ] ] with
             | GeographicPointPosition.Outside -> false
             | GeographicPointPosition.Interior -> true
             | GeographicPointPosition.Boundary -> not adjacent
@@ -1847,7 +1861,7 @@ let private geographicLineCovers referenceSystem covering covered =
                 geographicPointAlong referenceSystem start endpoint (length * fraction)
                 |> nearLine)
     match coveredPoints with
-    | [ point ] -> geographicPointLinePosition referenceSystem point covering = GeographicPointPosition.Interior
+    | [ point ] -> geographicAlignedLinePosition referenceSystem point covering = GeographicPointPosition.Interior
     | [] -> false
     | _ -> covered |> geographicLineSegments |> List.forall segmentCovered
 
@@ -1866,7 +1880,7 @@ let internal geographicLineLineTopology referenceSystem firstLines secondLines =
         [ for first in firstSegments do
             for second in secondSegments do
                 first, second ]
-    let position point lines = geographicPointLinePosition referenceSystem point lines
+    let position point lines = geographicAlignedLinePosition referenceSystem point lines
     // Two distinct points shared by the same geodesic segments form an interval,
     // which changes the relation from a point crossing or touch.
     let commonInterval =
@@ -3305,7 +3319,7 @@ let private tryGeographicLineOverlay referenceSystem kind srid first second =
         let coversPoint parts point =
             parts |> List.exists (fun (line, segments) ->
                 if List.isEmpty segments then geographicPointMembership [ List.head line ] point
-                else geographicPointLinePosition referenceSystem point [ line ] <> GeographicPointPosition.Outside)
+                else geographicAlignedLinePosition referenceSystem point [ line ] <> GeographicPointPosition.Outside)
 
         let difference otherParts otherSegments (line, segments) =
             if List.isEmpty segments then
@@ -3371,7 +3385,7 @@ let private tryGeographicLineOverlay referenceSystem kind srid first second =
             let contacts =
                 intersections
                 |> List.collect snd
-                |> List.filter (fun point -> geographicPointLinePosition referenceSystem point shared = GeographicPointPosition.Outside)
+                |> List.filter (fun point -> geographicAlignedLinePosition referenceSystem point shared = GeographicPointPosition.Outside)
                 |> geographicPointResult
 
             match contacts, lineResult shared with
@@ -4059,7 +4073,7 @@ let private tryGeographicLineAreaOverlay referenceSystem kind srid lines polygon
                 Some(compose (areas @ List.map (lineCoordinates >> GLineString) outside))
 
 let private geographicLineworkCoversPoint referenceSystem lines point =
-    geographicPointLinePosition referenceSystem point lines <> GeographicPointPosition.Outside
+    geographicAlignedLinePosition referenceSystem point lines <> GeographicPointPosition.Outside
 
 let private geographicAreaCoversPoint referenceSystem polygons point =
     geographicPointPolygonPosition referenceSystem point polygons <> GeographicPointPosition.Outside
@@ -4872,7 +4886,7 @@ let internal geometryIsSimple referenceSystem (geometry: Geometry) =
         let otherPoints, otherLines, otherPolygons = partsForRelation second
         let pointsInLines points lines =
             not (List.isEmpty lines) && points |> List.exists (fun point ->
-                geographicPointLinePosition referenceSystem point lines = GeographicPointPosition.Interior)
+                geographicAlignedLinePosition referenceSystem point lines = GeographicPointPosition.Interior)
         let pointsInPolygons points polygons =
             not (List.isEmpty polygons) && points |> List.exists (fun point ->
                 geographicPointPolygonPosition referenceSystem point polygons = GeographicPointPosition.Interior)
