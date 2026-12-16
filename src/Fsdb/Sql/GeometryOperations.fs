@@ -1960,11 +1960,17 @@ type internal GeographicLinePolygonTopology =
       Touches: bool
       LineWithinPolygon: bool }
 
+let private geographicLineAreaIntersection =
+    { Intersects = true; Crosses = false; Touches = false; LineWithinPolygon = false }
+
 let private geographicLineAreaCrossing =
-    { Intersects = true; Crosses = true; Touches = false; LineWithinPolygon = false }
+    { geographicLineAreaIntersection with Crosses = true }
 
 let private geographicLineAreaTouch =
-    { geographicLineAreaCrossing with Crosses = false; Touches = true }
+    { geographicLineAreaIntersection with Touches = true }
+
+let private geographicLineInsideArea =
+    { geographicLineAreaIntersection with LineWithinPolygon = true }
 
 /// A candidate event where the interpolated line crosses a polygon edge in
 /// coordinate space. The fraction and point can be reused by a geographic
@@ -2325,7 +2331,7 @@ let private tryGeographicLineAreaTurns referenceSystem ((start, endpoint) as seg
         // A line without turns takes the area position of its first point.
         match geographicPointPolygonPosition referenceSystem start [ rings ] with
         | GeographicPointPosition.Interior ->
-            Some { Intersects = true; Crosses = false; Touches = false; LineWithinPolygon = true }
+            Some geographicLineInsideArea
         | GeographicPointPosition.Outside ->
             Some { Intersects = false; Crosses = false; Touches = false; LineWithinPolygon = false }
         | _ -> None
@@ -2370,16 +2376,54 @@ let private tryGeographicLineAreaTurns referenceSystem ((start, endpoint) as seg
         if hasInterior then Some geographicLineAreaCrossing else None
     | _ -> None
 
+// A partial overlap in latitude can round to a shared corner. Resolve
+// only a distinct side at both ends of the meridian, leaving coincident
+// bearings and contacts at both corners to the ordinary turn checks.
+let private tryGeographicMeridianCorner referenceSystem segment rings =
+    let (south, longitude), (north, other) = geographicLatitudeOrderedSegment segment
+    let azimuth = geographicTurnAzimuth (1.0 / referenceSystem.InverseFlattening.Value)
+    let aligned first last = geographicAzimuthSide (azimuth first last) 0.0 = 0
+    let classify role ((first, last) as edge) =
+        let (low, edgeLongitude), (high, endLongitude) = geographicLatitudeOrderedSegment edge
+        let lowerCorner = south = low && north < high
+        let upperCorner = south > low && north = high
+        if edgeLongitude <> endLongitude || longitude = edgeLongitude
+           || not (longitudeEqualRadians longitude edgeLongitude)
+           || not (lowerCorner || upperCorner) then None
+        else
+            let corner, opposite =
+                if lowerCorner then (south, longitude), (high, edgeLongitude)
+                else (north, longitude), (low, edgeLongitude)
+            if aligned corner opposite || aligned opposite corner then None
+            else
+                let inPolygon = (fst first < fst last) = (longitude < edgeLongitude)
+                // At the upper end the northbound turn is absent on the
+                // outside of the ring, even when winding finds contact.
+                match role, inPolygon with
+                | GeographicRingRole.Shell, false
+                | GeographicRingRole.Hole, true when upperCorner -> Some geographicLineAreaIntersection
+                | _, true -> Some geographicLineInsideArea
+                | _, false -> None
+    let tryRing role ring = List.pairwise ring |> List.tryPick (classify role)
+    if longitude <> other || south = north then None
+    else
+        match orientGeographicPolygonRings referenceSystem rings with
+        | [] -> None
+        | shell :: holes ->
+            tryRing GeographicRingRole.Shell shell
+            |> Option.orElseWith (fun () -> List.tryPick (tryRing GeographicRingRole.Hole) holes)
+
 let internal geographicLinePolygonTopology referenceSystem lines polygons =
     let sampled = sampleGeographicLinePolygonTopology referenceSystem lines polygons
     let refined =
         match lines, polygons with
         | [ [ start; endpoint ] ], [ rings ] ->
             let segment = start, endpoint
-            let paired =
-                if sampled.LineWithinPolygon then tryGeographicPairedTurns referenceSystem segment rings
+            let contact =
+                if sampled.Touches then tryGeographicMeridianCorner referenceSystem segment rings
+                elif sampled.LineWithinPolygon then tryGeographicPairedTurns referenceSystem segment rings
                 else None
-            paired |> Option.orElseWith (fun () ->
+            contact |> Option.orElseWith (fun () ->
                 if sampled.Crosses || not sampled.Intersects then tryGeographicLineAreaTurns referenceSystem segment rings sampled
                 else None)
         | _ -> None

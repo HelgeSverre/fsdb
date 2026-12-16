@@ -18,9 +18,16 @@ let private newStore () = create ()
 let private geographicOracle linux native =
     if TestSupport.usesLinuxGeographicOracle then linux else native
 
+let private equatorialHole = "POLYGON((-3 0,-3 4,1 4,1 0,-3 0),(-2 1,0 1,0 3,-2 3,-2 1))"
+
+let private meridianShell, meridianHole =
+    let ring = "(0.5 0.5,3.5 0.5,3.5 3.5,0.5 3.5,0.5 0.5)"
+    $"POLYGON({ring})", $"POLYGON((0 0,0 4,4 4,4 0,0 0),{ring})"
+
 type private GeographicTurn =
     | Crossing
     | Touching
+    | IntersectionOnly
     | Inside
     | Disjoint
 
@@ -32,6 +39,7 @@ let private expectGeographicTurn store polygon start endpoint expected =
         match expected with
         | Crossing -> [ "1"; "1"; "0"; "0" ]
         | Touching -> [ "1"; "0"; "1"; "0" ]
+        | IntersectionOnly -> [ "1"; "0"; "0"; "0" ]
         | Inside -> [ "1"; "0"; "0"; "1" ]
         | Disjoint -> [ "0"; "0"; "0"; "0" ]
     match runDefault store sql with
@@ -19847,7 +19855,6 @@ let tests =
                 testCase "a geographic point on an equatorial hole edge touches the polygon"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "POLYGON((-3 0,-3 4,1 4,1 0,-3 0),(-2 1,0 1,0 3,-2 3,-2 1))"
                     for shape, within, touches in
                         [ "POINT(0 2)", "0", "1"
                           "POINT(0 1.0000001)", "0", "1"
@@ -19856,17 +19863,16 @@ let tests =
                           "MULTIPOINT((0 2),(-1 0.5))", "1", "0" ] do
                         let sql =
                             "SELECT ST_Within(q,g),ST_Contains(g,q),ST_Touches(q,g),ST_Touches(g,q),ST_Intersects(q,g),ST_Disjoint(q,g) " +
-                            $"FROM (SELECT ST_GeomFromText('{shape}',4326) q, ST_GeomFromText('{area}',4326) g) s"
+                            $"FROM (SELECT ST_GeomFromText('{shape}',4326) q, ST_GeomFromText('{equatorialHole}',4326) g) s"
                         Expect.equal (TestSupport.Sql.rows store sql)
                             [ List.map Some [ within; within; touches; touches; "1"; "0" ] ] shape
 
                 testCase "a geographic line ending on an equatorial hole edge touches in both directions"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "POLYGON((-3 0,-3 4,1 4,1 0,-3 0),(-2 1,0 1,0 3,-2 3,-2 1))"
                     let a, b = "-2 1.0000001", "0 1.0000001"
-                    expectGeographicTurn store area a b Touching
-                    expectGeographicTurn store area b a Touching
+                    expectGeographicTurn store equatorialHole a b Touching
+                    expectGeographicTurn store equatorialHole b a Touching
                     let opposite = "POLYGON((-1 0,-1 4,3 4,3 0,-1 0),(0 1,2 1,2 3,0 3,0 1))"
                     expectGeographicTurn store opposite b "2 1.0000001" Disjoint
 
@@ -20326,7 +20332,7 @@ let tests =
                 testCase "a geographic line beside a hole can intersect without touching or crossing"
                 <| fun _ ->
                     let store = newStore ()
-                    let polygon = "ST_GeomFromText('POLYGON((0 0,0 4,4 4,4 0,0 0),(0.5 0.5,3.5 0.5,3.5 3.5,0.5 3.5,0.5 0.5))',4326)"
+                    let polygon = $"ST_GeomFromText('{meridianHole}',4326)"
                     for longitude, intersects, touches, within, disjoint in
                         [ "0.5", "1", "1", "0", "0"
                           "0.500000000000001", "1", "0", "0", "0"
@@ -20343,17 +20349,26 @@ let tests =
                 testCase "a geographic line beyond both ends of a meridian can cross a narrow strip"
                 <| fun _ ->
                     let store = newStore ()
-                    let ring = "(0.5 0.5,3.5 0.5,3.5 3.5,0.5 3.5,0.5 0.5)"
-                    let shell = $"POLYGON({ring})"
-                    let hole = $"POLYGON((0 0,0 4,4 4,4 0,0 0),{ring})"
                     for first, last in [ 0, 4; 4, 0 ] do
                         let check longitude polygon expected =
                             expectGeographicTurn store polygon $"{first} {longitude}" $"{last} {longitude}" expected
-                        check "0.500000000000001" hole Crossing
-                        check "0.500000000000001" shell Crossing
-                        check "0.499999999999999" hole Inside
-                        check "0.499999999999999" shell Disjoint
-                    expectGeographicTurn store shell "0.5 0.4999999999999" "2 0.4999999999999" Touching
+                        check "0.500000000000001" meridianHole Crossing
+                        check "0.500000000000001" meridianShell Crossing
+                        check "0.499999999999999" meridianHole Inside
+                        check "0.499999999999999" meridianShell Disjoint
+                    expectGeographicTurn store meridianShell "0.5 0.4999999999999" "2 0.4999999999999" Touching
+
+                testCase "geographic lines beside one corner distinguish the shell from a hole"
+                <| fun _ ->
+                    let store = newStore ()
+                    let check longitude area lower upper =
+                        let middle = $"2 {longitude}"
+                        expectGeographicTurn store area $"0.5 {longitude}" middle lower
+                        expectGeographicTurn store area middle $"3.5 {longitude}" upper
+                    check "0.49999999999999" meridianHole Inside IntersectionOnly
+                    check "0.49999999999999" meridianShell Touching IntersectionOnly
+                    check "0.50000000000001" meridianHole Touching Touching
+                    check "0.50000000000001" meridianShell Inside Inside
 
                 testCase "geographic meridians can align at high latitudes despite different input longitudes"
                 <| fun _ ->
