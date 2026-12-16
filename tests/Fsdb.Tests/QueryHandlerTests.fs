@@ -17147,6 +17147,36 @@ let tests =
                   Expect.equal (run query) (ResultSet([ "COUNT(*)" ], [ [ Some "2" ] ])) query
               TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
 
+          testCase "the read view accounts for outer columns used only by a scalar subquery"
+          <| fun _ ->
+              let initial =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT,payload BIGINT)"
+                        "INSERT INTO t VALUES(1,10,100),(2,20,200)"
+                        "CREATE TABLE o(id INT PRIMARY KEY,flag INT)"
+                        "INSERT INTO o VALUES(10,1),(20,1),(100,1),(200,1)" ]
+              let reader = TestSupport.Sql.runOk (create 2 initial.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+              let writer = TestSupport.Sql.runOk initial "UPDATE t SET payload=300 WHERE id=1"
+              TestSupport.Sql.runOk writer "ALTER TABLE t ADD INDEX ix(k), ALGORITHM=INPLACE" |> ignore
+              let run = handle reader >> snd
+              let expectIds ids query =
+                  match run query with
+                  | ResultSet(_, rows) -> Expect.equal (List.sort rows) (ids |> List.map (fun id -> [ Some id ])) query
+                  | other -> failtestf "%s: expected rows, got %A" query other
+
+              for clause in [ "HAVING"; "WHERE"; "ORDER BY" ] do
+                  for hint in [ ""; " FORCE INDEX(ix)" ] do
+                      let query column = $"SELECT t.id FROM t{hint} {clause} (SELECT flag FROM o WHERE o.id=t.{column})"
+                      expectIds [ "1"; "2" ] (query "payload")
+                      let covered = query "k"
+                      TestSupport.Sql.expectError 1412 (run covered) covered
+
+              let lookup = "WHERE t.k=10 AND (SELECT flag FROM o WHERE o.id=t.payload)"
+              expectIds [ "1" ] $"SELECT t.id FROM t {lookup}"
+              let forced = $"SELECT t.id FROM t FORCE INDEX(ix) {lookup}"
+              TestSupport.Sql.expectError 1412 (run forced) forced
+              TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
+
           testCase "locking reads cannot scan layouts created after their read view"
           <| fun _ ->
               for evolution in [ "create"; "replace"; "copy" ] do

@@ -8164,9 +8164,6 @@ let private indexCoversExpressions (table: Table) qualifier expressions name =
             | Star _ -> table.Columns |> List.exists (fun column -> not (Set.contains (column.Name.ToLowerInvariant()) covered))
             | _ -> false) expression))
 
-let private snapshotIndexCovers table select name =
-    indexCoversExpressions table None (indexReadExpressions select) name
-
 let private indexHintsFor scope (tref: TableRef) =
     tref.IndexHints
     |> List.filter (fun hint -> hint.Scope |> Option.forall ((=) scope))
@@ -17754,7 +17751,7 @@ and private prepareLockingRead
                 match unavailableTable with
                 | Some table ->
                     physicalAccessCandidatesInTableWith CandidateNarrowing store registry table source.Reference select.Where
-                    |> filterSnapshotIndexCandidates table source.Reference select
+                    |> filterSnapshotIndexCandidates store dbName table source.Reference select
                     |> choosePhysicalAccess
                 | None when sources.Length = 1 && select.Joins.IsEmpty ->
                     tryPhysicalAccessWith CandidateNarrowing store registry dbName source.Reference select.Where
@@ -17769,7 +17766,7 @@ and private prepareLockingRead
                         tryIndexOrder store registry dbName source.Reference select
                         |> Option.filter (fun plan ->
                             not (Storage.readIndexUnavailable table plan.KeyName)
-                            || snapshotIndexCovers table select plan.KeyName
+                            || snapshotIndexCovers store dbName table select plan.KeyName
                             || (select.Limit.IsSome && isForcedIndex IndexOrderBy source.Reference plan.KeyName))
                         |> Option.map (fun plan -> [ plan.KeyName ])
                         |> Option.defaultWith (fun () -> snapshotScanIndexes store dbName table source.Reference select))
@@ -18326,8 +18323,8 @@ and private isForcedIndex scope (tref: TableRef) name =
     indexHintsFor scope tref |> List.exists (fun hint ->
         hint.Kind = ForceIndex && hint.Indexes |> List.exists (equalsIgnoreCase name))
 
-// A nested query can use an outer column absent from the projection text
-// of its parent. Only columns that resolve outside the inner source matter.
+// Only references that resolve outside the inner source add columns to
+// the parent scan. A deeper or unresolved source needs the full row.
 and private scalarOuterColumns store dbName (query: SelectStmt) =
     match expressionReadSource query |> Option.bind (fun source ->
         physicalFastPathTable store dbName source
@@ -18341,25 +18338,33 @@ and private scalarOuterColumns store dbName (query: SelectStmt) =
             | _ -> None))
 
 and private scanExpressions store dbName (select: SelectStmt) =
+    let expressions = indexReadExpressions select
     let outerColumns =
-        select.Projections
-        |> List.collect (fun projection -> Expression.collectSubqueries projection.Expression)
+        expressions
+        |> List.collect Expression.collectSubqueries
         |> List.collect (scalarOuterColumns store dbName)
-    indexReadExpressions select @ outerColumns
+    expressions @ outerColumns
+
+and private snapshotIndexCovers store dbName table select name =
+    indexCoversExpressions table None (scanExpressions store dbName select) name
 
 // The read view restricts the selected index, even when an older index also
 // covers the query. A forced index still applies to a filtered or limited scan.
 and private snapshotScanIndexes store dbName (table: Table) (tref: TableRef) (select: SelectStmt) =
-    if select.Where.IsNone && select.OrderBy.IsEmpty && select.Limit.IsNone && select.GroupBy.IsEmpty then
+    // A scalar result can filter or sort the scan, but supplies no search
+    // bound or index ordering of its own.
+    let scalar = function Subquery _ -> true | _ -> false
+    if select.Limit.IsNone && select.GroupBy.IsEmpty
+       && Option.forall scalar select.Where && List.forall (fst >> scalar) select.OrderBy then
         match fullScanAccess tref table (scanExpressions store dbName select) with
         | CoveringScan(index, _) -> [ index ]
         | ClusteredScan -> []
     else
         match table.Indexes |> List.filter (fun index -> index.Kind = BTree && isForcedIndex IndexJoin tref index.Name) with
-        | [ index ] when snapshotIndexCovers table select index.Name -> [ index.Name ]
+        | [ index ] when snapshotIndexCovers store dbName table select index.Name -> [ index.Name ]
         | _ -> []
 
-and private filterSnapshotIndexCandidates (table: Table) (tref: TableRef) select candidates =
+and private filterSnapshotIndexCandidates store dbName (table: Table) (tref: TableRef) select candidates =
     if table.UnavailableReadIndexes.IsEmpty || not (QueryPlanner.preferScanForSmallSecondaryRead table.RowsArray.Count) then
         candidates
     else
@@ -18367,7 +18372,7 @@ and private filterSnapshotIndexCandidates (table: Table) (tref: TableRef) select
             let covers name =
                 match access with
                 | IndexMergeAccess _ -> false
-                | _ -> snapshotIndexCovers table select name
+                | _ -> snapshotIndexCovers store dbName table select name
             physicalAccessKeyNames access
             |> List.forall (fun name ->
                 not (Storage.readIndexUnavailable table name) || isForcedIndex IndexJoin tref name || covers name))
@@ -18561,7 +18566,7 @@ and private runUnlockedSelectStmt
                 let viableOrder scope (plan: IndexOrderPlan) =
                     restrictedTable |> Option.forall (fun table ->
                         not (Storage.readIndexUnavailable table plan.KeyName)
-                        || isForcedIndex scope tref plan.KeyName || snapshotIndexCovers table select plan.KeyName)
+                        || isForcedIndex scope tref plan.KeyName || snapshotIndexCovers store dbName table select plan.KeyName)
                 match tryGroupIndexOrder store registry dbName tref select |> Option.filter (viableOrder IndexGroupBy) with
                 | Some plan -> withIndexes [ plan.KeyName ] (fun () -> runResolved (ContiguousGroupRows plan.Groups) plan.Columns plan.Rows None select)
                 | None ->
@@ -18574,7 +18579,7 @@ and private runUnlockedSelectStmt
                             |> Option.map (fun table ->
                                 let predicate = scalarLookupPredicate store registry dbName table tref select.Where
                                 physicalAccessCandidatesInTableWith CostedRead store registry table tref predicate
-                                |> filterSnapshotIndexCandidates table tref select)
+                                |> filterSnapshotIndexCandidates store dbName table tref select)
                             |> Option.defaultValue []
 
                         let coveredSelect access =
