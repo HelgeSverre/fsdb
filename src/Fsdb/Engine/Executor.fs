@@ -40962,7 +40962,7 @@ type private ViewKeyProbe =
     { Reference: TableRef
       Table: Table
       Points: Value list list
-      ScanPrefix: Value list option }
+      ScanPrefixes: Value list list }
 
     member probe.TryClaims store =
         probe.Points
@@ -40978,11 +40978,11 @@ type private ViewPrimary =
 
     member key.Bind values = List.map2 (fun (name, _) value -> name, value) key.Parts values
 
-    member key.Probe points prefix =
+    member key.Probe points prefixes =
         { Reference = key.Projection.PhysicalTableRef
           Table = key.Projection.PhysicalTable
           Points = points
-          ScanPrefix = prefix }
+          ScanPrefixes = prefixes }
 
 type private OuterViewKeys =
     { Driver: ViewKeyProbe
@@ -41028,7 +41028,7 @@ let private tryViewKeyScan store (key: ViewPrimary) parts matches =
     else
         let prefix = parts |> List.takeWhile Option.isSome |> List.choose id
         Storage.tryPrimaryPrefixKeys store key.Projection.PhysicalTable prefix
-        |> Option.map (fun (canonical, rows) -> key.Probe (List.filter matches rows) (Some canonical))
+        |> Option.map (fun (canonical, rows) -> key.Probe (List.filter matches rows) [ canonical ])
 
 let private uniqueViewKeyPart matches bindings =
     bindings
@@ -41044,7 +41044,7 @@ let private tryViewDriver store (view: UpdatableView) (left: ViewPrimary) mandat
 
     let parts = List.map part left.Parts
     match tryAllSome parts with
-    | Some values -> Some(left.Probe [ values ] None)
+    | Some values -> Some(left.Probe [ values ] [])
     | None when view.Predicate.IsNone && parts |> List.exists Option.isSome ->
         let filters = List.map2 (fun (_, (column: ColumnDef)) bound -> column.Collation, bound) left.Parts parts
         let matches row =
@@ -41079,14 +41079,19 @@ let private tryViewPartner store (join: Join) (left: ViewPrimary) (right: ViewPr
             for bind in alternatives do yield bind bindings ]
         |> List.distinct
 
-    match keys |> List.map tryAllSome |> tryAllSome with
-    | Some points -> Some(right.Probe points None)
-    | None ->
-        match keys with
-        | [ (Some _ :: _ as parts) ] when driver.ScanPrefix.IsNone ->
-            // Residual ON conditions run after visiting the whole index prefix.
-            tryViewKeyScan store right parts (fun _ -> true)
+    let probe parts =
+        match tryAllSome parts, parts with
+        | Some values, _ -> Some(right.Probe [ values ] [])
+        // Residual ON conditions run after visiting the whole index prefix.
+        | None, Some _ :: _ -> tryViewKeyScan store right parts (fun _ -> true)
         | _ -> None
+    keys
+    |> List.map probe
+    |> tryAllSome
+    |> Option.map (fun probes ->
+        let points = probes |> List.collect _.Points |> List.distinct
+        let prefixes = probes |> List.collect _.ScanPrefixes |> List.distinct
+        right.Probe points prefixes)
 
 let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
     let resolve join (left: ViewPrimary) right =
@@ -42974,7 +42979,7 @@ let internal transactionWriteReadClaims
                     match written with
                     | Some targets when not targets.IsEmpty ->
                         match viewKeys view (qualifier viewRef) with
-                        | Some plan when plan.Driver.ScanPrefix.IsSome ->
+                        | Some plan when not plan.Driver.ScanPrefixes.IsEmpty ->
                             plan.DriverPredicates.Value
                             |> List.collect (fun predicates ->
                                 outerViewBounds outerColumns.Value outerColumnTypes.Value outerJoins (predicates @ outerConditions)
@@ -43136,10 +43141,13 @@ let internal transactionWriteReadClaims
                                     [ if scope = WriteReadScope.LockingPartners then point.Driver
                                       point.Partner ]
                                     |> List.choose (fun key ->
-                                        key.ScanPrefix |> Option.map (fun prefix ->
-                                            let strength = if isPartner key.Reference then ShareLock else UpdateLock
-                                            key.Reference.Database |> Option.defaultValue dbName, key.Reference.Table,
-                                            { noWriteReadDependencies with PrimaryPrefixes = [ strength, prefix ] }))
+                                        let strength = if isPartner key.Reference then ShareLock else UpdateLock
+                                        match key.ScanPrefixes with
+                                        | [] -> None
+                                        | prefixes ->
+                                            let scans = prefixes |> List.map (fun prefix -> strength, prefix)
+                                            Some(key.Reference.Database |> Option.defaultValue dbName, key.Reference.Table,
+                                                 { noWriteReadDependencies with PrimaryPrefixes = scans }))
                                 if skipDerived then Some scans
                                 else
                                     probe.Points

@@ -392,6 +392,18 @@ let private outerViewWaits =
                         Expect.equal waited expected $"{isolation}, {hold}, {sql}"
                         Expect.equal result (Affected 2UL) sql
 
+        testCase "each row of a view prefix can drive its own partial partner lookup" <| fun _ ->
+            let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id"
+            let sql = updatePair "y" "v.tenant='CAFE'"
+            for isolation in [ "REPEATABLE READ"; "READ COMMITTED" ] do
+                for id, wait, count, expected in [ 10, true, 6UL, "91"; 20, true, 6UL, "102"; 30, false, 5UL, "80" ] do
+                    let hold = $"INSERT INTO b VALUES ('xxx',{id},80)"
+                    let store = textPairs "id,tenant" definition
+                    let _, waited, result = runContended store isolation (hold, 1UL) "COMMIT" sql
+                    Expect.equal waited wait $"{isolation}, {hold}"
+                    Expect.equal result (Affected count) sql
+                    Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE tenant='xxx'") [ [ Some expected ] ] hold
+
         testCase "partial view keys distinguish an index prefix from alternative complete keys" <| fun _ ->
             for condition, column, hold, wait, count in
                 [ "b.id=a.id", "x", "UPDATE b SET y=y+7 WHERE tenant=1 AND id=10", true, 1UL
