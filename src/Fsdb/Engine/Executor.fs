@@ -40797,12 +40797,16 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (sel
                 let count = min (int64 System.Int32.MaxValue) (int64 offset + int64 (rowCount limit)) |> int
                 direction, count
 
+            let canOrderRange = function
+                | Some limit -> canStopAtLimit limit
+                | None -> select.Offset.IsNone && protectGaps && wait = WaitForLocks
+
             let rangeLimit prefixLength =
                 match select.Limit, select.OrderBy with
                 | None, [] when select.Offset.IsNone -> Some None
                 | Some limit, [] when primaryIsOnlyChoice && canStopAtLimit limit ->
                     Some(Some(scanThroughLimit limit Storage.ForwardScan))
-                | Some limit, _ :: _ when canStopAtLimit limit ->
+                | limit, _ :: _ when canOrderRange limit ->
                     let columnIndex = columnIndexOf table.Columns
                     let qualifiers = Map.ofList [ qualifier.ToLowerInvariant(), (table.Columns, 0) ]
                     let projections = expandOrderProjections table.Columns qualifiers select.Projections
@@ -40817,25 +40821,33 @@ let internal tryPrimaryRead protectGaps wait (store: Store) registry dbName (sel
                         resolved |> Option.bind predicateColumn |> Option.map (fun column -> column, direction)
 
                     let constantKeys, orderedKeys = List.splitAt prefixLength keys
+                    let orderedScan direction =
+                        match limit, direction with
+                        | Some count, _ -> Some(scanThroughLimit count direction)
+                        | None, Storage.ForwardScan -> None
+                        // An exhausted reverse cursor also probes the record below the range.
+                        | None, Storage.ReverseScan -> Some(direction, System.Int32.MaxValue)
+
                     let scanLimit (ordering: (string * Direction) list) =
                         let varyingOrder =
                             ordering |> List.filter (fun (column, _) -> not (List.exists (equalsIgnoreCase column) constantKeys))
                         let followsPrimaryKeys =
                             List.length varyingOrder = List.length orderedKeys
                             && List.forall2 (fun (column, _) key -> equalsIgnoreCase column key) varyingOrder orderedKeys
-                        if not followsPrimaryKeys then None
+                        if not followsPrimaryKeys then
+                            // A filesort without LIMIT consumes the whole range in physical order.
+                            if limit.IsNone then Some None else None
                         elif varyingOrder |> List.forall (fun (column, direction) -> direction = keyDirection column) then
-                            Some(Some Storage.ForwardScan)
+                            Some(orderedScan Storage.ForwardScan)
                         elif varyingOrder |> List.forall (fun (column, direction) -> direction <> keyDirection column) then
                             let firstDirection = keyDirection keys.Head
                             let mixedOrder = orderedKeys |> List.exists (fun key -> keyDirection key <> firstDirection)
                             // MySQL scans the full range before filesort when the ordered parts have mixed index directions.
                             if mixedOrder && prefixLength <> conditions.Length then Some None
-                            else Some(Some Storage.ReverseScan)
+                            else Some(orderedScan Storage.ReverseScan)
                         else None
 
                     select.OrderBy |> List.map orderColumn |> tryAllSome |> Option.bind scanLimit
-                    |> Option.map (Option.map (scanThroughLimit limit))
                 | _ -> None
 
             let columnDefinition column =

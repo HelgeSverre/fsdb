@@ -1682,6 +1682,35 @@ let tests =
                   run reader "ROLLBACK" (Affected 0UL) |> ignore
               Expect.equal (attempt "INSERT INTO gate VALUES (15,0)") (Affected 1UL) "rollback releases the range"
 
+          testCase "serializable ordered ranges without LIMIT lock the scan through its last probe" <| fun _ ->
+              let run session sql =
+                  let next, result = handle session sql
+                  TestSupport.Sql.expectOk result sql
+                  next
+              for index, order, locked in
+                  [ "id", "seq", [ 20; 30 ]
+                    "id", "1 DESC", [ 10; 20; 30 ]
+                    "id DESC", "seq", [ 20; 30; 40 ]
+                    "id DESC", "x", [ 20; 30 ] ] do
+                  let initial =
+                      TestSupport.Sql.sessionWith
+                          [ $"CREATE TABLE gate(id INT,x INT,PRIMARY KEY({index}))"
+                            "INSERT INTO gate VALUES (10,1),(20,3),(30,2),(40,4),(50,5)" ]
+                  let reader =
+                      [ "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"; "BEGIN"
+                        $"SELECT id AS seq,x FROM gate WHERE id BETWEEN 20 AND 30 ORDER BY {order}" ]
+                      |> List.fold run initial
+                  try
+                      for key in [ 10; 20; 30; 40; 50 ] do
+                          let probe = run (create 2 initial.Store) "BEGIN"
+                          let probe, result = handle probe $"SELECT id FROM gate WHERE id={key} FOR UPDATE NOWAIT"
+                          run probe "ROLLBACK" |> ignore
+                          match List.contains key locked, result with
+                          | true, Err(3572, _) | false, ResultSet _ -> ()
+                          | _ -> failtestf "PRIMARY KEY(%s) ORDER BY %s, row %d returned %A" index order key result
+                  finally
+                      run reader "ROLLBACK" |> ignore
+
           testCase "serializable ordered limits lock visited rows but leave the range tail writable"
           <| fun _ ->
               let run session sql expected =
