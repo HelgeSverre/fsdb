@@ -353,6 +353,10 @@ the existing classifier.
 
 ## Near-machine-precision hole-edge offsets
 
+The [December 16 recheck](2026-12-16-geographic-ring-position.md#a-line-beside-a-hole)
+matches all seven offsets tested again, in both line directions and
+at both endpoints. The results below describe the earlier implementation.
+
 A separate MySQL 8.4.11 probe placed `LINESTRING(1.5 y,3.0 y)` beside the
 `0.5`-longitude hole edge of
 `POLYGON((0 0,0 4,4 4,4 0,0 0),(0.5 0.5,3.5 0.5,3.5 3.5,0.5 3.5,0.5 0.5))`

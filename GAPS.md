@@ -629,11 +629,13 @@ describe intermediate revisions. The [polar ring controls](torture/findings/2026
 and [geographic strategy comparison](torture/findings/2026-10-14-geographic-edge-topology-audit.md#geographic-strategy-follow-up)
 show why a rounded distance of zero cannot decide intersection.
 
-A wider sweep still found 23 of 2,808 directed line/polygon relations
-different on each Linux architecture and 26 on macOS. Of 13,784 distance
-comparisons, one on macOS differed by at least a centimetre. Both Linux
-runs agreed within that tolerance. The [remaining SQL examples](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences)
-isolate the contact and distance cases.
+The [ring contact follow-up](torture/findings/2026-12-16-geographic-ring-position.md)
+reduced differences in the 2,808 directed line/polygon relations from
+23 to 19 on each Linux architecture and from 26 to 22 on macOS. All
+1,080 point cases agreed. Very close meridians still produce extra
+touches and missed turns. The [earlier 13,784 distance comparisons](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences)
+found one macOS difference of at least a centimetre. Both Linux runs
+agreed within that tolerance.
 
 [`ST_DISTANCE_SPHERE` with a large finite radius](torture/findings/2026-10-17-spherical-radius-overflow.md)
 now retains finite and zero point-set distances and reports MySQL error 3049
@@ -3849,10 +3851,10 @@ implementation effort:
    [Polygon-to-polygon distance](torture/findings/2026-10-11-geographic-polygon-polygon-distance.md)
    covers audited overlap, containment, holes, and multipart shapes. A line
    exactly following a [geographic polygon hole edge](torture/findings/2026-10-14-geographic-hole-edge-touch.md)
-   now reports boundary contact rather than crossing. Near-boundary
-   [machine-precision offsets](torture/findings/2026-10-14-geographic-edge-topology-audit.md#near-machine-precision-hole-edge-offsets)
-   no longer allow crossing without an intersection, but MySQL's
-   intersection and distance thresholds still differ from fsdb's.
+   now reports boundary contact. The [offset recheck](torture/findings/2026-12-16-geographic-ring-position.md#a-line-beside-a-hole)
+   matches the original seven meridians beside a hole, including
+   intersection without touching, crossing or containment. The wider
+   corner sample still has [predicate differences](torture/findings/2026-12-16-geographic-ring-position.md#remaining-differences).
    The [point-distance decomposition](torture/findings/2026-10-14-geographic-edge-topology-audit.md#point-distance-decomposition-2026-11-04)
    traced the original 34 near-hole differences to the standalone hole line.
    [Endpoint ordering](torture/findings/2026-11-04-geographic-cross-track-trial.md#meridian-endpoint-ordering-follow-up),

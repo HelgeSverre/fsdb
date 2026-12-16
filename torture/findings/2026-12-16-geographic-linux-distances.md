@@ -118,8 +118,10 @@ SELECT ST_Distance(
 ```
 
 The wider relation sweep also found lines just inside the longitude
-bounds of a hole. For this example MySQL returns 1 for both predicates
-and fsdb returns 0 for both on all three platforms.
+bounds of a hole. For this example MySQL returned 1 for both predicates
+and fsdb returned 0 for both on all three platforms. The
+[ring contact follow-up](2026-12-16-geographic-ring-position.md) now
+matches both predicates and records a remaining case near the other corner.
 
 ```sql
 SELECT ST_Touches(l, a), ST_Intersects(l, a)

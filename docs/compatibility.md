@@ -240,8 +240,12 @@ SELECT ST_Area(ST_GeomFromText('POLYGON((0 0,2 0,2 3,0 3,0 0))')) AS area,
 ```
 
 Use `ST_Intersects` to test intersection. A short distance can round to
-zero even when the geometries are disjoint. Near a hole or a segment
-endpoint, [MySQL results can vary by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
+zero even when the geometries are disjoint. A point on the edge of a
+hole touches the polygon and has `ST_Within = 0`. At very small offsets
+from an edge, [a line can intersect without touching, crossing or lying
+within the polygon](../torture/findings/2026-12-16-geographic-ring-position.md#a-line-beside-a-hole).
+Near a hole or a segment endpoint,
+[MySQL results can vary by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
 The [spatial gap ledger](../GAPS.md#3-built-in-functions) tracks the remaining
 differences and the reference systems tested for each operation.
 
