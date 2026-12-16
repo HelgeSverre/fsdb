@@ -352,5 +352,28 @@ Debug run and the four focused reruns used `652ab4c6`, with Fsdb.dll
 | R3 | `just test --filter-test-case 'read view' --sequenced --no-spinner` | Two failures before the visibility fix, then six passes. R7 extends this group. All 160 DDL probes matched in both modes. |
 | R4 | `just test --filter-test-case EXPLAIN --sequenced --no-spinner` and the `Equality-index lookup paths` list | Both new tests failed initially. All 44 plan tests and 168 index tests passed after checking the changed expectations against MySQL. Plan metadata matched on 127 inputs. The 39 remaining plan-row differences are listed by category in the linked comparison. |
 | R5 | `just package-check` and Release torture `suite` and `contracts` | Consumer returned 42. Four workloads passed. Both contract runs exited 2 with the same nine case differences after normalizing temporary database names. |
-| R6 | `just check` with the final source and assertions | Pending. |
+| R6 | `just check` with the final source and assertions | 4,467 passed, none ignored or failed. The build reported no warnings or errors. |
 | R7 | Read-view group and 30 additional MySQL probes across projection, filter, lookup, HAVING and ordering | The new test failed with 1412 on `e5c535df`. All seven tests passed on the fix. SQL reply differences fell from 13 at baseline to nine in the first build and zero in both final modes. Sixteen diagnostic plans still differed. |
+
+### Review coverage
+
+Three reviewers rotated assignments on each round. They traced source,
+tests and callers. The execution results above come from separate runs.
+
+| Round | Snapshot | Areas reviewed in rotation | Outcome |
+| --- | --- | --- | --- |
+| State discovery | `d97e723f` | Replacement, scan admission, read views and plans | The C1–C4 review raised the question of scalar dependencies outside projections. |
+| State challenge | `e5c535df` | Lock failures, plan consumers, replacement rollback | The MySQL probe confirmed C5. It also confirmed that an earlier lock can survive a later timeout. The zero-limit description needed an offset qualification. |
+| State verification | `652ab4c6` | Planner, replacement, timeout and rollback | Traced C5 through the locking and ordinary read paths and checked C1–C4 against the updated tests. |
+| Module discovery | `652ab4c6` | Planner, protocol and tests, storage | The module decisions above retain the separate trigger, session and storage responsibilities. |
+| Module challenge | `0172fc28` | Storage behavior, planner callers, wire boundaries | Clarified that new insertions claim destinations before an entry exists. |
+| Module verification | `c5b7706c` | Protocol and tests, storage, planner | Verified the revised boundaries and the migration of first-party callers. |
+
+C1–C5 passed their local regression checks. The source and tests stayed
+unchanged after `652ab4c6`. A repository search checked the retired cursor,
+expression, index-coverage and write helpers against the baseline and
+found no remaining uses. The [main workflow](../.github/workflows/ci.yml)
+checks Linux Release tests, package consumption and Debug branch coverage
+for each pushed revision. R5 and the [remaining plan differences](../torture/findings/2026-12-17-covering-scans.md#remaining-differences)
+limit the scope of this result. The concurrency tests exercise selected
+interleavings.
