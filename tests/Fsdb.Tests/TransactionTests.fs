@@ -280,13 +280,19 @@ let private outerViewWaits =
 
     let composite = compositeWith "INT"
 
-    let uniquePartner () =
+    let primaryDriver =
         [ "CREATE TABLE a(tenant INT,id INT,x INT,PRIMARY KEY(tenant,id))"
+          "INSERT INTO a VALUES(1,10,10),(1,20,20),(2,10,30),(3,10,50)" ]
+
+    let primarySteps =
+        [ "CREATE TABLE steps(tenant INT,id INT,delta INT,PRIMARY KEY(tenant,id))"
+          "INSERT INTO steps VALUES(1,10,1),(1,20,2),(2,10,3),(3,10,5),(4,10,6)" ]
+
+    let uniquePartner driver steps =
+        [ yield! driver
           "CREATE TABLE b(pk INT PRIMARY KEY,tenant INT NOT NULL,id INT NOT NULL,y INT,UNIQUE KEY partner(id,tenant))"
-          "CREATE TABLE steps(tenant INT,id INT,delta INT,PRIMARY KEY(tenant,id))"
-          "INSERT INTO a VALUES(1,10,10),(1,20,20),(2,10,30),(3,10,50)"
           "INSERT INTO b VALUES(11,1,10,100),(12,1,20,200),(21,2,10,300),(22,2,20,400),(41,4,10,600)"
-          "INSERT INTO steps VALUES(1,10,1),(1,20,2),(2,10,3),(3,10,5),(4,10,6)"
+          yield! steps
           "CREATE VIEW pairs AS SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON a.tenant=b.tenant AND a.id=b.id" ]
         |> TestSupport.Sql.sessionWith
         |> _.Store
@@ -309,11 +315,26 @@ let private outerViewWaits =
         testCase "a pending insert at the partner's unique secondary key supplies the joined value" <| fun _ ->
             let sql = updatePair "x" "v.tenant=3 AND v.id=10"
             let store, waited, result =
-                runContended (uniquePartner ()) "REPEATABLE READ" ("INSERT INTO b VALUES(31,3,10,77)", 1UL) "COMMIT" sql
+                runContended (uniquePartner primaryDriver primarySteps) "REPEATABLE READ"
+                    ("INSERT INTO b VALUES(31,3,10,77)", 1UL) "COMMIT" sql
             Expect.equal result (Affected 1UL) sql
             Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE tenant=3 AND id=10")
                 [ [ Some "132" ] ] "read 77 from the committed partner"
             Expect.isTrue waited "wait for the pending (id,tenant) key"
+
+        testCase "a secondary driver lookup opens the partner after the driver commits" <| fun _ ->
+            let driver =
+                [ "CREATE TABLE a(pa INT PRIMARY KEY,tenant INT NOT NULL,id INT NOT NULL,x INT,UNIQUE KEY a_lookup(tenant,id))"
+                  "INSERT INTO a VALUES(101,1,10,10),(102,1,20,20),(103,2,10,30),(104,3,10,50)" ]
+            let sql = updatePair "y" "v.tenant=4 AND v.id=10"
+            for isolation in [ "REPEATABLE READ"; "READ COMMITTED" ] do
+                let store, waited, result =
+                    runContended (uniquePartner driver primarySteps) isolation
+                        ("INSERT INTO a VALUES(105,4,10,88)", 1UL) "COMMIT" sql
+                Expect.equal result (Affected 1UL) isolation
+                Expect.isTrue waited isolation
+                Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE pk=41")
+                    [ [ Some "694" ] ] "the new driver supplies x and the steps key"
 
         testCase "both components use the full primary key in physical index order" <| fun _ ->
             for definition in

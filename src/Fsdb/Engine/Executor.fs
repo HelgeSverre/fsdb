@@ -41203,7 +41203,7 @@ let private tryViewKeyScan store (key: ViewLookupKey) prefix =
         |> Option.map (fun keys -> SecondaryPrefix(index, prefix), keys)
     | None when key.Projection.Steps.IsEmpty ->
         Storage.tryPrimaryPrefixKeys store table prefix
-        |> Option.map (fun (canonical, keys) -> PrimaryPrefix canonical, keys)
+        |> Option.map (fun (canonical, keys) -> PrimaryPrefix canonical, List.map (fun key -> key, key) keys)
     | None -> None
 
 let private uniqueViewKeyPart matches bindings =
@@ -41212,25 +41212,33 @@ let private uniqueViewKeyPart matches bindings =
     |> List.distinct
     |> List.tryExactlyOne
 
-let private tryViewDriver store (view: UpdatableView) (left: ViewLookupKey) mandatory required =
+let private viewDriverBounds (left: ViewLookupKey) mandatory required =
     // Only a non-NULL equality required by the outer query can bind the
     // preserved input from its optional partner. ON alone cannot do so.
-    let part (key, _) =
-        required |> uniqueViewKeyPart (fun name -> name = key || List.contains (key, name) mandatory)
+    left.Parts |> List.map (fun (key, _) ->
+        required |> uniqueViewKeyPart (fun name -> name = key || List.contains (key, name) mandatory))
 
-    let parts = List.map part left.Parts
-    match tryAllSome parts with
-    | Some values -> Some(left.Probe [ values ] [])
-    | None when view.Predicate.IsNone && parts |> List.exists Option.isSome ->
+let private tryViewDriver store (view: UpdatableView) (left: ViewLookupKey) parts =
+    match left.Secondary, tryAllSome parts with
+    | None, Some values -> Some(left.Probe [ values ] [], [ values ])
+    | _ when view.Predicate.IsNone && parts |> List.exists Option.isSome ->
         let filters = List.map2 (fun (_, (column: ColumnDef)) bound -> column.Collation, bound) left.Parts parts
         let matches row =
             List.forall2 (fun (collation, expected) value ->
                 expected |> Option.forall (fun bound -> Storage.comparePrimaryRangeValues collation bound value = 0)) filters row
-        tryViewKeyScan store left (boundViewPrefix parts)
-        |> Option.map (fun (prefix, rows) -> left.Probe (List.filter matches rows) [ prefix ])
+
+        let prefix = boundViewPrefix parts
+        if left.Secondary.IsSome && prefix.IsEmpty then None
+        else
+            tryViewKeyScan store left prefix
+            |> Option.map (fun (scan, rows) ->
+                // Join bindings come from the lookup key. Writes address
+                // the same rows by their (possibly unrelated) primary key.
+                let values, primary = rows |> List.filter (fst >> matches) |> List.unzip
+                left.Probe primary [ scan ], values)
     | _ -> None
 
-let private tryViewPartner store (join: Join) (left: ViewLookupKey) (right: ViewLookupKey) (driver: ViewKeyProbe) =
+let private tryViewPartner store (join: Join) (left: ViewLookupKey) (right: ViewLookupKey) driverValues =
     let types = right.Parts |> List.map (fun (key, column) -> key, column.Type) |> Map.ofList
     let bindAlternative terms =
         let edges = viewKeyEdges join left right terms
@@ -41251,7 +41259,7 @@ let private tryViewPartner store (join: Join) (left: ViewLookupKey) (right: View
     let equality = function BinOp(Eq, _, _) as term -> Some term | _ -> None
     let alternatives = extendJoinConstraints equality [ [] ] join.On |> List.map bindAlternative
     let keys =
-        [ for values in driver.Points do
+        [ for values in driverValues do
             let bindings = left.Bind values
             for bind in alternatives do yield boundViewPrefix (bind bindings) ]
         |> List.distinct
@@ -41268,11 +41276,17 @@ let private tryViewPartner store (join: Join) (left: ViewLookupKey) (right: View
         |> List.map (tryViewKeyScan store right)
         |> tryAllSome
         |> Option.map (fun scans ->
-            let rows = scans |> List.collect snd
+            let rows = scans |> List.collect snd |> List.map snd
             right.Probe (List.distinct (points @ rows)) (scans |> List.map fst |> List.distinct))
 
+let private viewAccessOrder (key: ViewLookupKey) width =
+    let unique = key.Secondary |> Option.forall _.IsUnique
+    let point = unique && width = key.Parts.Length
+    not point, -width, key.Secondary.IsSome
+
 let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
-    let resolve join (left: ViewLookupKey) right =
+    match singleOuterViewJoin view with
+    | Some(driver, partner, join) when not bounds.Value.IsEmpty ->
         let exposed =
             view.Expressions
             |> Map.toList
@@ -41283,30 +41297,38 @@ let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifi
             exposed |> List.choose (fun (name, key) ->
                 Map.tryFind (mutationColumnKey (qualifier, name)) bounds.Value
                 |> Option.map (fun value -> key, value))
-        let predicates values =
+        let predicates (left: ViewLookupKey) values =
             let bindings = left.Bind values
             exposed |> List.choose (fun (name, key) ->
                 List.tryFind (fst >> (=) key) bindings
                 |> Option.map (fun (_, value) -> BinOp(Eq, QualifiedCol(qualifier, name), Lit value)))
 
-        let mandatory = viewKeyEdges join left right (conjuncts join.On)
-        tryViewDriver store view left mandatory required
-        |> Option.bind (fun driver ->
-            tryViewPartner store join left right driver
-            |> Option.map (fun partner ->
-                { Driver = driver
-                  Partner = partner
-                  DriverPredicates = lazy (List.map predicates driver.Points) }))
+        let drivers = viewLookupKeys store registry dbName driver
+        let partners = viewLookupKeys store registry dbName partner
+        let table (key: ViewLookupKey) = physicalTableKey dbName key.Projection.PhysicalTableRef
+        let terms = conjuncts join.On
+        let plans =
+            [ for left in drivers do
+                for right in partners do
+                    if table left <> table right then
+                        let edges = viewKeyEdges join left right terms
+                        let parts = viewDriverBounds left edges required
+                        let driverWidth = (boundViewPrefix parts).Length
+                        let partnerWidth =
+                            right.Parts |> List.takeWhile (fun (key, _) -> edges |> List.exists (snd >> (=) key)) |> List.length
+                        let order = viewAccessOrder left driverWidth, viewAccessOrder right partnerWidth
+                        yield order, left, right, parts ]
 
-    match singleOuterViewJoin view with
-    | Some(driver, partner, join) when not bounds.Value.IsEmpty ->
-        match viewLookupKeys store registry dbName driver |> List.tryFind (fun key -> key.Secondary.IsNone) with
-        | None -> None
-        | Some source ->
-            viewLookupKeys store registry dbName partner
-            |> List.filter (fun target ->
-                physicalTableKey dbName source.Projection.PhysicalTableRef <> physicalTableKey dbName target.Projection.PhysicalTableRef)
-            |> List.tryPick (resolve join source)
+        plans
+        |> List.sortBy (fun (order, _, _, _) -> order)
+        |> List.tryPick (fun (_, left, right, parts) ->
+            tryViewDriver store view left parts
+            |> Option.bind (fun (driver, values) ->
+                tryViewPartner store join left right values
+                |> Option.map (fun partner ->
+                    { Driver = driver
+                      Partner = partner
+                      DriverPredicates = lazy (List.map (predicates left) values) })))
     | _ -> None
 
 let private transactionWriteTargetsIn
@@ -43308,7 +43330,8 @@ let internal transactionWriteReadClaims
                         let driver = point.Driver
                         let partner = point.Partner
                         [ if not driver.ScanPrefixes.IsEmpty then
-                              if scope = WriteReadScope.LockingPartners then
+                              let secondary = driver.ScanPrefixes |> List.exists (function SecondaryPrefix _ -> true | _ -> false)
+                              if scope = WriteReadScope.LockingPartners || secondary then
                                   yield claim driver (List.map DriverPrefix driver.ScanPrefixes)
                               elif not partner.ScanPrefixes.IsEmpty then
                                   // READ COMMITTED can revisit a moved row but skips a pending insert.
