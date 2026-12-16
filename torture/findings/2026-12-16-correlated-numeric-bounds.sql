@@ -42,3 +42,33 @@ SELECT (SELECT SUM(i.mark) FROM i
         WHERE i.owner = o.id AND i.k = '1.1x') AS n
 FROM o WHERE 0;
 SHOW WARNINGS;
+
+-- Compare adjacent keys with and without a stored index range.
+SELECT o.id,
+    (SELECT SUM(i.mark) FROM i FORCE INDEX (by_d)
+        WHERE i.owner = o.id AND i.d BETWEEN '9007199254740993' AND '9007199254740994') AS indexed_decimal,
+    (SELECT SUM(i.mark) FROM i IGNORE INDEX (by_d)
+        WHERE i.owner = o.id AND i.d BETWEEN '9007199254740993' AND '9007199254740994') AS scanned_decimal,
+    (SELECT SUM(i.mark) FROM i FORCE INDEX (by_k)
+        WHERE i.owner = o.id AND i.k BETWEEN '9007199254740993.1' AND '9007199254740993.10') AS indexed_integer,
+    (SELECT SUM(i.mark) FROM i IGNORE INDEX (by_k)
+        WHERE i.owner = o.id AND i.k BETWEEN '9007199254740993.1' AND '9007199254740993.10') AS scanned_integer
+FROM o ORDER BY o.id;
+
+SELECT o.id,
+    (SELECT SUM(i.mark) FROM i IGNORE INDEX (by_k)
+        WHERE i.owner = o.id AND i.k BETWEEN '9007199254740993.00000000000001' AND '9007199254740994.01') AS inside_range,
+    (SELECT SUM(i.mark) FROM i IGNORE INDEX (by_k)
+        WHERE i.owner = o.id AND i.k NOT BETWEEN '9007199254740993.00000000000001' AND '9007199254740994.01') AS outside_range,
+    (SELECT SUM(i.mark) FROM i FORCE INDEX (by_u)
+        WHERE i.owner = o.id AND i.u NOT BETWEEN '2.9' AND '-1.3') AS reversed_range
+FROM o ORDER BY o.id;
+
+SELECT (SELECT SUM(i.mark) FROM i FORCE INDEX (by_k)
+        WHERE i.owner = o.id AND i.k NOT BETWEEN '1x' AND '3.1y') AS n
+FROM o ORDER BY o.id;
+SHOW WARNINGS;
+
+SELECT (SELECT SUM(i.k BETWEEN '1.1x' AND '3y') FROM i WHERE i.owner = o.id) AS n
+FROM o WHERE 0;
+SHOW WARNINGS;

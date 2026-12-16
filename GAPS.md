@@ -248,8 +248,13 @@ nullable counts retain one warning on the ordinary path. [Numeric string
 bounds](torture/findings/2026-12-16-correlated-numeric-bounds.md)
 can compare differently on a stored `BIGINT`, a decimal and a computed
 integer. The adjacent-key checks now agree for the tested fractional
-tails, equal quoted endpoints and indexed lists. Standalone expressions,
-unequal endpoints, `NOT BETWEEN` and extreme exponents still have gaps.
+tails, equal quoted endpoints and indexed lists. [Quoted intervals](torture/findings/2026-12-16-correlated-numeric-intervals.md)
+now use one comparison domain for both bounds of `BETWEEN` and
+`NOT BETWEEN`. A secondary index can narrow the rows before comparison.
+The audited rows match on scans, forced and ignored indexes and materialized
+inputs. Warning counts can still differ when MySQL substitutes a constant
+owner or chooses another plan. Standalone expressions and extreme exponents
+also have gaps.
 [Correlated `BETWEEN` conversion warnings](torture/findings/2026-11-08-correlated-between-warning-cardinality.md)
 now match for the audited selective indexed `DOUBLE` range. The no-index
 repeated-key nullable count now retains MySQL 8.4.11's six per-outer-row

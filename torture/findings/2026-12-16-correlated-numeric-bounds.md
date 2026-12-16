@@ -48,10 +48,10 @@ looking up the rounded index keys.
 
 ## Warnings
 
-The last two queries compare a `BIGINT` with `'1.1x'`. The conversion to
-an integer key warns once at setup. Falling back to `DOUBLE` warns
-again when the subquery runs. With `WHERE 0` on the outer query only
-the setup warning remains. Both warnings have code 1292. Constant
+The two queries with `i.k = '1.1x'` warn once when MySQL converts the
+string to an integer key at setup. Falling back to `DOUBLE` warns again
+when the subquery runs. With `WHERE 0` on the outer query only the
+setup warning remains. Both warnings have code 1292. Constant
 multi-value lists convert at setup, even when the outer result is empty.
 
 ## Differential results
@@ -89,17 +89,23 @@ passed. The separate compatibility run retained the same nine differences
 over 19,207 steps, including identifier casing. The failing SQL,
 classifications and details matched after replacing generated database names.
 
-## Remaining differences
+## Differences at the time of this comparison
 
-- The earlier fixture still has 60 differences in warning counts and
-  three strict updates that report success with no changes where MySQL
-  raises 1292. Final table contents match.
+The [interval follow-up](2026-12-16-correlated-numeric-intervals.md)
+replays these cases and resolves the unequal endpoints and negated
+ranges in this sample. The last four queries in the SQL fixture demonstrate
+the follow-up.
+
+- The earlier fixture had 60 differences in warning counts and three
+  strict updates that reported success with no changes where MySQL
+  raised 1292. Final table contents matched.
 - Standalone comparisons still differ in 372 of the 525 smaller controls.
   The correlated conversion rules do not cover all ordinary expressions.
-- The additional boundary checks still have 153 differences. They include
+- The additional boundary checks had 153 differences. They included
   standalone projections, exponents too large for a signed 64-bit integer,
   unequal endpoints and `NOT BETWEEN`. For example, on the three adjacent
   integer keys, `k BETWEEN '9007199254740993.00000000000001' AND
-  '9007199254740994.01'` returns mark 4 on MySQL and marks 2 and 4 on Fsdb.
+  '9007199254740994.01'` returned mark 4 on MySQL and marks 2 and 4 on
+  Fsdb at `599d623a`. Both now return mark 4.
 - MySQL can choose another plan for different data or statistics.
   The forced and ignored index examples isolate the two behaviors.

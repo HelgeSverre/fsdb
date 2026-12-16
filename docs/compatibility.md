@@ -167,8 +167,12 @@ No single lane is treated as proof of complete MySQL compatibility.
   key while the expression compares as `DOUBLE`. For a list of quoted
   numbers, an index can narrow the candidates before the comparison.
   The [worked example](../torture/findings/2026-12-16-correlated-numeric-bounds.md)
-  shows the results with and without the index, including the remaining
-  limits for unequal ranges.
+  shows the results with and without the index.
+- In correlated `BETWEEN` and `NOT BETWEEN` predicates with two quoted
+  bounds, both ends share a comparison type. For example, forcing a
+  secondary index on a decimal column can exclude a neighboring key
+  that a scan would round to the same `DOUBLE`. The [interval examples](../torture/findings/2026-12-16-correlated-numeric-intervals.md)
+  show which rows match and when the plan changes the warning count.
 - Indexed correlated lookups include audited scalar aggregates and ordered
   `LIMIT` queries over numeric, text, and temporal keys. Composite seeks can
   use an equality prefix followed by a range. Direct projections and selected
