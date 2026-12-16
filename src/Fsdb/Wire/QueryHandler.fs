@@ -929,6 +929,22 @@ let private registerStoredFunctions registry functions invoke =
 let private preparedRegistryFor session =
     registerStoredFunctions (registryFor session) (storedFunctionEntries session.Store) (fun _ _ -> VNull)
 
+// The owner survives statement rebases and active savepoints. An unknown
+// owner or an interrupted statement always requires full snapshot validation.
+module private SerializableReads =
+    let private locked = ConditionalWeakTable<TransactionLockContext, obj>()
+
+    let covered (tx: Transaction) =
+        tx.Isolation = Serializable && tx.Xa.IsNone
+        && tx.Snapshot.TransactionLocks |> Option.exists (locked.TryGetValue >> fst)
+
+    let invalidate (tx: Transaction) =
+        if tx.Isolation = Serializable then
+            tx.Snapshot.TransactionLocks |> Option.iter (locked.Remove >> ignore)
+
+    let record (snapshot: Store) =
+        snapshot.TransactionLocks |> Option.iter (locked.GetOrCreateValue >> ignore)
+
 let private evaluateSessionExpression
     (session: Session)
     (variables: Executor.VariableContext)
@@ -936,6 +952,11 @@ let private evaluateSessionExpression
     =
     let store = Session.currentStore session
     let database = session.Database |> Option.defaultValue defaultDatabase
+
+    match session.Tx with
+    | Some tx when SerializableReads.covered tx && Expression.exists (Executor.independentRead (registryFor session)) expression ->
+        SerializableReads.invalidate tx
+    | _ -> ()
 
     Auth.requiredPrivilegesForExpression database expression
     |> checkSessionAccess session store
@@ -2590,7 +2611,7 @@ let private publishTransaction (publishFlat: bool) validateSerializable (session
         let timeout = lockWaitTimeout session
 
         match tx.Isolation with
-        | Serializable when validateSerializable ->
+        | Serializable when validateSerializable && not (SerializableReads.covered tx) ->
             Storage.commitSerializableCatalogIntoWithTimeout timeout publishFlat session.Store tx.BaseCatalog tx.Snapshot
         | _ -> Storage.commitCatalogIntoWithTimeout timeout publishFlat session.Store tx.BaseCatalog tx.Snapshot
 
@@ -2606,9 +2627,9 @@ let private requiresCommitLock (tx: Transaction) =
     tx.Snapshot.TransactionLocks |> Option.exists _.HasPermanentWrite
 
 /// Commits the open transaction by publishing its private catalog. Ordinary
-/// isolation levels merge disjoint row changes; SERIALIZABLE validates the
-/// transaction's read snapshot before publication. No open transaction is a
-/// no-op, matching MySQL.
+/// isolation levels merge disjoint row changes. SERIALIZABLE validates the
+/// snapshot when any read lacks retained locks. COMMIT outside a transaction
+/// succeeds without publishing changes.
 let private commitSessionWithValidation (publishFlat: bool) validateSerializable (session: Session) : Session =
     match session.Tx with
     | Some tx ->
@@ -2695,6 +2716,7 @@ let private beginTransaction kind characteristics (readOnly: bool) (session: Ses
     let session = commitSession session
     let isolation = configuredIsolation session
     let snapshot = Storage.beginTransactionContext session.Store
+    if isolation = Serializable then SerializableReads.record snapshot
 
     Session.beginTransactionTracking
         kind
@@ -2948,6 +2970,8 @@ let private runXa (parserOptions: Parser.ParserOptions) (session: Session) sql =
 
 /// Seeds fixed snapshots and refreshes statement-scoped isolation views.
 let startTransactionStatement (session: Session) : Session =
+    // Restore coverage only after a successful statement with proven locks.
+    session.Tx |> Option.iter SerializableReads.invalidate
     match session.Tx with
     | Some tx when not tx.Seeded && tx.Isolation = ReadUncommitted ->
         let baseCatalog, transactionSnapshot = readUncommittedBase session
@@ -3012,14 +3036,14 @@ let private safeUpdatesEnabled session =
     | Some("1" | "ON") -> true
     | _ -> false
 
-let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statement: Statement) (session: Session) : Session =
+let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statement: Statement) (session: Session) =
     let dbName = session.Database |> Option.defaultValue defaultDatabase
     let registry = registryFor session
     match session.Tx with
-    | None -> session
+    | None -> session, false
     | Some transaction when temporaryCatalog.IsNone
                             && (Executor.skipsViewWriteLocks transaction.Snapshot registry dbName statement
-                                || Executor.viewUpdateOpensUnavailableDefinition transaction.Snapshot registry dbName statement) -> session
+                                || Executor.viewUpdateOpensUnavailableDefinition transaction.Snapshot registry dbName statement) -> session, false
     | Some transaction ->
         let timeout = lockWaitTimeout session
         let claimReadPartners = temporaryCatalog.IsNone
@@ -3151,10 +3175,11 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
             reads |> List.collect (fun (database, table, claims: WriteReadDependencies) ->
                 claims.ViewScans |> List.map (fun (strength, scan) -> database, table, strength, scan))
         let scans = if canRefresh then viewScans plannedReads else []
+        let mutable lockedScans = []
         let initialReadSnapshot, plannedReads =
             if scans.IsEmpty then initialReadSnapshot, plannedReads
             else
-                let lockScan (current: Transaction) (database, name, strength, scan) =
+                let lockScan (current: Transaction) ((database, name, strength, scan) as access) =
                     match scan with
                     | VisibleDriverRows rows ->
                         Storage.acquireTransactionReadTargets timeout current.Snapshot database name strength WaitForLocks rows |> ignore
@@ -3168,8 +3193,11 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                                     Storage.lockJoinedPrimaryPrefix timeout session.Store refreshScan strength database table protectGaps values
                                     |> ignore
                                 | SecondaryPrefix(index, values) ->
-                                    Storage.lockJoinedSecondaryPrefix timeout current.Snapshot session.Store refreshScan
-                                        strength database name protectGaps index values)
+                                    let acquired =
+                                        Storage.lockJoinedSecondaryPrefix timeout current.Snapshot session.Store refreshScan
+                                            strength database name protectGaps index values
+                                    if acquired && transaction.Isolation = Serializable then
+                                        lockedScans <- access :: lockedScans)
                         | None -> current
 
                 let lockAndReplan current scans =
@@ -3341,12 +3369,12 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
 
         match targets, readTargets with
         | [], [] ->
-            if pendingReads.IsEmpty && primaryProbes.IsEmpty && drivingPoints.IsEmpty && not scanned then session
+            if pendingReads.IsEmpty && primaryProbes.IsEmpty && drivingPoints.IsEmpty && not scanned then session, false
             else
                 let snapshot =
                     if transaction.Isolation = ReadUncommitted || not primaryProbes.IsEmpty then refreshReadRows transaction
                     else transaction
-                { session with Tx = Some snapshot }
+                { session with Tx = Some snapshot }, false
         | _ ->
             let writeSearch =
                 match statement with
@@ -3394,8 +3422,20 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
                     for database, table, key in pointSearches do
                         Storage.protectMissingPrimaryWriteKey timeout session.Store refreshed.Snapshot database table key
                 pendingProbes |> List.iter (fun release -> release refreshed.Snapshot)
-                { session with Tx = Some refreshed }
-            else session
+                let joinedReads () =
+                    // A wait can change the lookups. Only scans that actually ran protect the final plan.
+                    let reads = readClaims None refreshed
+                    if viewScans reads |> List.forall (fun scan -> List.contains scan lockedScans) then Some reads
+                    else None
+                let locked =
+                    transaction.Isolation = Serializable && temporaryCatalog.IsNone
+                    && Executor.writeReadsAreLocked refreshed.Snapshot registry dbName statement
+                        { ScannedTable = scanned
+                          PointSearches = pointSearches
+                          Targets = targets
+                          JoinedReads = joinedReads }
+                { session with Tx = Some refreshed }, locked
+            else session, false
 
 /// Rolls an abandoned connection's transaction back.
 let closeSession (session: Session) : unit =
@@ -3917,6 +3957,7 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
         if retainsTransactionMetadata current then
             TableLocks.retainOpenedStatementAccess current.Store (Session.currentStore current) current.ConnectionId accesses
 
+    let mutable readsLocked = false
     let execute statement session =
         let originalStatement = stmt
         let stmt = statement
@@ -4056,6 +4097,12 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                                                 Executor.tryPrimaryRead protectGaps wait planningStore registry dbName readSelect
                                                 |> Option.map (fun prepared ->
                                                     let current, selected, consumed = openPrimaryRead session refresh strength planningStore source prepared
+                                                    readsLocked <-
+                                                        match prepared with
+                                                        | Executor.LockPrimaryRead _ ->
+                                                            wait = WaitForLocks && transaction.Isolation = Serializable
+                                                            && not (tableDefinitionChanged planningStore current database source.Table)
+                                                        | Executor.NoPrimaryScan _ -> false
                                                     consumedOffset <- consumed
                                                     current, selected)
                                                 |> Option.defaultValue (planningStore, select)
@@ -4175,7 +4222,8 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
         session, result
 
     match session.Tx with
-    | Some _ ->
+    | Some tx ->
+        let canExtend = SerializableReads.covered tx && not (insideFunctionOrTrigger session)
         let executed, result =
             match access with
             | Error _ -> execute stmt session
@@ -4188,10 +4236,9 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                         | bound, Ok(Executor.EmptyMutationScan statement) ->
                             bound |> syncTransactionView |> execute statement
                         | bound, Ok(Executor.MutationScan statement) ->
-                            bound
-                            |> prepareTransactionWrite None statement
-                            |> syncTransactionView
-                            |> execute statement
+                            let prepared, locked = prepareTransactionWrite None statement bound
+                            readsLocked <- locked
+                            prepared |> syncTransactionView |> execute statement
                     with
                     | Storage.LockWaitTimeout _ | Storage.LockNowait _ ->
                         retainOpenedAccess started
@@ -4202,6 +4249,15 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                 | Some { Code = (1064 | 1066) } | None -> ()
                 | Some _ -> retainOpenedAccess executed
                 executed, result
+
+        if canExtend && (terminalErrorInfo result).IsNone then
+            let covered =
+                match stmt with
+                | Select select ->
+                    let noSource = select.From.IsNone && select.Ctes.IsEmpty && select.Joins.IsEmpty && List.isEmpty accesses
+                    (readsLocked || noSource) && not (Executor.hasIndependentReads (registryFor session) stmt)
+                | _ -> readsLocked
+            if covered then SerializableReads.record tx.Snapshot
 
         let canAllocateAutoIncrement =
             match stmt with
@@ -4491,7 +4547,7 @@ let private autocommitExecution (session: Session) dbName statement =
                             (Storage.mayChangeSecondaryUniqueKey target changesKey)
                             && (hasTriggers.Value || Executor.updateCallsCustomFunction registry update
                                 || Storage.hasQualifiedUpdateReferences store database
-                                || (update.Ignore && not (Storage.canBatchIgnoredUpdates store database target.OriginalName)))
+                                || (update.Ignore && Storage.hasReferencingForeignKeys store database target.OriginalName))
                         if needsPrivateRebase then TrackStatement else RunDirectly
                     | _ -> RunDirectly
                 | Some(database, table) ->
@@ -4881,7 +4937,7 @@ let private executeTemporaryStatement (action: TemporaryAction option) dbName (s
                         working <- bindCurrentMutationTarget working transaction database table
                     | _ -> ()
                     match plan with
-                    | Some statement -> working <- prepareTransactionWrite (Some working.TemporaryCatalog) statement working
+                    | Some statement -> working <- prepareTransactionWrite (Some working.TemporaryCatalog) statement working |> fst
                     | None -> ()
                     executeWithTemporaryCatalog action working stmt
             working <- executed

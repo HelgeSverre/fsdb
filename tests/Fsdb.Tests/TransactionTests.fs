@@ -311,6 +311,20 @@ let private outerViewWaits =
             [ [ Some(string expected) ] ] "the update observes the committed value after a wait"
 
     testList "outer view waits" [
+        testCase "serializable writes to disjoint keys commit in either order across the view" <| fun _ ->
+            let view = updatePair "x" "v.tenant=1 AND v.id=10"
+            let other = "UPDATE b SET y=y+7 WHERE pk=12"
+            for first, second in [ other, view; view, other ] do
+                let store, waited, result =
+                    runContended (uniquePartner primaryDriver primarySteps) "SERIALIZABLE"
+                        (first, 1UL) "COMMIT" second
+                Expect.isFalse waited second
+                Expect.equal result (Affected 1UL) second
+                Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE tenant=1 AND id=10")
+                    [ [ Some "111" ] ] "the joined update uses partner 11"
+                Expect.equal (TestSupport.Sql.rows store "SELECT y FROM b WHERE pk=12")
+                    [ [ Some "207" ] ] "the update to partner 12 survives both commits"
+
         testCase "a pending insert at the partner's unique secondary key supplies the joined value" <| fun _ ->
             let sql = updatePair "x" "v.tenant=3 AND v.id=10"
             let store, waited, result =
@@ -1328,6 +1342,45 @@ let tests =
               match handle session "SELECT id FROM tx_ru_unseeded_savepoint" |> snd with
               | ResultSet(_, []) -> ()
               | result -> failtestf "expected the post-savepoint write to be absent, got %A" result
+
+          testCase "SERIALIZABLE retains covered reads across writes and a savepoint" <| fun _ ->
+              let fixture =
+                  [ "CREATE TABLE items(id INT PRIMARY KEY,k INT NOT NULL,x INT,UNIQUE KEY by_k(k))"
+                    "INSERT INTO items VALUES(1,101,10),(2,102,20),(3,103,30),(4,104,40)" ]
+              let run = TestSupport.Sql.runOk
+              for read in
+                  [ "SELECT x FROM items WHERE id=1"
+                    "SELECT x FROM items WHERE id=8"
+                    "SELECT x FROM items WHERE id BETWEEN 1 AND 2 ORDER BY id" ] do
+                  let initial = TestSupport.Sql.sessionWith fixture
+                  let owner =
+                      [ "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"; "BEGIN"; read
+                        "UPDATE items SET x=x+2 WHERE k=102"; "SAVEPOINT s"
+                        "DELETE FROM items WHERE id=1"; "ROLLBACK TO s"
+                        "INSERT INTO items VALUES(5,105,50)" ]
+                      |> List.fold run initial
+                  let other = run (create 2 initial.Store) "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+                  let _, write = handle other "UPDATE items SET x=x+7 WHERE id=4"
+                  Expect.equal write (Affected 1UL) "key 4 remains writable"
+                  Expect.equal (handle owner "COMMIT" |> snd) (Affected 0UL) read
+                  Expect.equal (TestSupport.Sql.rows initial.Store "SELECT x FROM items ORDER BY id")
+                      [ for x in [ "10"; "22"; "30"; "47"; "50" ] -> [ Some x ] ] read
+
+          testCase "SERIALIZABLE keeps validation for a subquery between protected writes" <| fun _ ->
+              let query = "SET @n=(SELECT COUNT(*) FROM other)"
+              for before, after in [ [], [ query ]; [ query ], [] ] do
+                  let owner =
+                      TestSupport.Sql.sessionWith
+                          ([ "CREATE TABLE items(id INT PRIMARY KEY,x INT)"
+                             "CREATE TABLE other(id INT PRIMARY KEY)"
+                             "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE"; "BEGIN" ]
+                           @ before @ [ "INSERT INTO items VALUES(1,10)" ] @ after
+                           @ [ "UPDATE items SET x=x+1 WHERE id=1" ])
+                  let writer = TestSupport.Sql.runOk (create 2 owner.Store) "SET SESSION innodb_lock_wait_timeout=1"
+                  let _, insert = handle writer "INSERT INTO other VALUES(2)"
+                  match insert, handle owner "COMMIT" |> snd with
+                  | Affected 1UL, Err(1205, _) | Err(1205, _), Affected 0UL -> ()
+                  | result -> failtestf "the subquery must remain protected, got %A" result
 
           testCase "SERIALIZABLE rejects write skew after a concurrent commit"
           <| fun _ ->

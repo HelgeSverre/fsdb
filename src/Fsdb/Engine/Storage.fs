@@ -6602,6 +6602,25 @@ let internal rowsAtClaimedUniqueKeys store database tableName keys =
         |> Option.map (fun table -> keys |> List.choose (rowAtClaimedUniqueKey table))
         |> Option.defaultValue []
 
+/// A successful search protects the row. A miss needs a retained gap in
+/// this table's lock namespace after the temporary search claim is released.
+let internal holdsPointRead (store: Store) (database: string) tableName key =
+    let database, name = database.ToLowerInvariant(), normalizeTableName tableName
+    match store.TransactionLocks, tableAt store database name with
+    | Some context, Some table ->
+        match rowAtClaimedUniqueKey table key with
+        | Some id ->
+            lock context.LockClaims (fun () ->
+                context.LockClaims.Contains(ExclusiveRowLock(database, name, id))
+                || context.LockClaims.Contains(SharedRowLock(database, name, id)))
+        | None ->
+            let cache = keyLockCache store (lockNamespaceKey database name)
+            lock context.HeldStripes (fun () ->
+                context.HeldStripes |> Seq.exists (fun stripe ->
+                    obj.ReferenceEquals(stripe.SyncRoot, cache.SyncRoot)
+                    && stripe.Gap |> Option.exists (fun (identity, _) -> identity = key || identity = writeGapPrefix + key)))
+    | _ -> false
+
 /// A point probe can release a new key claim when the refreshed view has no
 /// matching row. Keep claims already held by earlier statements.
 let internal prepareUniqueProbeRelease (snapshot: Store) (database: string) tableName key =
@@ -9454,7 +9473,7 @@ let internal tryLockOrderedSecondaryRead
 let internal lockJoinedSecondaryPrefix timeout store live refresh strength database name protectGaps (index: SecondaryLockIndex) prefix =
     tryLockOrderedSecondaryRead timeout store live refresh database name index.IndexName index.KeyTerms
         prefix None None strength WaitForLocks (not protectGaps) 0 None
-    |> ignore
+    |> Option.isSome
 
 let private tryOrderedIndexPrefixRangeSliceInTableWith
     (allowed: string -> bool)
@@ -15455,9 +15474,8 @@ let internal upsertRowsDynamically store dbName tableName columns rows prepare r
 let internal hasQualifiedUpdateReferences (store: Store) (database: string) =
     catalogHasQualifiedForeignKeysAffecting store.Catalog (Set.singleton (database.ToLowerInvariant()))
 
-let internal canBatchIgnoredUpdates (store: Store) database table =
-    // Referential actions retain per-row publication so later rows see preceding cascades.
-    referencingForeignKeys store.Catalog (tableAddress database table) |> List.isEmpty
+let internal hasReferencingForeignKeys (store: Store) database table =
+    referencingForeignKeys store.Catalog (tableAddress database table) |> List.isEmpty |> not
 
 // Constraint rejection precedes any change to the private builder or indexes.
 // Candidate IDs are refreshed under publication locks; fatal failures discard the builder.

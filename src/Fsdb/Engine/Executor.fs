@@ -1699,10 +1699,12 @@ let private scalarExecutionStore = System.Threading.AsyncLocal<Store option>()
 
 let internal currentScalarExecutionStore () = scalarExecutionStore.Value
 
+let private callsCustomFunction registry = function
+    | FuncCall(name, _) -> not (Functions.isUnmodifiedBuiltinScalar name registry)
+    | _ -> false
+
 let internal updateCallsCustomFunction registry statement =
-    Expression.statementExists (function
-        | FuncCall(name, _) -> not (Functions.isUnmodifiedBuiltinScalar name registry)
-        | _ -> false) (Update statement)
+    Expression.statementExists (callsCustomFunction registry) (Update statement)
 
 let private scalarExecutionAccount = System.Threading.AsyncLocal<Auth.Account option>()
 
@@ -36267,7 +36269,8 @@ let rec private executeAsWithViewSources
 
     let canBatchIgnoredUpdate runStore db table callsCustomFunction beforeTriggers afterTriggers =
         not callsCustomFunction && List.isEmpty beforeTriggers && List.isEmpty afterTriggers
-        && Storage.canBatchIgnoredUpdates runStore db table
+        // Later rows must see preceding cascades.
+        && not (Storage.hasReferencingForeignKeys runStore db table)
 
     let prepareUpdateAssignment ignoreErrors store beforeTriggers =
         if ignoreErrors then Storage.coerceIgnoredUpdateAssignment (temporalCoercionMode store) (not (List.isEmpty beforeTriggers))
@@ -43484,6 +43487,89 @@ let internal transactionWriteReadClaims
                       Some { Retained = rows _.Retained; Offset = rows _.Offset } })
         |> List.sortBy (fun (database, table, _) -> database.ToLowerInvariant(), table.ToLowerInvariant())
     | _ -> []
+
+// A subquery or stored function can read beyond the rows claimed by the mutation.
+let internal independentRead registry = function
+    | Exists _ | Subquery _ | InSubquery _ | QuantifiedComparison _ | MatchAgainst _ -> true
+    | expression -> callsCustomFunction registry expression
+
+let internal hasIndependentReads registry statement =
+    Expression.statementExists (independentRead registry) statement
+
+type internal MutationReadLocks =
+    { ScannedTable: bool
+      PointSearches: (string * string * string) list
+      Targets: (string * string * WriteLockTargets) list
+      JoinedReads: unit -> (string * string * WriteReadDependencies) list option }
+
+let private localWriteTable store database name events =
+    let plainColumn (column: ColumnDef) =
+        match column.Generated, column.Default with
+        | Some _, _ | _, Some(DExpression _) -> false
+        | _ -> true
+    match Storage.tableSnapshot store database name with
+    | Error _ -> false
+    | Ok table ->
+        table.ForeignKeys.IsEmpty
+        && not (Storage.hasReferencingForeignKeys store database name)
+        && not (events |> List.exists (hasMutationTriggers store database name))
+        && List.forall plainColumn table.Columns
+
+let private lockedDependency store (database, name, claim: WriteReadDependencies) =
+    let point (probe: PrimaryWriteReadProbe) =
+        Storage.tableSnapshot store database name
+        |> Result.toOption
+        |> Option.bind (fun table -> Storage.tryPrimaryWriteLockTargets store table probe.Values)
+        |> Option.exists (fun held ->
+            not held.Keys.IsEmpty && List.forall (Storage.holdsPointRead store database name) held.Keys)
+    // A retained row list alone cannot rule out phantoms.
+    claim.Materialized.IsNone && claim.DrivingPoints.IsEmpty
+    && not (claim.PrimaryProbes.IsEmpty && claim.ViewScans.IsEmpty)
+    && List.forall point claim.PrimaryProbes
+
+let private lockedViewInputs store registry dbName (source: TableRef) outer locks =
+    let tableKey (database: string) name = database.ToLowerInvariant(), normalizeTableName name
+    let physical schema reference =
+        physicalFastPathTable store schema reference
+        |> Option.map (fun _ -> tableKey (Option.defaultValue schema reference.Database) reference.Table)
+
+    let database = Option.defaultValue dbName source.Database
+    match tryJoinedUpdateView store database source.Table, locks.Targets with
+    | Some view, [ db, name, _ ] when
+        view.Definition.Ctes.IsEmpty && (singleOuterViewJoin view).IsSome
+        && not (hasIndependentReads registry (Select view.Definition))
+        && localWriteTable store db name [ "UPDATE" ] ->
+        match view.Definition.From, view.Definition.Joins with
+        | Some(FromTable first), [ { Table = FromTable second } ] ->
+            let inputs = [ physical database first; physical database second; physical dbName outer ]
+            match tryAllSome inputs, locks.JoinedReads () with
+            | Some tables, Some claims when (List.distinct tables).Length = tables.Length ->
+                let locked = tableKey db name :: List.map (fun (db, name, _) -> tableKey db name) claims
+                List.forall (lockedDependency store) claims && List.forall (fun input -> List.contains input locked) tables
+            | _ -> false
+        | _ -> false
+    | _ -> false
+
+let internal writeReadsAreLocked store registry dbName statement (locks: MutationReadLocks) =
+    let pointCovered (database, table, key) = Storage.holdsPointRead store database table key
+    let points () = not locks.PointSearches.IsEmpty && List.forall pointCovered locks.PointSearches
+    let direct (source: TableRef) event =
+        (locks.ScannedTable || points ()) && localWriteTable store (Option.defaultValue dbName source.Database) source.Table [ event ]
+    let insert events =
+        match locks.Targets with
+        | [ database, table, claims ] when not claims.Keys.IsEmpty -> localWriteTable store database table events
+        | _ -> false
+
+    if hasIndependentReads registry statement then false
+    else
+        match statement with
+        | Update { Ctes = []; Joins = []; From = source } -> direct source "UPDATE"
+        | Update { Ctes = []; From = source; Joins = [ { Table = FromTable outer } ] } ->
+            points () && lockedViewInputs store registry dbName source outer locks
+        | Delete { Ctes = []; Source = SingleDeleteTable source } -> direct source "DELETE"
+        | Insert(_, _, _, [], false) -> insert [ "INSERT" ]
+        | Replace _ | ReplaceSet _ -> insert [ "INSERT"; "DELETE" ]
+        | _ -> false
 
 let transactionWriteReadTargets store registry dbName statement =
     transactionWriteReadClaims WriteReadScope.LockingPartners None store registry dbName statement
