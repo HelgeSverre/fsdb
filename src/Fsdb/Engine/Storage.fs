@@ -7072,7 +7072,7 @@ let private orderedPrefixBounds (entries: ImmutableSortedSet<SecondaryOrderEntry
 
         insertionIndex FirstEqual, insertionIndex AfterEqual
 
-let private orderedEqualityPrefixBounds (entries: ImmutableSortedSet<SecondaryOrderEntry>) prefix =
+let private orderedEqualityPrefixBounds compareText (entries: ImmutableSortedSet<SecondaryOrderEntry>) prefix =
     let rec seek position first afterLast = function
         | _ when first = afterLast -> Seq.empty
         | [] -> Seq.singleton (first, afterLast)
@@ -7088,9 +7088,9 @@ let private orderedEqualityPrefixBounds (entries: ImmutableSortedSet<SecondaryOr
 
             match value with
             | VString text ->
-                let collation = Collation.findOrDefault collationName
+                let compareString = compareText collationName
                 let compare = function
-                    | VString key -> collation.ComparePrimary key text
+                    | VString key -> compareString key text
                     | key -> compareIndexedValues collationName key value
                 let lower = find compare FirstEqual first afterLast
                 let upper = find compare AfterEqual lower afterLast
@@ -7179,9 +7179,9 @@ let private canonicalGapPart collation = function
     | value -> value
 
 let private canonicalRangeKey (entry: SecondaryOrderEntry) =
-    match List.last entry.Values with
-    | VString _ -> List.map2 canonicalGapPart entry.CollationNames entry.Values
-    | _ -> entry.Values
+    if entry.Values |> List.exists (function VString _ | VEncodedString _ -> true | _ -> false) then
+        List.map2 canonicalGapPart entry.CollationNames entry.Values
+    else entry.Values
 
 let private primaryRangePrefixBounds (entries: ImmutableSortedSet<SecondaryOrderEntry>) prefix =
     match List.tryLast prefix with
@@ -7197,7 +7197,7 @@ let private primaryRangePrefixBounds (entries: ImmutableSortedSet<SecondaryOrder
 /// Physical order may break a collation tie by spelling before considering
 /// the suffix. Search each spelling run separately and combine its best key
 /// in index order, including when the neighbor has a different prefix.
-let private textPrimaryGapNeighbor lower compare (pivot: Value list) (entries: ImmutableSortedSet<SecondaryOrderEntry>) =
+let private textPrimaryGapNeighbor lower inclusive compare (pivot: Value list) (entries: ImmutableSortedSet<SecondaryOrderEntry>) =
     if entries.IsEmpty then None
     else
         let pivot = List.toArray pivot
@@ -7210,11 +7210,12 @@ let private textPrimaryGapNeighbor lower compare (pivot: Value list) (entries: I
             let order = compare candidate current
             if lower then order > 0 else order < 0
         let rec seek bounded position first afterLast =
-            if first = afterLast then None
-            elif position = pivot.Length then
-                if bounded then None
-                else Some(List.map2 canonicalGapPart entries.[first].CollationNames entries.[first].Values)
+            if first = afterLast || (bounded && position = pivot.Length && not inclusive) then None
+            elif position = directions.Length then Some(canonicalRangeKey entries.[first])
             else
+                // A prefix boundary includes or excludes every spelling and
+                // suffix together. An included prefix needs its extreme suffix.
+                let bounded = bounded && position < pivot.Length
                 let direction = if directions.[position] = Desc then -1 else 1
                 let pivotPart = if bounded then pivot.[position] else partAt position (extreme first afterLast)
                 let compareAt offset =
@@ -7289,7 +7290,7 @@ let private supportsNonTextPrimaryRange = function
 let private supportsPrimaryRangeSuffix columnType =
     supportsNonTextPrimaryRange columnType || isTextPrimaryKeyType columnType
 
-let private supportsPrimaryPointGap columnType =
+let private supportsPrimaryGap columnType =
     supportsPrimaryRangeSuffix columnType || columnType = TDate
 
 // Physical text ties can break by spelling before the suffix. A text
@@ -7334,7 +7335,7 @@ let internal tryLockingPrimaryPoint store (table: Table) values =
     uniqueKeyGroups table
     |> List.tryFind (fun group ->
         group.Name = "PRIMARY" && indexesWholeColumns group && sameLength values group.Indices
-        && List.forall (fun index -> supportsPrimaryPointGap table.Columns.[index].Type) group.Indices)
+        && List.forall (fun index -> supportsPrimaryGap table.Columns.[index].Type) group.Indices)
     |> Option.bind (fun group ->
         let values = normalizePrimaryBounds table group.Indices values
         exactPrimaryValues store table group.Indices values
@@ -7393,10 +7394,7 @@ let private acquirePrimaryGap timeout (live: Store) (snapshot: Store) (database:
         let tableKey = normalizeTableName tableName
         let database = database.ToLowerInvariant()
         let supportsKeyTypes indices =
-            let types = indices |> List.map (fun column -> observed.Columns.[column].Type)
-            match read with
-            | PrimaryPoint _ -> List.forall supportsPrimaryPointGap types
-            | PrimaryRange _ -> supportsPrimaryRangeKeyTypes types
+            indices |> List.forall (fun index -> supportsPrimaryGap observed.Columns.[index].Type)
         uniqueKeyGroups observed
         |> List.tryFind (fun group ->
             group.Name = "PRIMARY" && indexesWholeColumns group
@@ -7493,11 +7491,9 @@ let private acquirePrimaryGap timeout (live: Store) (snapshot: Store) (database:
             let neighbor lower inclusive pivot (table: Table) =
                 table.SecondaryOrder |> Map.tryFind "PRIMARY"
                 |> Option.bind (fun entries ->
-                    match read with
-                    | PrimaryPoint _ when hasText -> textPrimaryGapNeighbor lower compare pivot entries
-                    | _ ->
-                        let seek = if hasText then primaryRangePrefixBounds else orderedPrefixBounds
-                        let first, after = seek entries pivot
+                    if hasText then textPrimaryGapNeighbor lower inclusive compare pivot entries
+                    else
+                        let first, after = orderedPrefixBounds entries pivot
                         let index =
                             match lower, inclusive with
                             | true, true -> after - 1
@@ -7505,7 +7501,6 @@ let private acquirePrimaryGap timeout (live: Store) (snapshot: Store) (database:
                             | false, true -> first
                             | false, false -> after
                         if index < 0 || index >= entries.Count then None
-                        elif hasText then Some(canonicalRangeKey entries.[index])
                         else Some entries.[index].Values)
 
             let nearest lower (pivot, inclusive) table =
@@ -7530,9 +7525,8 @@ let private acquirePrimaryGap timeout (live: Store) (snapshot: Store) (database:
                 table.SecondaryOrder |> Map.tryFind "PRIMARY"
                 |> Option.bind (fun entries ->
                     if entries.IsEmpty then None
-                    else
-                        let entry = entries.[entries.Count - 1]
-                        Some(if hasText then canonicalRangeKey entry else entry.Values))
+                    elif hasText then textPrimaryGapNeighbor true true compare [] entries
+                    else Some entries.[entries.Count - 1].Values)
 
             let lastBoundary table =
                 seq {
@@ -7729,15 +7723,37 @@ let private prefixEdges = function
         let edge = Some(prefix, true)
         edge, edge
 
-// The ordered index contains canonical comparison keys. A dependent lookup
-// needs the original values from the row, in primary-key order.
+// A text prefix may span spelling runs whose suffixes interleave in SQL
+// order. The lock cursor and the dependent lookups must visit the same keys.
+let private joinedPrefixRows (entries: ImmutableSortedSet<SecondaryOrderEntry>) prefix =
+    let rows (first, after) =
+        List.init (after - first) (fun offset ->
+            let entry = entries.[first + offset]
+            entry.RowId, canonicalRangeKey entry)
+    let rec needsMerge = function
+        | (VString _ | VEncodedString _) :: _ :: _ -> true
+        | _ :: rest -> needsMerge rest
+        | [] -> false
+    if entries.IsEmpty then []
+    elif not (needsMerge entries.[0].Values) then
+        primaryRangePrefixBounds entries prefix |> rows
+    else
+        let compareText name =
+            let collation = Collation.findOrDefault name
+            fun key bound -> StringComparer.Ordinal.Compare(collation.KeyOf key, bound)
+        let compare = compareGapKeys entries.[0].Directions
+        orderedEqualityPrefixBounds compareText entries prefix
+        |> Seq.collect rows
+        |> Seq.sortWith (fun (_, a) (_, b) -> compare a b)
+        |> Seq.toList
+
+// Dependent lookups need original values, not collation weights.
 let internal tryPrimaryPrefixKeys store (table: Table) prefix =
     match Map.tryFind "PRIMARY" table.SecondaryOrder, tryPrimaryPrefix store table prefix with
     | Some entries, Some(indices, canonical) ->
-        let lower, upper = prefixEdges canonical
-        let start, finish = primaryRangeBounds entries lower upper
-        List.init (finish - start) (fun offset ->
-            table.RowsArray.TryFind entries.[start + offset].RowId
+        joinedPrefixRows entries canonical
+        |> List.map (fun (rowId, _) ->
+            table.RowsArray.TryFind rowId
             |> Option.map (fun row -> indices |> List.map (fun index -> row[index])))
         |> tryAllSome
         |> Option.map (fun keys -> canonical, keys)
@@ -7843,9 +7859,13 @@ let private lockPrimaryRange timeout (live: Store) (refresh: unit -> Store) stre
             acquireTransactionReadTargets budget snapshot database tableName strength wait rowIds |> ignore
     let rows snapshot =
         primaryReadTable plan snapshot
-        // A ref lookup stops at the prefix boundary without visiting the
-        // next record, even under READ COMMITTED.
-        |> Option.map (fun table -> primaryRangeRows table lower upper plan.ReadRangeLimit (not plan.ReadGaps && gapScope <> JoinPrefixGap))
+        |> Option.map (fun table ->
+            // A ref lookup stops without visiting the next record even at READ COMMITTED.
+            if gapScope = JoinPrefixGap then
+                let prefix = lower |> Option.map fst |> Option.defaultValue []
+                let rows = table.SecondaryOrder |> Map.tryFind "PRIMARY" |> Option.map (fun entries -> joinedPrefixRows entries prefix)
+                { Rows = Option.defaultValue [] rows; Stop = None; EndRecord = None }
+            else primaryRangeRows table lower upper plan.ReadRangeLimit (not plan.ReadGaps))
 
     let narrowScanGap snapshot savedGaps gap =
         let provisional = transactionGapLocks snapshot
@@ -8864,7 +8884,8 @@ let private tryOrderedIndexSliceWithPrefix allowed store table terms prefixValue
         table, slice (orderedPrefixBounds entries prefix), traversal)
 
 let private orderedEqualityPrefixSlices entries prefix slice =
-    orderedEqualityPrefixBounds entries prefix
+    let compareText name = (Collation.findOrDefault name).ComparePrimary
+    orderedEqualityPrefixBounds compareText entries prefix
     |> Seq.map slice
     |> Seq.filter (fun run -> run.First < run.AfterLast)
     |> Seq.toList

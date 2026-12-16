@@ -251,17 +251,26 @@ let private outerViewWaits =
     let race definition isolation hold =
         runContended (TestSupport.Sql.joinedKeyFixture definition) isolation (hold, 1UL) "COMMIT"
 
+    let pairFixture tenantType partnerKey definition inserts =
+        [ $"CREATE TABLE a(tenant {tenantType},id INT,x INT,PRIMARY KEY(tenant,id))"
+          $"CREATE TABLE b(tenant {tenantType},id INT,y INT,PRIMARY KEY({partnerKey}))"
+          $"CREATE TABLE steps(tenant {tenantType},id INT,delta INT,PRIMARY KEY(tenant,id))"
+          yield! inserts
+          $"CREATE VIEW pairs AS {definition}" ]
+        |> TestSupport.Sql.sessionWith
+        |> _.Store
+
     let compositeWith tenantType definition =
-        let session =
-            TestSupport.Sql.sessionWith
-                [ $"CREATE TABLE a(tenant {tenantType},id INT,x INT,PRIMARY KEY(tenant,id))"
-                  $"CREATE TABLE b(tenant {tenantType},id INT,y INT,PRIMARY KEY(id,tenant))"
-                  $"CREATE TABLE steps(tenant {tenantType},id INT,delta INT,PRIMARY KEY(tenant,id))"
-                  "INSERT INTO a VALUES (1,10,10),(1,20,20),(2,10,30),(2,20,40),(3,10,50)"
-                  "INSERT INTO b VALUES (1,10,100),(1,20,200),(2,10,300),(2,20,400),(4,10,600)"
-                  "INSERT INTO steps VALUES (1,10,1),(1,20,2),(2,10,3),(2,20,4),(3,10,5),(4,10,6)"
-                  $"CREATE VIEW pairs AS {definition}" ]
-        session.Store
+        pairFixture tenantType "id,tenant" definition
+            [ "INSERT INTO a VALUES (1,10,10),(1,20,20),(2,10,30),(2,20,40),(3,10,50)"
+              "INSERT INTO b VALUES (1,10,100),(1,20,200),(2,10,300),(2,20,400),(4,10,600)"
+              "INSERT INTO steps VALUES (1,10,1),(1,20,2),(2,10,3),(2,20,4),(3,10,5),(4,10,6)" ]
+
+    let textPairs partnerKey definition =
+        pairFixture "VARCHAR(12) COLLATE utf8mb4_0900_ai_ci" partnerKey definition
+            [ "INSERT INTO a VALUES ('Café',10,10),('cafe',20,20),('delta',10,30),('delta',20,40),('echo',10,50)"
+              "INSERT INTO b VALUES ('Café',10,100),('cafe',20,200),('delta',10,300),('delta',20,400),('foxtrot',10,600)"
+              "INSERT INTO steps VALUES ('Café',10,1),('cafe',20,2),('delta',10,3),('delta',20,4),('echo',10,5),('foxtrot',10,6)" ]
 
     let composite = compositeWith "INT"
 
@@ -313,6 +322,53 @@ let private outerViewWaits =
                         let _, waited, result = runContended store "REPEATABLE READ" (hold, 1UL) "COMMIT" sql
                         Expect.equal waited expected $"{kind}, {hold}, {sql}"
                         Expect.equal result (Affected 1UL) sql
+
+        testCase "a text prefix follows every equivalent tenant spelling and refreshes its joined rows" <| fun _ ->
+            let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"
+            let sql = updatePair "x" "v.tenant='CAFE'"
+            for isolation in [ "REPEATABLE READ"; "READ COMMITTED" ] do
+                for hold, wait, second in
+                    [ "UPDATE steps SET delta=delta+7 WHERE tenant='Café' AND id=20", true, "229"
+                      "UPDATE b SET y=y+7 WHERE tenant='Café' AND id=20", true, "229"
+                      "UPDATE a SET x=x+7 WHERE tenant='delta' AND id=10", false, "222"
+                      "UPDATE b SET y=y+7 WHERE tenant='delta' AND id=10", false, "222" ] do
+                    let store = textPairs "id,tenant" definition
+                    let _, waited, result = runContended store isolation (hold, 1UL) "COMMIT" sql
+                    Expect.equal waited wait $"{isolation}, {hold}"
+                    Expect.equal result (Affected 2UL) sql
+                    Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE tenant='CAFE' ORDER BY id")
+                        [ [ Some "111" ]; [ Some second ] ] hold
+
+        testCase "a text prefix waits for incoming rows and protects the gap up to the next tenant" <| fun _ ->
+            let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"
+            let fixture () = textPairs "id,tenant" definition
+            for isolation, wait, count, expected in
+                [ "REPEATABLE READ", true, 1UL, "652"
+                  "READ COMMITTED", false, 0UL, "46" ] do
+                let incoming = "INSERT INTO a VALUES ('foxtrot',10,46)"
+                let sql = updatePair "x" "v.tenant='foxtrot'"
+                let store, waited, changed = runContended (fixture ()) isolation (incoming, 1UL) "COMMIT" sql
+                Expect.equal waited wait isolation
+                Expect.equal changed (Affected count) sql
+                Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE tenant='foxtrot'") [ [ Some expected ] ] sql
+
+                let hold = updatePair "x" "v.tenant='CAFE'"
+                for key, blocked in [ "'CAFE',15", wait; "'delta',5", wait; "'delta',15", false ] do
+                    let insert = $"INSERT INTO a VALUES({key},123)"
+                    let _, waited, changed = runContended (fixture ()) isolation (hold, 2UL) "COMMIT" insert
+                    Expect.equal waited blocked $"{isolation}, {insert}"
+                    Expect.equal changed (Affected 1UL) insert
+
+        testCase "binary and unsigned prefixes use both parts for each dependent lookup" <| fun _ ->
+            let definition = "SELECT a.tenant,a.id,x,y FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"
+            for kind, key in [ "VARBINARY(6)", "X'31'"; "INT UNSIGNED", "1" ] do
+                let hold = $"UPDATE steps SET delta=delta+7 WHERE tenant={key} AND id=20"
+                let sql = updatePair "x" $"s.tenant={key}"
+                let store, waited, changed = runContended (compositeWith kind definition) "REPEATABLE READ" (hold, 1UL) "COMMIT" sql
+                Expect.isTrue waited kind
+                Expect.equal changed (Affected 2UL) sql
+                Expect.equal (TestSupport.Sql.rows store $"SELECT x FROM a WHERE tenant={key} ORDER BY id")
+                    [ [ Some "111" ]; [ Some "229" ] ] sql
 
         testCase "partial view keys probe both joined tables for each matching driver" <| fun _ ->
             let definition = "SELECT a.tenant,a.id,x,y,b.tenant AS bt FROM a LEFT JOIN b ON b.id=a.id AND a.tenant=b.tenant"

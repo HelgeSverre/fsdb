@@ -41024,8 +41024,7 @@ let private viewKeyEdges (join: Join) (left: ViewPrimary) (right: ViewPrimary) c
             if joined a b && compatibleEqualityColumns first second then yield a, b ]
 
 let private tryViewKeyScan store (key: ViewPrimary) parts matches =
-    let supported = key.Parts |> List.forall (fun (_, column) -> Storage.isIntegerKeyType column.Type)
-    if not key.Projection.Steps.IsEmpty || not supported then None
+    if not key.Projection.Steps.IsEmpty then None
     else
         let prefix = parts |> List.takeWhile Option.isSome |> List.choose id
         Storage.tryPrimaryPrefixKeys store key.Projection.PhysicalTable prefix
@@ -41047,9 +41046,10 @@ let private tryViewDriver store (view: UpdatableView) (left: ViewPrimary) mandat
     match tryAllSome parts with
     | Some values -> Some(left.Probe [ values ] None)
     | None when view.Predicate.IsNone && parts |> List.exists Option.isSome ->
+        let filters = List.map2 (fun (_, (column: ColumnDef)) bound -> column.Collation, bound) left.Parts parts
         let matches row =
-            List.forall2 (fun expected value ->
-                expected |> Option.forall (fun bound -> Storage.comparePrimaryRangeValues None bound value = 0)) parts row
+            List.forall2 (fun (collation, expected) value ->
+                expected |> Option.forall (fun bound -> Storage.comparePrimaryRangeValues collation bound value = 0)) filters row
         tryViewKeyScan store left parts matches
     | _ -> None
 
