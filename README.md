@@ -374,7 +374,9 @@ depends on the selected isolation level:
   view;
 - serializable acquires shared locks for ordinary table reads in an open
   transaction. Supported [aggregates and scalar subqueries](torture/findings/2026-12-16-serializable-reads.md)
-  lock their inputs. The covered index paths also protect insertion gaps.
+  lock their inputs. A [covering secondary scan](torture/findings/2026-12-17-covering-scans.md)
+  can block new entries while allowing a primary-key update to a column
+  outside the index.
 
 Writes remain private until commit at every isolation level. Within each
 affected database, commit performs a row-level three-way merge so disjoint

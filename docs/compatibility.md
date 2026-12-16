@@ -84,6 +84,12 @@ typed line, polygon, multi-geometry, and collection property accessors, and
 typed constructors plus geographic input/output axis-order options across text
 and binary forms.
 
+For simple full scans, `EXPLAIN` can show `type=index` and `Using index`
+with a selected key and no `possible_keys`. The key supplies the requested
+values even though no predicate narrows the search. The tabular format
+returns numeric `id`, `rows` and `filtered` fields. Estimates and some
+correlated plans can still differ from MySQL.
+
 Planner regressions pair each accelerated predicate with a scan-only twin and
 check the selected access through `EXPLAIN`. Literal values and the supported
 row-independent numeric expressions are exercised across equality, `IN`,
@@ -220,10 +226,18 @@ savepoint. The covered `NOWAIT` and `SKIP LOCKED` paths account for
 pending inserts. READ COMMITTED generally leaves unrelated insertions free.
 An unrelated secondary index can coexist with a primary cursor when the
 secondary cannot cover the projection or supply a bound. Selected ordered
-secondary seeks also wait or skip in cursor order. Covering secondary scans,
-some range boundaries, and composite access paths still differ. See
+secondary seeks also wait or skip in cursor order. Some range boundaries
+and composite access paths still differ. See
 [primary locking reads](../torture/findings/2026-11-26-explicit-primary-locking-reads.md)
 and [ordered secondary locking](../torture/findings/2026-11-27-ordered-secondary-locking.md).
+
+A [covering secondary scan](../torture/findings/2026-12-17-covering-scans.md)
+can take shared locks on the index entries alone. A primary-key lookup
+can then update an unindexed column, while an update using the scanned
+index can wait even if it changes only that column. Supported full scans
+at SERIALIZABLE and REPEATABLE READ with `FOR SHARE` also protect insertions.
+`FOR UPDATE` locks the underlying primary records. A consistent snapshot
+can reject a covering index created later with error 1412.
 
 Ordinary transactions retain metadata locks on opened permanent tables.
 Conflicting DDL waits for release, and eligible locks acquired after a

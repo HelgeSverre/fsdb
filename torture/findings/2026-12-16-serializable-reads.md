@@ -112,6 +112,11 @@ across 19,207 steps after normalizing disposable database names.
 
 ## Remaining differences
 
+These results describe the original comparison at `ae91c95f`. The
+[covering scan follow-up](2026-12-17-covering-scans.md) resolves the two missed
+insertion waits and the 11 plan differences below. The grouped-read and
+trigger limitations still apply.
+
 - In two scans of `items` with a scalar projection and no filter, MySQL blocks
   `INSERT INTO items VALUES(99,199,990)`. Fsdb lets it through. The index
   controls below isolate the difference.
