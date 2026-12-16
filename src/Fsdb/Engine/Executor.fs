@@ -15,6 +15,7 @@ open Fsdb.Temporal
 open Fsdb.Sql
 open Fsdb.Engine
 open Fsdb.MutationTargets
+open Fsdb.NumericBounds
 
 /// Mirrors the wire layer's text-resultset shape (columns as names, rows as
 /// text-protocol option strings) so `QueryHandler` can hand a parsed statement
@@ -147,8 +148,7 @@ type private PhysicalRangeSelection =
     | SelectedPhysicalRange of Storage.RangeLookup
 
 type private CorrelatedRangeAccess =
-    | EstimateRange of TableRef * PhysicalRangeSelection
-    | RecheckRange of TableRef * PhysicalRangeSelection
+    | PhysicalRangeProbe of TableRef * PhysicalRangeSelection
     | NumericIntervalProbe of pushedPredicate: Expr option * reportSetup: (unit -> unit)
 
 type private CorrelatedSourceCandidate =
@@ -1001,16 +1001,6 @@ type private CorrelatedNumericWarningState =
     | Pending of target: string * texts: string list
     | Reported
 
-type private NumericStringDomain =
-    | BigIntField of unsigned: bool
-    | DecimalOperand
-    | DoubleOperand
-
-type private NumericStringBound =
-    { Comparison: Value
-      KeyWarnings: string list
-      DoubleWarnings: string list }
-
 type private HavingCountSelects =
     { Nullable: SelectStmt
       Matched: SelectStmt
@@ -1157,44 +1147,9 @@ let private recordCorrelatedNumericWarnings expression target texts =
             warnings.[expression] <- Reported
             texts |> List.iter (Diagnostics.numericConversion target)
 
-let private fieldStringDomain evaluateBound = function
-    | TBigInt unsigned -> Some(BigIntField unsigned)
-    | TFloat _ | TDouble _ -> Some DoubleOperand
-    | TTinyInt _ | TSmallInt _ | TMediumInt _ | TInt _ when evaluateBound -> Some DoubleOperand
-    | TDecimal _ when evaluateBound -> Some DecimalOperand
-    | _ -> None
-
-let private inBigIntRange unsigned key =
-    if unsigned then key >= 0m && key <= decimal System.UInt64.MaxValue
-    else key >= decimal System.Int64.MinValue && key <= decimal System.Int64.MaxValue
-
-let private roundedStringKey scale text =
-    Value.tryLeadingDecimal text
-    |> Option.map (fun value -> System.Decimal.Round(value, min scale 28, System.MidpointRounding.AwayFromZero))
-
 let private quotedList = function
     | _ :: _ :: _ as candidates -> List.forall (function LiteralValue(VString _) -> true | _ -> false) candidates
     | _ -> false
-
-/// MySQL tries to store a BIGINT constant before comparing it as DOUBLE.
-/// The integer key is usable only if it round-trips to the same DOUBLE.
-/// A truncated input can warn at both steps, in that order across an IN list.
-let private bigIntStringBound unsigned text =
-    let number, truncated = Value.coerceLeadingDouble text
-    let warning = if truncated then [ text ] else []
-    let key = roundedStringKey 0 text |> Option.filter (inBigIntRange unsigned)
-    match key with
-    | Some value when Value.toDouble (VDecimal value) = number ->
-        { Comparison = VDecimal value; KeyWarnings = warning; DoubleWarnings = [] }
-    | _ ->
-        { Comparison = VDouble number
-          KeyWarnings = if key.IsSome then warning else []
-          DoubleWarnings = warning }
-
-let private signedBigIntConstant = function
-    | VDecimal number when number > decimal System.Int64.MaxValue ->
-        VDouble(float (int64 (uint64 number)))
-    | value -> value
 
 let private correlatedStringBound domain expression text =
     match domain with
@@ -8084,53 +8039,6 @@ let private isSubstringSearchFunction (name: string) =
 let private metadataInferenceCache =
     System.Threading.AsyncLocal<Dictionary<EvalContext, Dictionary<Expr, ColumnMetadata option>>>()
 
-type private QuotedInterval =
-    { Operand: Expr
-      LowerLiteral: Expr
-      LowerText: string
-      UpperLiteral: Expr
-      UpperText: string
-      Negated: bool }
-    member range.FoldsToEquality = not range.Negated && range.LowerLiteral = range.UpperLiteral
-
-let private (|QuotedInterval|_|) expression =
-    let bounds negated operand lower upper =
-        match lower, upper with
-        | LiteralValue(VString lo), LiteralValue(VString hi) ->
-            Some { Operand = operand
-                   LowerLiteral = lower
-                   LowerText = lo
-                   UpperLiteral = upper
-                   UpperText = hi
-                   Negated = negated }
-        | _ -> None
-
-    match expression with
-    | Between(operand, lower, upper) -> bounds false operand lower upper
-    | Not(Between(operand, lower, upper)) -> bounds true operand lower upper
-    | _ -> None
-
-let private (|QuotedNumericInterval|_|) domainFor = function
-    | QuotedInterval range -> domainFor range.Operand |> Option.map (fun domain -> domain, range)
-    | _ -> None
-
-let private intervalBound domain text =
-    match domain with
-    | BigIntField unsigned ->
-        let bound = bigIntStringBound unsigned text
-        // With no numeric prefix the field conversion stores zero.
-        if bound.Comparison = VDouble 0.0 && bound.KeyWarnings.IsEmpty then
-            { Comparison = VDecimal 0m; KeyWarnings = bound.DoubleWarnings; DoubleWarnings = [] }
-        else bound
-    | DecimalOperand | DoubleOperand ->
-        let number, truncated = Value.coerceLeadingDouble text
-        { Comparison = VDouble number
-          KeyWarnings = []
-          DoubleWarnings = if truncated then [ text ] else [] }
-
-let private intervalBounds domain range =
-    intervalBound domain range.LowerText, intervalBound domain range.UpperText
-
 let private recordIntervalKeys range (lower: NumericStringBound) (upper: NumericStringBound) =
     recordCorrelatedNumericWarnings range.LowerLiteral "DOUBLE" (lower.KeyWarnings @ upper.KeyWarnings)
 
@@ -8157,66 +8065,13 @@ let private prepareNumericInterval domain (range: QuotedInterval) =
         let left, right = intervalBounds domain range
         recordIntervalKeys range left right
         let warnings = left.DoubleWarnings @ right.DoubleWarnings
-        // One unconverted string switches both comparisons to DOUBLE.
-        let contains =
-            match left.Comparison, right.Comparison with
-            | VDecimal _, VDecimal _ ->
-                fun value -> Value.compare value left.Comparison >= 0 && Value.compare value right.Comparison <= 0
-            | a, b ->
-                let low = Value.toDouble (signedBigIntConstant a)
-                let high = Value.toDouble (signedBigIntConstant b)
-                fun value ->
-                    let number = Value.toDouble value
-                    low <= number && number <= high
+        let contains = intervalContains left right
 
         IntervalTest(range.Operand, function
             | VNull -> VNull
             | value ->
                 for text in warnings do Diagnostics.numericConversion "DOUBLE" text
                 boolToValue (contains value <> range.Negated))
-
-type private IntervalCut =
-    | BelowKeys
-    | StoredCut of key: Value * order: int
-    | AboveKeys
-
-// The index orders stored values. An endpoint stays inclusive only when
-// its rounded key is on the requested side of the original DOUBLE bound.
-let private intervalCut (column: ColumnDef) text =
-    let number, _ = Value.coerceLeadingDouble text
-    let scale =
-        match column.Type with TDecimal(_, scale, _) -> scale | _ -> 0
-    match roundedStringKey scale text with
-    | None when number < 0.0 -> BelowKeys
-    | None when number > 0.0 -> AboveKeys
-    | rounded ->
-        let key = Option.defaultValue 0m rounded
-        match column.Type with
-        | TBigInt unsigned when not (inBigIntRange unsigned key) ->
-            if key < 0m then BelowKeys else AboveKeys
-        | TDecimal(_, _, true) when key < 0m -> BelowKeys
-        | _ -> StoredCut(VDecimal key, Operators.compare (Value.toDouble (VDecimal key)) number)
-
-let private intervalSlices lookup negated lower upper =
-    match lower, upper with
-    // A complemented half-line outside the key space may cover the
-    // entire index. Falling back keeps every non-NULL candidate.
-    | AboveKeys, _ | _, BelowKeys -> None
-    | StoredCut(key, order), StoredCut(other, otherOrder) when not negated ->
-        lookup (Some(key, order >= 0)) (Some(other, otherOrder <= 0)) |> Option.map List.singleton
-    | StoredCut(key, order), AboveKeys when not negated ->
-        lookup (Some(key, order >= 0)) None |> Option.map List.singleton
-    | _ when negated ->
-        // The two exterior scans invert the inclusivity of each cut.
-        [ match lower with
-          | StoredCut(key, order) -> yield lookup None (Some(key, order < 0))
-          | _ -> ()
-          match upper with
-          | StoredCut(key, order) -> yield lookup (Some(key, order > 0)) None
-          | _ -> () ]
-        |> tryAllSome
-        |> Option.filter (not << List.isEmpty)
-    | _ -> None
 
 let private reportIntervalProbe (column: ColumnDef) (bound: NumericStringBound) text =
     let warnDouble () = bound.DoubleWarnings |> List.iter (Diagnostics.numericConversion "DOUBLE")
@@ -8235,10 +8090,22 @@ let private reportIntervalProbe (column: ColumnDef) (bound: NumericStringBound) 
     | TBigInt _ when not bound.KeyWarnings.IsEmpty -> warnDouble ()
     | _ -> ()
 
+let private intervalRows (table: Table) (slices: Storage.RangeLookup list) =
+    match slices with
+    | [ single ] -> single.RangeRows.Value
+    | _ ->
+        // Reversed endpoints can make the two exterior scans overlap.
+        slices |> List.map _.RangeRowIds.Value |> Set.unionMany |> Storage.rowsForRowIds table
+    |> List.map snd
+
 let private tryStoredInterval store (table: Table) allowed forced predicate (column: ColumnDef) range =
     let lookup = Storage.tryExactSecondaryRangeLookupInTableWith allowed store table column.Name
-    let low, high = intervalCut column range.LowerText, intervalCut column range.UpperText
-    intervalSlices lookup range.Negated low high
+    let low = intervalCut column.Type range.LowerText
+    let high = intervalCut column.Type range.UpperText
+    intervalSlices range.Negated low high
+    |> List.map (fun (lower, upper) -> lookup lower upper)
+    |> tryAllSome
+    |> Option.filter (not << List.isEmpty)
     |> Option.bind (fun slices ->
         let rowCount = slices |> List.sumBy _.RangeRowCount
         let useIndex =
@@ -8255,22 +8122,13 @@ let private tryStoredInterval store (table: Table) allowed forced predicate (col
         // pushes the predicate ahead of the correlated owner filter.
         if not useIndex && not hasWarnings then None
         else
-            let rows =
-                if useIndex then
-                    slices
-                    |> List.map _.RangeRowIds.Value
-                    |> Set.unionMany
-                    |> Storage.rowsForRowIds table
-                    |> List.map snd
-                else List.ofSeq table.RowsArray
             let pushed = if useIndex then Some predicate else None
             Some { SourceColumns = table.Columns
-                   SourceRows = rows
+                   SourceRows = if useIndex then intervalRows table slices else List.ofSeq table.RowsArray
                    RangeAccesses = if hasWarnings then [ NumericIntervalProbe(pushed, report) ] else [] })
 
 // The evaluator belongs to the recursive execution group below; its builtin
 // allowlist is fixed across statements and should not be rebuilt per probe.
-
 let private plannerFoldableBuiltins =
     set [ "COALESCE"; "IFNULL"; "IF"; "NULLIF"; "GREATEST"; "LEAST"; "CONCAT"
           "MOD"; "TRUNCATE"; "POW"; "POWER"; "BIT_COUNT"; "CRC32"; "PI" ]
@@ -15085,8 +14943,7 @@ and private isTruncatedDoubleRangePredicate (candidate: CorrelatedSourceCandidat
 
         (truncated lower || truncated upper)
         && (candidate.RangeAccesses |> List.exists (function
-            | EstimateRange(table, SelectedPhysicalRange lookup)
-            | RecheckRange(table, SelectedPhysicalRange lookup) ->
+            | PhysicalRangeProbe(table, SelectedPhysicalRange lookup) ->
                 let column = lookup.RangeColumns.[lookup.RangeColumnIndex]
                 match column.Type with
                 | TDouble _ ->
@@ -20077,7 +19934,7 @@ and private tryCorrelatedEqualityLookup
                         let candidate =
                             { SourceColumns = lookup.RangeColumns
                               SourceRows = []
-                              RangeAccesses = [ EstimateRange(tref, SelectedPhysicalRange lookup) ] }
+                              RangeAccesses = [ PhysicalRangeProbe(tref, SelectedPhysicalRange lookup) ] }
                         whereExpr |> Option.exists (fun predicate ->
                             conjuncts predicate |> List.exists (isTruncatedDoubleRangePredicate candidate))
                     | _ -> false)
@@ -20761,11 +20618,8 @@ and private tryProjectedPhysicalCorrelatedInRowIds store (projection: PhysicalPr
                     // A range scan probes each stored key before applying
                     // the original IN predicate in its comparison domain.
                     match physicalColumn.Type, value with
-                    | TBigInt unsigned, VString text when quoted ->
-                        roundedStringKey 0 text
-                        |> Option.map (fun key -> if inBigIntRange unsigned key then VDecimal key else VNull)
-                    | TDecimal(_, scale, _), VString text when quoted ->
-                        roundedStringKey scale text |> Option.map VDecimal
+                    | (TBigInt _ | TDecimal _), VString text when quoted ->
+                        tryQuotedIndexKey physicalColumn.Type text
                     | TDouble _, _ -> doubleBound value
                     | _ ->
                         equalityMembershipDomain store physicalColumn
@@ -22317,7 +22171,7 @@ and private tryCorrelatedSourceAccess
     let rangeAccess () =
         tryProjectedPhysicalCorrelatedRangeAccess store registry dbName source whereExpr outer
         |> Option.map (fun (table, access, (columns, rows)) ->
-            { SourceColumns = columns; SourceRows = rows; RangeAccesses = [ EstimateRange(table, access) ] })
+            { SourceColumns = columns; SourceRows = rows; RangeAccesses = [ PhysicalRangeProbe(table, access) ] })
 
     let rangePreferredToEstimatedRef tableRef =
         physicalFastPathTable store dbName tableRef
@@ -22346,8 +22200,8 @@ and private tryCorrelatedSourceAccess
                         { SourceColumns = columns
                           SourceRows = rows
                           RangeAccesses =
-                              [ EstimateRange(initialProjection.PhysicalTableRef, initialAccess)
-                                RecheckRange(table, access) ] }))))
+                              [ PhysicalRangeProbe(initialProjection.PhysicalTableRef, initialAccess)
+                                PhysicalRangeProbe(table, access) ] }))))
 
     let fewestRows candidates =
         candidates
@@ -22579,8 +22433,7 @@ and private reportCorrelatedRangeSetup predicate accesses =
     if (currentStatementMemo ()).CorrelatedRangeSetups.Add predicate then
         for access in accesses do
             match access with
-            | EstimateRange(table, SelectedPhysicalRange lookup)
-            | RecheckRange(table, SelectedPhysicalRange lookup) ->
+            | PhysicalRangeProbe(table, SelectedPhysicalRange lookup) ->
                 reportTruncatedDoubleRangeSetup table predicate (RangeAccess lookup)
             | NumericIntervalProbe(_, report) -> report ()
             | _ -> ()
