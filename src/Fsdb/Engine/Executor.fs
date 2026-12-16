@@ -40916,6 +40916,8 @@ type private ViewPrimary =
     { Projection: PhysicalProjection
       Parts: ((string * string) * ColumnDef) list }
 
+    member key.Bind values = List.map2 (fun (name, _) value -> name, value) key.Parts values
+
     member key.Probe points prefix =
         { Reference = key.Projection.PhysicalTableRef
           Table = key.Projection.PhysicalTable
@@ -40961,18 +40963,73 @@ let private viewKeyEdges (join: Join) (left: ViewPrimary) (right: ViewPrimary) c
         for b, second in right.Parts do
             if joined a b && compatibleEqualityColumns first second then yield a, b ]
 
-let private tryViewKeyScan store (key: ViewPrimary) parts =
-    let prefix = parts |> List.takeWhile Option.isSome |> List.choose id
-    let matches row =
-        List.forall2 (fun expected value ->
-            expected |> Option.forall (fun bound -> Storage.comparePrimaryRangeValues None bound value = 0)) parts row
-    if key.Projection.Steps.IsEmpty && key.Parts |> List.forall (fun (_, column) -> Storage.isIntegerKeyType column.Type) then
+let private tryViewKeyScan store (key: ViewPrimary) parts matches =
+    let supported = key.Parts |> List.forall (fun (_, column) -> Storage.isIntegerKeyType column.Type)
+    if not key.Projection.Steps.IsEmpty || not supported then None
+    else
+        let prefix = parts |> List.takeWhile Option.isSome |> List.choose id
         Storage.tryPrimaryPrefixKeys store key.Projection.PhysicalTable prefix
         |> Option.map (fun (canonical, rows) -> key.Probe (List.filter matches rows) (Some canonical))
-    else None
+
+let private uniqueViewKeyPart matches bindings =
+    bindings
+    |> List.choose (fun (name, value) -> if matches name then Some value else None)
+    |> List.distinct
+    |> List.tryExactlyOne
+
+let private tryViewDriver store (view: UpdatableView) (left: ViewPrimary) mandatory required =
+    // Only a non-NULL equality required by the outer query can bind the
+    // preserved input from its optional partner. ON alone cannot do so.
+    let part (key, _) =
+        required |> uniqueViewKeyPart (fun name -> name = key || List.contains (key, name) mandatory)
+
+    let parts = List.map part left.Parts
+    match tryAllSome parts with
+    | Some values -> Some(left.Probe [ values ] None)
+    | None when view.Predicate.IsNone && parts |> List.exists Option.isSome ->
+        let matches row =
+            List.forall2 (fun expected value ->
+                expected |> Option.forall (fun bound -> Storage.comparePrimaryRangeValues None bound value = 0)) parts row
+        tryViewKeyScan store left parts matches
+    | _ -> None
+
+let private tryViewPartner store (join: Join) (left: ViewPrimary) (right: ViewPrimary) (driver: ViewKeyProbe) =
+    let types = right.Parts |> List.map (fun (key, column) -> key, column.Type) |> Map.ofList
+    let bindAlternative terms =
+        let edges = viewKeyEdges join left right terms
+        let constants =
+            terms |> qualifiedLiteralEqualities
+            |> List.choose (fun (owner, column, expr) ->
+                let key = mutationColumnKey (owner, column)
+                match expr with
+                | LiteralValue value when acceptsLockLiteral types key expr -> Some(key, value)
+                | _ -> None)
+        fun bindings ->
+            let part (key, _) =
+                constants @ bindings
+                |> uniqueViewKeyPart (fun name -> name = key || List.contains (name, key) edges)
+            List.map part right.Parts
+
+    // Never combine key parts from different drivers or OR branches.
+    let equality = function BinOp(Eq, _, _) as term -> Some term | _ -> None
+    let alternatives = extendJoinConstraints equality [ [] ] join.On |> List.map bindAlternative
+    let keys =
+        [ for values in driver.Points do
+            let bindings = left.Bind values
+            for bind in alternatives do yield bind bindings ]
+        |> List.distinct
+
+    match keys |> List.map tryAllSome |> tryAllSome with
+    | Some points -> Some(right.Probe points None)
+    | None ->
+        match keys with
+        | [ (Some _ :: _ as parts) ] when driver.ScanPrefix.IsNone ->
+            // Residual ON conditions run after visiting the whole index prefix.
+            tryViewKeyScan store right parts (fun _ -> true)
+        | _ -> None
 
 let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifier (bounds: Lazy<Map<string * string, Value>>) =
-    let resolve (join: Join) (left: ViewPrimary) (right: ViewPrimary) =
+    let resolve join (left: ViewPrimary) right =
         let exposed =
             view.Expressions
             |> Map.toList
@@ -40983,76 +41040,20 @@ let private tryOuterViewKeys store registry dbName (view: UpdatableView) qualifi
             exposed |> List.choose (fun (name, key) ->
                 Map.tryFind (mutationColumnKey (qualifier, name)) bounds.Value
                 |> Option.map (fun value -> key, value))
+        let predicates values =
+            let bindings = left.Bind values
+            exposed |> List.choose (fun (name, key) ->
+                List.tryFind (fst >> (=) key) bindings
+                |> Option.map (fun (_, value) -> BinOp(Eq, QualifiedCol(qualifier, name), Lit value)))
 
-        // Only a non-NULL equality required by the outer query can bind the
-        // preserved input from its optional partner. ON alone cannot do so.
         let mandatory = viewKeyEdges join left right (conjuncts join.On)
-        let driverPart (key, _) =
-            required
-            |> List.choose (fun (name, value) ->
-                if name = key || List.contains (key, name) mandatory then Some value else None)
-            |> List.distinct
-            |> List.tryExactlyOne
-
-        let driverParts = List.map driverPart left.Parts
-        let driver =
-            match tryAllSome driverParts with
-            | Some values -> Some(left.Probe [ values ] None)
-            | None when view.Predicate.IsNone && driverParts |> List.exists Option.isSome ->
-                tryViewKeyScan store left driverParts
-            | _ -> None
-
-        let partnerKeys (driver: ViewKeyProbe) =
-            let types = right.Parts |> Map.ofList |> Map.map (fun _ column -> column.Type)
-            let alternatives =
-                extendJoinConstraints (function BinOp(Eq, _, _) as term -> Some term | _ -> None) [ [] ] join.On
-                |> List.map (fun terms ->
-                    let edges = viewKeyEdges join left right terms
-                    let constants =
-                        terms |> qualifiedLiteralEqualities
-                        |> List.choose (fun (owner, column, expr) ->
-                            let key = mutationColumnKey (owner, column)
-                            match expr with
-                            | LiteralValue value when acceptsLockLiteral types key expr -> Some(key, value)
-                            | _ -> None)
-                    edges, constants)
-
-            // Never combine key parts from different drivers or OR branches.
-            let keys =
-                [ for values in driver.Points do
-                    let bindings = List.zip (List.map fst left.Parts) values
-                    for edges, constants in alternatives do
-                        let part (key, _) =
-                            bindings
-                            |> List.choose (fun (name, value) ->
-                                if List.contains (name, key) edges then Some value else None)
-                            |> List.append (constants |> List.choose (fun (name, value) -> if name = key then Some value else None))
-                            |> List.distinct
-                            |> List.tryExactlyOne
-                        yield List.map part right.Parts ]
-                |> List.distinct
-
-            match keys |> List.map tryAllSome |> tryAllSome with
-            | Some points -> Some(right.Probe points None)
-            | None ->
-                match keys with
-                | [ (Some _ :: _ as parts) ] when driver.ScanPrefix.IsNone ->
-                    // A residual ON condition can reject a row after the index
-                    // lookup. The lookup visits the whole contiguous prefix.
-                    let prefix = parts |> List.takeWhile Option.isSome
-                    tryViewKeyScan store right (prefix @ List.replicate (parts.Length - prefix.Length) None)
-                | _ -> None
-
-        let predicates (driver: ViewKeyProbe) =
-            driver.Points |> List.map (fun values ->
-                let bindings = List.zip (List.map fst left.Parts) values
-                exposed |> List.choose (fun (name, key) ->
-                    List.tryFind (fst >> (=) key) bindings
-                    |> Option.map (fun (_, value) -> BinOp(Eq, QualifiedCol(qualifier, name), Lit value))))
-
-        driver |> Option.bind (fun probe ->
-            partnerKeys probe |> Option.map (fun partner ->
-                { Driver = probe; Partner = partner; DriverPredicates = lazy (predicates probe) }))
+        tryViewDriver store view left mandatory required
+        |> Option.bind (fun driver ->
+            tryViewPartner store join left right driver
+            |> Option.map (fun partner ->
+                { Driver = driver
+                  Partner = partner
+                  DriverPredicates = lazy (List.map predicates driver.Points) }))
 
     match singleOuterViewJoin view with
     | Some(driver, partner, join) when not bounds.Value.IsEmpty ->

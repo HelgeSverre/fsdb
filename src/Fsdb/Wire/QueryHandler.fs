@@ -3053,21 +3053,26 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
             else refreshCommitted transaction
 
         let protectGaps = transaction.Isolation = RepeatableRead || transaction.Isolation = Serializable
+        let scanWithRefresh initial scan =
+            let mutable current = initial
+            let refreshScan () =
+                current <- refreshCommitted current
+                current.Snapshot
+            scan refreshScan
+            current
+
         let scanned, transaction =
             if canRefresh then
                 match Executor.tryUnindexedWriteScan protectGaps transaction.Snapshot registry dbName statement with
                 | Some(database, table)
                     when temporaryCatalog |> Option.forall (fun catalog ->
                         (CatalogOverlay.tryTable catalog (database, table.OriginalName)).IsNone) ->
-                    let mutable current = transaction
-                    let refreshScan () =
-                        current <- refreshCommitted current
-                        current.Snapshot
-                    if (Storage.primaryKeyColumns table).IsEmpty then
-                        Storage.lockKeylessWriteScan timeout transaction.Snapshot database table.OriginalName protectGaps refreshScan |> ignore
-                    else
-                        Storage.lockUnindexedPrimaryWrite timeout session.Store refreshScan database table protectGaps |> ignore
-                    true, current
+                    let lockScan refreshScan =
+                        if (Storage.primaryKeyColumns table).IsEmpty then
+                            Storage.lockKeylessWriteScan timeout transaction.Snapshot database table.OriginalName protectGaps refreshScan |> ignore
+                        else
+                            Storage.lockUnindexedPrimaryWrite timeout session.Store refreshScan database table protectGaps |> ignore
+                    true, scanWithRefresh transaction lockScan
                 | _ -> false, transaction
             else false, transaction
 
@@ -3148,19 +3153,17 @@ let private prepareTransactionWrite (temporaryCatalog: Catalog option) (statemen
         let initialReadSnapshot, plannedReads =
             if prefixes.IsEmpty || not canRefresh then initialReadSnapshot, plannedReads
             else
-                let mutable current = initialReadSnapshot
-                let refreshScan () =
-                    current <- refreshCommitted current
-                    current.Snapshot
-                for database, name, strength, prefix in prefixes do
+                let lockPrefix current (database, name, strength, prefix) =
                     match tableAt database name current with
                     | Some table ->
-                        Storage.lockJoinedPrimaryPrefix timeout session.Store refreshScan strength database table protectGaps prefix
-                        |> ignore
-                    | None -> ()
+                        scanWithRefresh current (fun refreshScan ->
+                            Storage.lockJoinedPrimaryPrefix timeout session.Store refreshScan strength database table protectGaps prefix
+                            |> ignore)
+                    | None -> current
                 // A writer can enter or leave the prefix while the cursor waits.
                 // Derive all dependent lookups from the now locked rows.
-                current, readClaims pendingConnection current
+                let refreshed = List.fold lockPrefix initialReadSnapshot prefixes
+                refreshed, readClaims pendingConnection refreshed
         let drivingPoints = plannedReads |> List.collect (fun (_, _, claim) -> claim.DrivingPoints) |> List.distinct
         let initialReadSnapshot, plannedReads =
             if drivingPoints.IsEmpty then initialReadSnapshot, plannedReads

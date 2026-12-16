@@ -7313,7 +7313,7 @@ let private normalizePrimaryBounds (table: Table) indices values =
         let column = table.Columns.[index]
         normalizePrimaryTextBound column.Type column.Collation value) indices values
 
-let internal tryPrimaryRangePrefix store (table: Table) (values: Value list) =
+let private tryPrimaryPrefix store (table: Table) (values: Value list) =
     uniqueKeyGroups table
     |> List.tryFind (fun group ->
         group.Name = "PRIMARY" && indexesWholeColumns group && values.Length <= group.Indices.Length)
@@ -7322,7 +7322,10 @@ let internal tryPrimaryRangePrefix store (table: Table) (values: Value list) =
         let collation index = table.Columns.[index].Collation
         let bounds = normalizePrimaryBounds table indices values
         exactPrimaryValues store table indices bounds
-        |> Option.map (List.map2 (collation >> canonicalGapPart) indices))
+        |> Option.map (fun exact -> group.Indices, List.map2 (collation >> canonicalGapPart) indices exact))
+
+let internal tryPrimaryRangePrefix store table values =
+    tryPrimaryPrefix store table values |> Option.map snd
 
 let private tryPrimaryGapPoint width key =
     tryPrimaryGapLockValues width key |> Option.map (fun parts -> PrimaryPoint(key, parts))
@@ -7729,17 +7732,15 @@ let private prefixEdges = function
 // The ordered index contains canonical comparison keys. A dependent lookup
 // needs the original values from the row, in primary-key order.
 let internal tryPrimaryPrefixKeys store (table: Table) prefix =
-    match Map.tryFind "PRIMARY" table.SecondaryOrder, tryPrimaryRangePrefix store table prefix with
-    | Some entries, Some canonical ->
+    match Map.tryFind "PRIMARY" table.SecondaryOrder, tryPrimaryPrefix store table prefix with
+    | Some entries, Some(indices, canonical) ->
         let lower, upper = prefixEdges canonical
         let start, finish = primaryRangeBounds entries lower upper
-        let indices = uniqueKeyGroups table |> List.find (fun group -> group.Name = "PRIMARY") |> _.Indices
-        let keys =
-            [ for position in start .. finish - 1 do
-                match table.RowsArray.TryFind entries.[position].RowId with
-                | Some row -> yield indices |> List.map (fun index -> row[index])
-                | None -> () ]
-        Some(canonical, keys)
+        List.init (finish - start) (fun offset ->
+            table.RowsArray.TryFind entries.[start + offset].RowId
+            |> Option.map (fun row -> indices |> List.map (fun index -> row[index])))
+        |> tryAllSome
+        |> Option.map (fun keys -> canonical, keys)
     | _ -> None
 
 let private primaryRangeRows (table: Table) lower upper limit probeForwardEnd =
