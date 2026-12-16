@@ -367,14 +367,14 @@ let private outerViewWaits =
                 Expect.equal (TestSupport.Sql.rows store "SELECT x FROM a WHERE tenant=3 AND id=10")
                     [ [ Some "65" ] ] "the owner used the missing partner before the insert"
 
-        testCase "a longer secondary prefix skips an unrelated row in the first index" <| fun _ ->
-            let keys = "KEY by_id(id),KEY by_match(id,tenant)"
+        testCase "a composite secondary lookup skips rows that only match the first column" <| fun _ ->
             let sql = updatePair "x" "v.tenant=1 AND v.id=10"
-            let _, waited, result =
-                runContended (secondaryPartner keys primaryDriver primarySteps) "REPEATABLE READ"
-                    ("UPDATE b SET y=y+7 WHERE pk=21", 1UL) "COMMIT" sql
-            Expect.equal result (Affected 1UL) sql
-            Expect.isFalse waited "the held row has id 10 but a different tenant"
+            for keys in [ "KEY by_match(id,tenant)"; "KEY by_id(id),KEY by_match(id,tenant)" ] do
+                let _, waited, result =
+                    runContended (secondaryPartner keys primaryDriver primarySteps) "REPEATABLE READ"
+                        ("UPDATE b SET y=y+7 WHERE pk=21", 1UL) "COMMIT" sql
+                Expect.equal result (Affected 1UL) sql
+                Expect.isFalse waited keys
 
         testCase "a nonunique secondary lookup updates each matching primary key after a wait" <| fun _ ->
             let keys = "KEY partner(id DESC,tenant)"
