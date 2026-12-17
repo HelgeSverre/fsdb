@@ -8255,6 +8255,33 @@ let private fullScanAccess (source: TableRef) (table: Table) expressions =
     | (name, width) :: _ -> CoveringScan(name, width)
     | [] -> ClusteredScan
 
+let private tryCoveringScanKey source table expressions =
+    match fullScanAccess source table expressions with
+    | CoveringScan(index, bytes) -> Some(index, bytes)
+    | ClusteredScan ->
+        let primary = Storage.primaryKeyColumns table
+        if primary.IsEmpty || not (indexAllowedBy (indexHintsFor IndexJoin source) "PRIMARY")
+           || not (indexCoversExpressions table None expressions "PRIMARY") then None
+        else
+            primary
+            |> List.map (fun column ->
+                resolveColumn table.Columns column |> Result.toOption
+                |> Option.bind (fun i -> explainKeyLen table.Columns.[i]))
+            |> tryAllSome
+            |> Option.map (fun lengths -> "PRIMARY", List.sum lengths)
+
+let private orderedValuesForColumns (table: Table) (columnIndices: int list) (columnNames: string list) (values: 'value list) =
+    if not (sameLength columnNames values) then
+        None
+    else
+        columnNames
+        |> traverse (resolveColumn table.Columns)
+        |> Result.toOption
+        |> Option.bind (fun requested ->
+            let byColumn = List.zip requested values |> Map.ofList
+            let ordered = columnIndices |> List.choose (fun columnIndex -> Map.tryFind columnIndex byColumn)
+            if sameLength ordered columnIndices then Some ordered else None)
+
 // The evaluator belongs to the recursive execution group below; its builtin
 // allowlist is fixed across statements and should not be rebuilt per probe.
 let private plannerFoldableBuiltins =
@@ -11110,6 +11137,11 @@ and private expressionReadSource (select: SelectStmt) =
     | Some(FromTable source) when select.Locking.IsEmpty && select.Joins.IsEmpty && select.Ctes.IsEmpty -> Some source
     | _ -> None
 
+and private bindOuterReadColumns source context predicate =
+    Expression.rewrite (function
+        | Col _ | QualifiedCol _ as column -> tryCorrelatedOuterValue source context column |> Option.map Lit
+        | _ -> None) predicate
+
 and private lockExpressionSource (ctx: EvalContext) outer (select: SelectStmt) =
     match expressionSharedRead.Value, expressionReadSource select with
     | Some prepare, Some source when
@@ -11119,10 +11151,7 @@ and private lockExpressionSource (ctx: EvalContext) outer (select: SelectStmt) =
             match outer, select.Where, physicalFastPathTable ctx.Store ctx.DbName source with
             | Some context, Some predicate, Some (table: Table) ->
                 let probe = correlatedProbeSource (defaultArg source.Alias source.Table) table.Columns
-                let bind = function
-                    | Col _ | QualifiedCol _ as column -> tryCorrelatedOuterValue probe context column |> Option.map Lit
-                    | _ -> None
-                { select with Where = Some(Expression.rewrite bind predicate) }
+                { select with Where = Some(bindOuterReadColumns probe context predicate) }
             | _ -> select
         prepare ctx.Store ctx.Registry ctx.DbName lookup |> Option.map fst |> Option.defaultValue ctx.Store
     | _ -> ctx.Store
@@ -11831,20 +11860,14 @@ and private tryCorrelatedExists (outer: EvalContext) (select: SelectStmt) : Resu
                     // Inspect the equality shape without evaluating its outer
                     // expression. The indexed count below validates the full
                     // predicate and stored comparison semantics.
-                    let boundColumn (inner: Expr) (bound: Expr) =
-                        match bound with
-                        | LiteralValue _ -> tryCorrelatedInnerColumn probeSource inner
-                        | _ when tryCorrelatedOuterScope probeSource bound |> Option.isSome ->
-                            tryCorrelatedInnerColumn probeSource inner
-                        | _ -> None
+                    let boundValue = function
+                        | LiteralValue _ -> Some()
+                        | expression -> tryCorrelatedOuterScope probeSource expression |> Option.map ignore
                     let boundColumns =
                         select.Where
                         |> optionalConjuncts
-                        |> List.choose (function
-                            | BinOp(Eq, left, right) ->
-                                boundColumn left right
-                                |> Option.orElseWith (fun () -> boundColumn right left)
-                            | _ -> None)
+                        |> List.choose (tryEqualityBinding (tryCorrelatedInnerColumn probeSource) boundValue)
+                        |> List.choose (function name, Eq, _, _ -> Some name | _ -> None)
                     let boundInteger name =
                         sourceColumns.Value
                         |> List.exists (fun (column: ColumnDef) ->
@@ -17382,18 +17405,6 @@ and private prepareRecursiveBranch
                     |> Result.mapError (fun (code, message) -> Err(code, message))
             )
             |> Ok
-
-and private orderedValuesForColumns (table: Table) (columnIndices: int list) (columnNames: string list) (values: Value list) =
-    if not (sameLength columnNames values) then
-        None
-    else
-        columnNames
-        |> traverse (resolveColumn table.Columns)
-        |> Result.toOption
-        |> Option.bind (fun requested ->
-            let byColumn = List.zip requested values |> Map.ofList
-            let ordered = columnIndices |> List.choose (fun columnIndex -> Map.tryFind columnIndex byColumn)
-            if sameLength ordered columnIndices then Some ordered else None)
 
 and private orderedEqualityValues (table: Table) (index: Storage.EqualityIndex) (columnNames: string list) (values: Value list) =
     orderedValuesForColumns table index.ColumnIndices columnNames values
@@ -32383,21 +32394,6 @@ type private ExplainInput =
 // For a full covering scan the chosen index can differ from the indexes
 // that could narrow the search. Without a predicate there are no such keys.
 let private explainCoveringScan store registry source (table: Table) (query: SelectStmt) expressions =
-    let coveringKey () =
-        match fullScanAccess source table expressions with
-        | CoveringScan(index, bytes) -> Some(index, bytes)
-        | ClusteredScan ->
-            let primary = Storage.primaryKeyColumns table
-            if primary.IsEmpty || not (indexAllowedBy (indexHintsFor IndexJoin source) "PRIMARY")
-               || not (indexCoversExpressions table None expressions "PRIMARY") then None
-            else
-                primary
-                |> List.map (fun column ->
-                    resolveColumn table.Columns column |> Result.toOption
-                    |> Option.bind (fun i -> explainKeyLen table.Columns.[i]))
-                |> tryAllSome
-                |> Option.map (fun lengths -> "PRIMARY", List.sum lengths)
-
     let possibleKeys () =
         match query.Where with
         | None -> Some []
@@ -32407,7 +32403,7 @@ let private explainCoveringScan store registry source (table: Table) (query: Sel
             | _ -> None
         | _ -> None
 
-    coveringKey () |> Option.bind (fun (name, length) ->
+    tryCoveringScanKey source table expressions |> Option.bind (fun (name, length) ->
         possibleKeys () |> Option.map (fun candidates ->
             { Names = [ name ]; PossibleNames = candidates; Length = Some length } : ExplainRendering.ExplainKey))
 
