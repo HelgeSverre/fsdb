@@ -5131,9 +5131,18 @@ let tests =
                     runDefault store "CREATE TABLE hv (id INT, v INT)" |> ignore
                     runDefault store "INSERT INTO hv VALUES (1, 1), (2, 6), (3, 10)" |> ignore
 
-                    match runDefault store "SELECT id FROM hv HAVING v > 5 ORDER BY id" with
-                    | ResultSet([ "id" ], rows) -> Expect.equal rows [ [ Some "2" ]; [ Some "3" ] ] "filters per-row like WHERE"
-                    | other -> failtestf "expected HAVING without GROUP BY to filter per row, got %A" other
+                    let expected = [ [ Some "2"; Some "6" ]; [ Some "3"; Some "10" ] ]
+                    for projection, column in [ "id, v AS x", "v"; "id, v AS x", "x"; "id, v+0 AS x", "x"; "hv.*", "hv.v" ] do
+                        let sql = $"SELECT {projection} FROM hv HAVING {column} > 5 ORDER BY id"
+                        match runDefault store sql with
+                        | ResultSet(_, rows) -> Expect.equal rows expected sql
+                        | other -> failtestf "%s returned %A" sql other
+
+                    for sql in
+                        [ "SELECT id FROM hv HAVING v > 5 ORDER BY id"
+                          "SELECT id, v+0 AS x FROM hv HAVING v > 5 ORDER BY id"
+                          "SELECT id FROM hv WHERE id=10 HAVING hv.v > 5 ORDER BY id" ] do
+                        TestSupport.Sql.expectError 1054 (runDefault store sql) sql
 
                 testCase "HAVING can reference a SELECT list alias, not just a bare aggregate call"
                 <| fun _ ->

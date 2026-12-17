@@ -25203,6 +25203,31 @@ and private rewriteAggregates registry ctxFor rows expr =
     let context () = ctxFor (rows |> List.tryHead |> Option.defaultValue [||])
     rewriteAggregateValues registry context (evalAggregate registry ctxFor rows) expr
 
+// An ungrouped HAVING can see aliases and directly projected columns,
+// including those expanded from stars. A column used only inside an
+// expression is not itself an output. Nested blocks bind their own names.
+and private validateUngroupedHaving (context: EvalContext) (projections: Projection list) predicate =
+    let projected =
+        projections
+        |> List.choose (fun projection -> tryDirectColumnForExpr context projection.Expression |> Option.map fst)
+        |> Set.ofList
+    let alias name =
+        projections |> List.exists (fun projection -> projection.Alias |> Option.exists (equalsIgnoreCase name))
+    let validate (qualifier, name) =
+        match qualifier with
+        | None when alias name -> Ok()
+        | _ ->
+            let column =
+                match qualifier with
+                | Some owner -> QualifiedCol(owner, name)
+                | None -> Col name
+            match tryDirectColumnForExpr context column with
+            | Some(position, _) when not (projected.Contains position) ->
+                let label = qualifier |> Option.map (fun owner -> owner + "." + name) |> Option.defaultValue name
+                Error(unknownColumnIn HavingClause label)
+            | _ -> validateColumnReference context (qualifier, name)
+    validateExpressionBindings validate (fun _ -> Ok()) (fun _ -> None) id (fun _ -> Ok()) predicate
+
 /// GROUP BY resolves source columns before projection aliases.
 and private resolvePositionalOrAlias (projections: Projection list) (expr: Expr) : Expr =
     tryProjectionAtPosition projections expr
@@ -29462,7 +29487,14 @@ and private runSelect
                     |> Result.bind (fun empty ->
                         describeRow probe
                         |> Result.bind (fun outputCols ->
-                            orderKeysWith true probe outputCols |> Result.map (fun _ -> empty, outputCols))))))
+                            let havingBindings =
+                                match select.From, select.Joins, select.Having with
+                                | Some(FromTable _), [], Some predicate ->
+                                    validateUngroupedHaving { ctxFor probe with Clause = HavingClause } orderProjections predicate
+                                | _ -> Ok()
+                            havingBindings
+                            |> Result.bind (fun () -> orderKeysWith true probe outputCols)
+                            |> Result.map (fun _ -> empty, outputCols))))))
 
     match probeResult with
     | Ok(true, projection) ->

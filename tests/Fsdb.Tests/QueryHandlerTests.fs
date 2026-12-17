@@ -17278,6 +17278,8 @@ let tests =
                       visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k AND o.owner=t.payload) FROM t WHERE id=1" [ [ None ] ]
                       let unknown = $"SELECT t.missing,{probe} FROM t WHERE id=1"
                       TestSupport.Sql.expectError 1054 (run unknown) unknown
+                      let missing = $"SELECT t.id FROM t WHERE id=1 HAVING missing=1 AND IF(FALSE,{probe},0)"
+                      TestSupport.Sql.expectError 1054 (run missing) missing
                       rejected $"SELECT t.id FROM t WHERE id=1 ORDER BY IF(FALSE,{probe},0)"
                   if key = "KEY u(owner)" then
                       visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k) FROM t WHERE id=1" [ [ Some "100" ] ]
