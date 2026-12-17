@@ -24,6 +24,10 @@ let private meridianShell, meridianHole =
     let ring = "(0.5 0.5,3.5 0.5,3.5 3.5,0.5 3.5,0.5 0.5)"
     $"POLYGON({ring})", $"POLYGON((0 0,0 4,4 4,4 0,0 0),{ring})"
 
+let private northernShell, northernHole =
+    let ring = "(62 3,64 3,64 5,62 5,62 3)"
+    $"POLYGON({ring})", $"POLYGON((61 2,61 6,65 6,65 2,61 2),{ring})"
+
 type private GeographicTurn =
     | Crossing
     | Touching
@@ -20473,14 +20477,56 @@ let tests =
                 testCase "geographic meridian turns keep the direction of a line between two corners"
                 <| fun _ ->
                     let store = newStore ()
-                    let ring = "(62 3,64 3,64 5,62 5,62 3)"
-                    let shell = $"POLYGON({ring})"
-                    let hole = $"POLYGON((61 2,61 6,65 6,65 2,61 2),{ring})"
                     let a, b = "62.25 2.999999999999999", "63.75 2.999999999999999"
-                    expectGeographicTurn store shell a b Inside
-                    expectGeographicTurn store shell b a Touching
-                    expectGeographicTurn store hole a b IntersectionOnly
-                    expectGeographicTurn store hole b a IntersectionOnly
+                    expectGeographicTurn store northernShell a b Inside
+                    expectGeographicTurn store northernShell b a Touching
+                    expectGeographicTurn store northernHole a b IntersectionOnly
+                    expectGeographicTurn store northernHole b a IntersectionOnly
+
+                testCase "geographic lines passing both corners can miss a nearby meridian"
+                <| fun _ ->
+                    let store = newStore ()
+                    for a, b in [ "61.75", "64.25"; "64.25", "61.75" ] do
+                        expectGeographicTurn store northernShell $"{a} 2.999999999999999" $"{b} 2.999999999999999" Disjoint
+                        expectGeographicTurn store northernShell $"{a} 3" $"{b} 3" Touching
+
+                testCase "geographic lines passing both corners retain the direction of the first turn"
+                <| fun _ ->
+                    let store = newStore ()
+                    let a, b = "61.75 3.000000000000001", "64.25 3.000000000000001"
+                    expectGeographicTurn store northernShell a b Inside
+                    expectGeographicTurn store northernShell b a Crossing
+                    expectGeographicTurn store northernHole a b Crossing
+                    expectGeographicTurn store northernHole b a Inside
+
+                testCase "geographic lines passing one corner can end on a split edge"
+                <| fun _ ->
+                    let store = newStore ()
+                    let hole = "POLYGON((61 2,61 6,65 6,65 2,61 2),(63 3,64 3,64 5,62 5,62 3,63 3))"
+                    for a, b in [ "61.75", "63"; "63", "61.75" ] do
+                        expectGeographicTurn store hole $"{a} 3" $"{b} 3" Inside
+                        expectGeographicTurn store hole $"{a} 2.999999999999999" $"{b} 2.999999999999999" Touching
+                    let first, last = "61.75 2.999999999999999", "63 2.999999999999999"
+                    expectGeographicTurn store northernShell first last Disjoint
+                    expectGeographicTurn store northernShell last first IntersectionOnly
+
+                testCase "geographic lines passing a hole count a shared corner only once"
+                <| fun _ ->
+                    let store = newStore ()
+                    let hole = "POLYGON((59 0,59 6,63 6,63 0,59 0),(60 1,62 1,62 5,60 5,60 1))"
+                    for a, b in [ "59.75", "62.25"; "62.25", "59.75" ] do
+                        expectGeographicTurn store hole $"{a} 1.0000000000000002" $"{b} 1.0000000000000002" Inside
+                        expectGeographicTurn store hole $"{a} 1.000000000000002" $"{b} 1.000000000000002" Crossing
+
+                testCase "geographic lines passing a sloping edge retain the approach to the rounded corner"
+                <| fun _ ->
+                    let store = newStore ()
+                    let shell =
+                        "POLYGON((42.043601149733306 21.985474729098417,43.84736444426687 21.985474729098417," +
+                        "44.0638160396109 16.684816227101663,41.82714955438928 16.684816227101663," +
+                        "42.043601149733306 21.985474729098417))"
+                    expectGeographicTurn store shell
+                        "44.09736444426687 21.985474729098385" "41.793601149733306 21.985474729098385" Inside
 
                 testCase "geographic meridian turns follow consecutive edges across a ring vertex"
                 <| fun _ ->
@@ -20545,19 +20591,17 @@ let tests =
                 testCase "geographic meridians can align at high latitudes despite different input longitudes"
                 <| fun _ ->
                     let store = newStore ()
-                    let north = "POLYGON((62 3,64 3,64 5,62 5,62 3))"
                     let south = "POLYGON((-67 -124,-65 -124,-65 -122,-67 -122,-67 -124))"
-                    expectGeographicTurn store north "61.75 5.000000000000001" "64.25 5.000000000000001" Touching
+                    expectGeographicTurn store northernShell "61.75 5.000000000000001" "64.25 5.000000000000001" Touching
                     expectGeographicTurn store south "-66.75 -123.99999999999999" "-65.25 -123.99999999999999" Touching
 
                 testCase "geographic turns distinguish a high latitude hole from a shared outer edge"
                 <| fun _ ->
                     let store = newStore ()
-                    let area = "POLYGON((61 2,61 6,65 6,65 2,61 2),(62 3,64 3,64 5,62 5,62 3))"
-                    expectGeographicTurn store area "61.75 2.999999999999999" "64.25 2.999999999999999" Crossing
+                    expectGeographicTurn store northernHole "61.75 2.999999999999999" "64.25 2.999999999999999" Crossing
                     let first, last = "61.75 4.999999999999999", "64.25 4.999999999999999"
-                    expectGeographicTurn store area first last Touching
-                    expectGeographicTurn store area last first Crossing
+                    expectGeographicTurn store northernHole first last Touching
+                    expectGeographicTurn store northernHole last first Crossing
 
                 testCase "geographic polygon intersections distinguish overlap and holes"
                 <| fun _ ->

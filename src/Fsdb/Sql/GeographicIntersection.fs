@@ -22,22 +22,25 @@ let private halfPi = Math.PI / 2.0
 
 // The initial spherical solution chooses the antipode nearest both segments.
 let private sphericalGuess multiplyAdd (lat1, lon1) (latA2, lonA2) (lat2, lon2) (latB2, lonB2) =
-    let sinLon1, cosLon1 = sin lon1, cos lon1
-    let sinLon2, cosLon2 = sin lon2, cos lon2
-    let sinLat1, cosLat1 = sin lat1, cos lat1
-    let sinLat2, cosLat2 = sin lat2, cos lat2
-    let delta1, delta2 = lonA2 - lon1, lonB2 - lon2
-    let divisor1 = multiplyAdd (cosLat1, tan latA2, -(sinLat1 * cos delta1))
-    let divisor2 = multiplyAdd (cosLat2, tan latB2, -(sinLat2 * cos delta2))
-    let vertical1 = equal (sin delta1) 0.0 || equal divisor1 0.0
-    let vertical2 = equal (sin delta2) 0.0 || equal divisor2 0.0
-    if vertical1 && vertical2 then None
+    // A one-bit shift in the initial tangent can put a near-corner cut
+    // outside the segment. Match the paired trigonometry of the bearing.
+    let struct (sinLon1, cosLon1) = Math.SinCos lon1
+    let struct (sinLon2, cosLon2) = Math.SinCos lon2
+    let struct (sinLat1, cosLat1) = Math.SinCos lat1
+    let struct (sinLat2, cosLat2) = Math.SinCos lat2
+    let slope sinLat cosLat endLatitude delta =
+        let struct (sine, cosine) = Math.SinCos delta
+        let divisor = multiplyAdd (cosLat, tan endLatitude, -(sinLat * cosine))
+        if equal sine 0.0 || equal divisor 0.0 then None
+        else Some(sine / divisor)
+    let first = slope sinLat1 cosLat1 latA2 (lonA2 - lon1)
+    let second = slope sinLat2 cosLat2 latB2 (lonB2 - lon2)
+    if first.IsNone && second.IsNone then None
     else
-        let alpha1 = if vertical1 then 0.0 else sin delta1 / divisor1
-        let alpha2 = if vertical2 then 0.0 else sin delta2 / divisor2
+        let alpha1, alpha2 = Option.defaultValue 0.0 first, Option.defaultValue 0.0 second
         let longitude =
-            if vertical1 then lon1
-            elif vertical2 then lon2
+            if first.IsNone then lon1
+            elif second.IsNone then lon2
             else
                 let t1, t2 = alpha1 * cosLat1, alpha2 * cosLat2
                 let product = t1 * t2
@@ -56,8 +59,9 @@ let private sphericalGuess multiplyAdd (lat1, lon1) (latA2, lonA2) (lat2, lon2) 
         let alpha, sinLat, cosLat, sinLon, cosLon =
             if abs alpha1 >= abs alpha2 then alpha1, sinLat1, cosLat1, sinLon1, cosLon1
             else alpha2, sinLat2, cosLat2, sinLon2, cosLon2
-        let sinDelta = multiplyAdd (sin longitude, cosLon, -(cos longitude * sinLon))
-        let cosDelta = multiplyAdd (cos longitude, cosLon, sin longitude * sinLon)
+        let struct (sine, cosine) = Math.SinCos longitude
+        let sinDelta = multiplyAdd (sine, cosLon, -(cosine * sinLon))
+        let cosDelta = multiplyAdd (cosine, cosLon, sine * sinLon)
         let tangent = multiplyAdd (alpha * sinLat, cosDelta, sinDelta) / (alpha * cosLat)
         Some(longitude, tangent)
 
