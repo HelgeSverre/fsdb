@@ -185,6 +185,17 @@ type private CorrelatedProbeSource =
     { Qualifier: string
       ColumnNames: Set<string> }
 
+type private DependentIndexLookup =
+    { Key: Storage.EqualityIndexMatch
+      Bounds: (Expr * Op) list
+      Unique: bool
+      HasResidual: bool
+      Covering: bool }
+
+type private DependentAccess =
+    | DependentLookup of DependentIndexLookup
+    | DependentScan of index: string * keyBytes: int
+
 type private RecursiveBranchPlan =
     | GeneralRecursiveBranch of SelectStmt
     | RowLocalRecursiveBranch of needsCteScope: bool * run: (Value[] list -> Result<Value[] list, QueryResult>)
@@ -4611,6 +4622,9 @@ type private EvalContext =
       /// to every context it builds while running that subquery, so the
       /// chain composes to any nesting depth.
       Outer: EvalContext option
+      /// Under a restricted read view a unique outer lookup makes its
+      /// columns constants when MySQL chooses the subquery's index.
+      ReadViewConstant: bool
       /// Which clause a bare `Col` lookup through this context is on behalf
       /// of — only wired up for the ambiguous-column 1052's message
       /// (`resolveCol`); `contextFactory` defaults every context to
@@ -4705,6 +4719,7 @@ let private contextFactory
           Store = store
           DbName = dbName
           Outer = outer
+          ReadViewConstant = false
           Clause = FieldList }
 
 let private tryColumnDefAt (ctx: EvalContext) (index: int) : ColumnDef option =
@@ -18294,8 +18309,103 @@ and private predicateCannotMatch store registry dbName = function
         let context = contextFactory store registry dbName Map.empty Map.empty None [||]
         not ((possibleConditionTruths context predicate).Contains(Some true))
 
+// Plan a dependent key before the first outer row supplies its values.
+// Binding a sample row here would lose nullable probes and leak diagnostics.
+and private tryDependentAccess store dbName (table: Table) (tref: TableRef) (query: SelectStmt) (outer: EvalContext) =
+    let source = correlatedProbeSource (defaultArg tref.Alias tref.Table) table.Columns
+    let outerColumn expression =
+        tryCorrelatedOuterScope source expression
+        |> Option.bind (fun _ -> tryColumnDefForExpr outer expression)
+
+    let compatible (other: ColumnDef) (inner: ColumnDef) =
+        (isExactNumericIndexType other.Type && isExactNumericIndexType inner.Type)
+        || sameIndexSemantics inner other
+    let bound = function
+        | LiteralValue VNull -> None
+        | LiteralValue _ -> Some(fun _ -> true)
+        | (Col _ | QualifiedCol _) as column -> outerColumn column |> Option.map compatible
+        | BinOp((Add | Sub), ((Col _ | QualifiedCol _) as column), LiteralValue(VInt _)) ->
+            outerColumn column
+            |> Option.filter (fun column -> isExactIntegerIndexType column.Type)
+            |> Option.map compatible
+        | _ -> None
+
+    let terms = optionalConjuncts query.Where
+    let bindings =
+        terms
+        |> List.choose (tryEqualityBinding (tryCorrelatedInnerColumn source) bound)
+        |> List.choose (fun (name, comparison, expression, accepts) ->
+            resolveColumn table.Columns name
+            |> Result.toOption
+            |> Option.map (fun i -> table.Columns.[i])
+            |> Option.filter accepts
+            |> Option.map (fun column -> name, (expression, comparison, column)))
+
+    if bindings |> List.forall (function _, (LiteralValue _, _, _) -> true | _ -> false) then None
+    else
+        // Only columns supplied by the inner table need to be in its index.
+        let columns =
+            scanExpressions store dbName query
+            |> List.map (Expression.rewrite (function
+                | (Col _ | QualifiedCol _) as column when (tryCorrelatedOuterScope source column).IsSome -> Some(Lit VNull)
+                | _ -> None))
+        let names, values = List.unzip bindings
+        let allowed = indexAllowedBy (indexHintsFor IndexJoin tref)
+        // Prefer a complete unique key independently of predicate order.
+        let matched =
+            storedEqualityMatches table names allowed
+            |> List.tryFind (fun key -> key.UsesWholeStoredValues)
+        match matched with
+        | None ->
+            tryCoveringScanKey tref table columns |> Option.map DependentScan
+        | Some key ->
+            orderedValuesForColumns table key.ColumnIndices names values
+            |> Option.filter (List.exists (function LiteralValue _, _, _ -> false | _ -> true))
+            |> Option.map (fun ordered ->
+                let matchesNull (_, comparison, column: ColumnDef) =
+                    comparison = NullSafeEq && column.Nullable && not column.PrimaryKey
+                let needsCheck = function
+                    | BinOp _, _, _ | _, NullSafeEq, _ -> true
+                    | _ -> false
+                DependentLookup
+                    { Key = key
+                      Bounds = ordered |> List.map (fun (value, op, _) -> value, op)
+                      Unique = key.Unique && not (List.exists matchesNull ordered)
+                      HasResidual = key.KeyColumnCount <> terms.Length || List.exists needsCheck ordered
+                      Covering = indexCoversExpressions table None columns key.Name })
+
+// A constant parent turns a dependent reference into a literal at planning
+// time. For a varying parent even a NULL in the first row arrives too late
+// to change the chosen key.
+and private dependentReadAccess store registry dbName (table: Table) (tref: TableRef) (select: SelectStmt) (context: EvalContext) =
+    let source = correlatedProbeSource (defaultArg tref.Alias tref.Table) table.Columns
+    let bind = bindOuterReadColumns source context
+    let useKey (plan: DependentIndexLookup) =
+        let nullBound = function
+            | (BinOp _ as expression), Eq -> tryClosedNumericValue context (bind expression) = Some VNull
+            | _ -> false
+        (plan.Key.Unique || plan.Covering || isForcedIndex IndexJoin tref plan.Key.Name
+         || not (QueryPlanner.preferScanForSmallSecondaryRead table.RowsArray.Count))
+        && not (List.exists nullBound plan.Bounds)
+    tryDependentAccess store dbName table tref select context
+    |> Option.filter (fun access ->
+        not context.ReadViewConstant
+        || (not (select.Where |> Option.exists (bind >> impossibleReadCondition store registry dbName))
+            && match access with
+               | DependentScan _ -> true
+               | DependentLookup plan -> useKey plan))
+
 and private snapshotIndexReadError store registry dbName (table: Table) tref (select: SelectStmt) outer names =
-    let unavailable = names |> List.filter (Storage.readIndexUnavailable table)
+    let dependent =
+        if select.Joins.IsEmpty then
+            outer |> Option.bind (dependentReadAccess store registry dbName table tref select)
+        else None
+    let selected =
+        match dependent with
+        | Some(DependentLookup plan) -> [ plan.Key.Name ]
+        | Some(DependentScan(name, _)) -> [ name ]
+        | None -> names
+    let unavailable = selected |> List.filter (Storage.readIndexUnavailable table)
     if unavailable.IsEmpty || metadataProbe.Value || planningProbe.Value
        || (not select.CalculateFoundRows && zeroLimitWithoutOffset select.Limit select.Offset) then None
     else
@@ -19399,14 +19509,16 @@ and private storedEqualityBounds (table: Table) indices values =
     if values |> List.exists (function VDouble _ -> true | _ -> false) then List.map2 convert indices values
     else values
 
-and private tryStoredEqualityMatch (table: Table) columnNames allowed accepts =
+and private storedEqualityMatches (table: Table) columnNames allowed : Storage.EqualityIndexMatch list =
     let memo = (currentStatementMemo ()).EqualityIndexMatches
     // Index definitions and visibility belong to the immutable table snapshot;
     // only the value-dependent key checks below need repeating for each outer row.
     let matchesByColumns = getMemoized memo table (fun () -> Dictionary<string list, Storage.EqualityIndexMatch list>())
-    let matches =
-        getMemoized matchesByColumns columnNames (fun () -> Storage.equalityIndexMatchesCoveredByColumns table columnNames)
-        |> List.filter (fun matched -> allowed matched.Index.Name)
+    getMemoized matchesByColumns columnNames (fun () -> Storage.equalityIndexMatchesCoveredByColumns table columnNames)
+    |> List.filter (fun matched -> allowed matched.Index.Name)
+
+and private tryStoredEqualityMatch (table: Table) columnNames allowed accepts =
+    let matches = storedEqualityMatches table columnNames allowed
 
     columnNames
     |> List.tryPick (fun leadingColumnName ->
@@ -28962,6 +29074,36 @@ and private correlatedLookupHasEmptyInput store dbName (select: SelectStmt) (con
                         && (table.RowsArray.IsEmpty || (guards |> Map.exists (fun _ guard -> misses guard)))))
     | _ -> false
 
+and private constantReadViewRow (store: Store) registry dbName (select: SelectStmt) =
+    match select.From with
+    | Some(FromTable source) when
+        store.HasUnavailableReadIndexes && select.Joins.IsEmpty && not (metadataProbe.Value || planningProbe.Value)
+        && Option.exists isPlainRowPredicate select.Where && not (hasZeroRowLimit select)
+        && not (predicateCannotMatch store registry dbName select.Where) ->
+        Diagnostics.suppress (fun () -> tryEqualityAccessWith CandidateNarrowing store registry dbName source select.Where)
+        |> Option.filter (fun plan -> plan.Unique && plan.CandidateCount = 1)
+        |> Option.bind (fun plan -> plan.Rows.Value |> List.tryHead |> Option.map snd)
+    | _ -> None
+
+// MySQL reads a constant inner table during optimization, before deciding
+// which projection branches to evaluate. Other probes stay lazy.
+and private constantSubqueryReadError (context: EvalContext) (select: SelectStmt) =
+    let store, registry, dbName = context.Store, context.Registry, context.DbName
+    let check (query: SelectStmt) =
+        expressionReadSource query
+        |> Option.bind (fun source ->
+            physicalFastPathTable store dbName source
+            |> Option.filter (fun table -> not table.UnavailableReadIndexes.IsEmpty && not (hasZeroRowLimit query))
+            |> Option.bind (fun table ->
+                match dependentReadAccess store registry dbName table source query context with
+                | Some(DependentLookup plan) when plan.Key.Unique && Storage.readIndexUnavailable table plan.Key.Name
+                                                  && not (predicateCannotMatch store registry dbName query.Where) ->
+                    Some(readDefinitionOrBindingError store registry dbName query (Some context))
+                | _ -> None))
+    select.Projections
+    |> List.collect (fun projection -> Expression.collectSubqueries projection.Expression)
+    |> List.tryPick check
+
 and private runSelect
     output
     sortInput
@@ -28999,7 +29141,11 @@ and private runSelect
             | Error(InvalidDescription(Err(code, message))) -> code, message
             | _ -> error)
 
-    let baseCtxFor = contextFactory store registry dbName columnIndex qualifiers outer >> joinOutputScope qualifiers select.From select.Joins
+    let constantRow = constantReadViewRow store registry dbName select
+    let baseCtxFor =
+        let make = contextFactory store registry dbName columnIndex qualifiers outer >> joinOutputScope qualifiers select.From select.Joins
+        if constantRow.IsNone then make
+        else fun row -> { make row with ReadViewConstant = true }
     let windowBindings =
         match windowKeyBindings select with
         | [] -> Ok()
@@ -29014,8 +29160,16 @@ and private runSelect
                 validateExpressionInContext context expression)
             |> Result.map ignore
 
-    match orderingValidation |> Result.bind (fun () -> windowBindings) with
-    | Error(code, message) -> Err(code, message), [], []
+    let validation =
+        orderingValidation
+        |> Result.bind (fun () -> windowBindings)
+        |> Result.mapError Err
+        |> Result.bind (fun () ->
+            match constantRow |> Option.bind (fun row -> constantSubqueryReadError (baseCtxFor row) select) with
+            | Some error -> Error error
+            | None -> Ok())
+    match validation with
+    | Error error -> error, [], []
     | Ok() ->
 
     // A source-free SELECT has no columns to expand into a result header.

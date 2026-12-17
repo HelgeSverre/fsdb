@@ -17177,6 +17177,54 @@ let tests =
               TestSupport.Sql.expectError 1412 (run forced) forced
               TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
 
+          testCase "a dependent subquery checks the inner key against the read view when it runs"
+          <| fun _ ->
+              for key, unique in
+                  [ "KEY u(owner)", false
+                    "UNIQUE KEY u(owner)", true
+                    "KEY u(owner,flag)", false
+                    "UNIQUE KEY u(tenant,owner)", true ] do
+                  let initial =
+                      TestSupport.Sql.sessionWith
+                          [ "CREATE TABLE t(id INT PRIMARY KEY,k INT,payload INT,KEY ix(k))"
+                            "INSERT INTO t VALUES(1,10,100),(2,20,200),(3,NULL,100),(4,99,400)"
+                            "CREATE TABLE o(pk INT PRIMARY KEY,tenant INT,owner INT,flag INT)"
+                            "INSERT INTO o VALUES(1,1,10,100),(2,1,20,200),(3,1,NULL,300)" ]
+                  let reader = TestSupport.Sql.runOk (create 2 initial.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+                  let writer = TestSupport.Sql.runOk initial "UPDATE o SET flag=109 WHERE pk=1"
+                  TestSupport.Sql.runOk writer $"ALTER TABLE o ADD {key}, ALGORITHM=INPLACE" |> ignore
+                  let run = handle reader >> snd
+                  let lookup = "(SELECT o.flag FROM o WHERE o.owner=t.k AND o.tenant=t.id)"
+                  let rejected sql = TestSupport.Sql.expectError 1412 (run sql) $"{key} / {sql}"
+                  rejected $"SELECT t.id,{lookup} FROM t"
+                  rejected $"SELECT t.id FROM t WHERE {lookup}"
+                  rejected "SELECT t.id,(SELECT COUNT(*) FROM o WHERE o.owner=t.k) FROM t"
+                  rejected "SELECT t.id,EXISTS (SELECT o.pk FROM o WHERE o.tenant=1 AND t.k=o.owner) FROM t"
+                  rejected "SELECT t.id,(SELECT COUNT(*) FROM o WHERE o.owner=t.k) FROM t WHERE k IS NULL"
+                  let visible sql ids =
+                      match run sql with
+                      | ResultSet(_, rows) -> Expect.equal rows ids $"{key} / {sql}"
+                      | other -> failtestf "%s / %s returned %A" key sql other
+                  visible "SELECT (SELECT o.flag FROM o IGNORE INDEX(u) WHERE o.owner=t.k) FROM t WHERE id=1" [ [ Some "100" ] ]
+                  visible $"SELECT {lookup} FROM t WHERE id=3" [ [ None ] ]
+                  visible $"SELECT {lookup} FROM t WHERE id=8" []
+                  visible $"SELECT {lookup} FROM t LIMIT 0" []
+                  visible $"SELECT IF(FALSE,{lookup},0) FROM t" (List.replicate 4 [ Some "0" ])
+                  let skipped = $"SELECT IF(FALSE,{lookup},0) FROM t WHERE id=1"
+                  if unique then rejected skipped
+                  else visible skipped [ [ Some "0" ] ]
+                  visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k LIMIT 0) FROM t WHERE id=1" [ [ None ] ]
+                  visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k AND o.pk=1) FROM t WHERE id=1" [ [ Some "100" ] ]
+                  visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k AND o.pk=t.id) FROM t WHERE id=1" [ [ Some "100" ] ]
+                  visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k+0) FROM t WHERE id=3" [ [ None ] ]
+                  visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k) FROM t WHERE id=1 AND FALSE" []
+                  if key = "UNIQUE KEY u(owner)" then
+                      rejected "SELECT IF(FALSE,(SELECT o.flag FROM o WHERE o.owner<=>t.k),0) FROM t WHERE id=3"
+                  if key = "KEY u(owner)" then
+                      visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k) FROM t WHERE id=1" [ [ Some "100" ] ]
+                      rejected "SELECT (SELECT o.flag FROM o FORCE INDEX(u) WHERE o.owner=t.k) FROM t WHERE id=1"
+                  TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
+
           testCase "locking reads cannot scan layouts created after their read view"
           <| fun _ ->
               for evolution in [ "create"; "replace"; "copy" ] do
