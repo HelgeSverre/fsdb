@@ -8161,6 +8161,15 @@ let private selectBlockExpressions (select: SelectStmt) =
 let private indexReadExpressions (select: SelectStmt) =
     selectBlockExpressions select @ (select.Joins |> List.map _.On)
 
+// A scalar subquery may filter a scan or supply its sort key without
+// providing an index bound or an order on the underlying table.
+let private isScalarSubquery = function Subquery _ -> true | _ -> false
+
+let private scalarScanFilter = function
+    | BinOp((Eq | NullSafeEq | Neq | Lt | Lte | Gt | Gte), Subquery _, LiteralValue _)
+    | BinOp((Eq | NullSafeEq | Neq | Lt | Lte | Gt | Gte), LiteralValue _, Subquery _) -> true
+    | expression -> isScalarSubquery expression
+
 let private tryEqualityBinding columnName boundValue = function
     | BinOp((Eq | NullSafeEq as comparison), left, right) ->
         let bind indexed bound =
@@ -18479,11 +18488,8 @@ and private snapshotIndexCovers store dbName table select name =
 // The read view restricts the selected index, even when an older index also
 // covers the query. A forced index still applies to a filtered or limited scan.
 and private snapshotScanIndexes store dbName (table: Table) (tref: TableRef) (select: SelectStmt) =
-    // A scalar result can filter or sort the scan, but supplies no search
-    // bound or index ordering of its own.
-    let scalar = function Subquery _ -> true | _ -> false
     if select.Limit.IsNone && select.GroupBy.IsEmpty
-       && Option.forall scalar select.Where && List.forall (fst >> scalar) select.OrderBy then
+       && Option.forall scalarScanFilter select.Where && List.forall (fst >> isScalarSubquery) select.OrderBy then
         match fullScanAccess tref table (scanExpressions store dbName select) with
         | CoveringScan(index, _) -> [ index ]
         | ClusteredScan -> []
@@ -32551,6 +32557,7 @@ let private explainCoveringScan store registry source (table: Table) (query: Sel
     let possibleKeys () =
         match query.Where with
         | None -> Some []
+        | Some filter when scalarScanFilter filter -> Some []
         | Some filter when isPlainRowPredicate filter ->
             match tryPhysicalAccessInTableWith CandidateNarrowing store registry table source query.Where with
             | Some(RangeAccess range) when range.RangeRowCount = table.RowsArray.Count -> Some [ range.RangeIndexName ]
@@ -32616,7 +32623,8 @@ let rec private explainJoinBlock
         let coverage = lazy (
             match input, sourceTable with
             | SelectInput(query, None), Some table when
-                tableCount = 1 && query.OrderBy.IsEmpty && query.GroupBy.IsEmpty && query.Having.IsNone
+                tableCount = 1 && query.GroupBy.IsEmpty && Option.forall isScalarSubquery query.Having
+                && List.forall (fst >> isScalarSubquery) query.OrderBy
                 && query.Windows.IsEmpty && not query.Distinct && query.Limit.IsNone && query.Offset.IsNone
                 && query.Projections |> List.forall (fun projection ->
                     match projection.Expression with
@@ -32625,34 +32633,76 @@ let rec private explainJoinBlock
                 Some(table, query, scanExpressions store dbName query)
             | _ -> None)
 
-        let emitScan accessType key count extra =
+        let emitIndexed accessType key reference count extra =
             acc.Add
                 { Id = Some id
                   SelectType = selectType
                   Table = Some(defaultArg tref.Alias tref.Table)
                   Type = Some accessType
                   Key = key
-                  Ref = None
+                  Ref = reference
                   Rows = Some count
                   Extra = extra }
             true
 
+        let emitScan accessType key = emitIndexed accessType key None
+
+        let withIndex covering extra =
+            match covering, extra with
+            | false, _ -> extra
+            | true, "Using where" :: rest -> "Using where" :: "Using index" :: rest
+            | true, _ -> "Using index" :: extra
+
         let indexExtra name extra =
-            match coverage.Value with
-            | Some(table, _, expressions) when indexCoversExpressions table None expressions name -> extra @ [ "Using index" ]
-            | _ -> extra
+            let covering =
+                coverage.Value |> Option.exists (fun (table, _, expressions) -> indexCoversExpressions table None expressions name)
+            withIndex covering extra
 
         let tryCoveringScan () =
             match coverage.Value with
             | Some(table, query, expressions) ->
                 match explainCoveringScan store registry tref table query expressions with
-                | Some key -> emitScan "index" (Some key) (uint64 table.RowsArray.Count) (accessExtra @ [ "Using index" ])
+                | Some key -> emitScan "index" (Some key) (uint64 table.RowsArray.Count) (withIndex true accessExtra)
                 | None -> false
             | None -> false
 
         let sourceKey name columns indices prefixLengths =
             explainIndexKeyLen sourceTable name columns indices prefixLengths
             |> explainKey name
+
+        let tryExplainDependentAccess () =
+            match input, sourceTable, outer with
+            | SelectInput(query, _), Some table, Some scope when
+                tableCount = 1 && selectType = "DEPENDENT SUBQUERY" && query.GroupBy.IsEmpty ->
+                match tryDependentAccess store dbName table tref query scope.Context with
+                | Some(DependentLookup plan) ->
+                    let reference = function
+                        | LiteralValue _ -> Some "const"
+                        | BinOp _ -> Some "func"
+                        | expression -> explainOuterReference outer expression
+                    match plan.Bounds |> List.map (fst >> reference) |> tryAllSome with
+                    | None -> false
+                    | Some references ->
+                        let index = plan.Key
+                        let key = sourceKey index.Name table.Columns index.ColumnIndices index.PrefixLengths
+                        let count =
+                            if plan.Unique || not index.UsesFullKey then 1
+                            else
+                                let distinct = Storage.equalityIndexDistinctKeyCount table index.Index
+                                max 1 (QueryPlanner.estimateUniformEqualityCandidates table.RowsArray.Count distinct 1)
+                        let extra =
+                            accessExtra
+                            |> List.filter (function
+                                | "Using where" -> plan.HasResidual
+                                | "Using filesort" -> not plan.Unique
+                                | _ -> true)
+                            |> withIndex plan.Covering
+                        emitIndexed (if plan.Unique then "eq_ref" else "ref") key (Some references) (uint64 count) extra
+                | Some(DependentScan(name, bytes)) ->
+                    let key: ExplainRendering.ExplainKey = { Names = [ name ]; PossibleNames = []; Length = Some bytes }
+                    emitScan "index" (Some key) (uint64 table.RowsArray.Count) (withIndex true accessExtra)
+                | None -> false
+            | _ -> false
 
         let tryExplainIndexOrder () =
             match indexOrderPlan with
@@ -32710,6 +32760,8 @@ let rec private explainJoinBlock
                       Extra =
                           if plan.Unique && not singleDelete then
                               accessExtra |> List.filter ((<>) "Using where") |> indexExtra plan.KeyName
+                          elif whereExpr |> Option.exists (Expression.exists isScalarSubquery) then
+                              indexExtra plan.KeyName accessExtra
                           else accessExtra }
             | MembershipAccess plan ->
                 acc.Add
@@ -32762,6 +32814,7 @@ let rec private explainJoinBlock
             true
 
         match equality with
+        | _ when tryExplainDependentAccess () -> true
         | Some plan when not plan.UsesFullKey && indexOrderPlan.IsSome -> tryExplainIndexOrder ()
         | _ ->
             match choosePhysicalAccessBeforeIndexOrder indexOrderPlan candidates, indexOrderPlan with

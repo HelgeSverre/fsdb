@@ -1813,6 +1813,55 @@ let tests =
               Expect.equal (range.AccessType, range.PossibleKeys, range.Key, range.Extra)
                   (Some "index", Some "PRIMARY", Some "PRIMARY", Some "Using where; Using index") "covered scan"
 
+          testCase "EXPLAIN distinguishes dependent equality probes from outer covering scans"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT,payload INT NOT NULL,KEY ix(k))"
+                        "INSERT INTO t VALUES(4,20,200),(3,NULL,100),(1,10,100),(2,20,200)"
+                        "CREATE TABLE o(id INT PRIMARY KEY,flag INT)"
+                        "INSERT INTO o VALUES(1,1),(2,1),(3,0),(10,1),(20,1),(100,1),(200,1)" ]
+              let plans sql =
+                  match run ("EXPLAIN " + sql) |> TestSupport.Sql.explainRows with
+                  | [ parent; child ] -> parent, child
+                  | rows -> failtestf "%s returned %A" sql rows
+              for clause, access, extra in
+                  [ "WHERE", "index", "Using where; Using index"
+                    "HAVING", "index", "Using index"
+                    "ORDER BY", "index", "Using index; Using filesort"
+                    "WHERE t.k=10 AND", "ref", "Using where; Using index" ] do
+                  let query column = $"SELECT t.id FROM t {clause} (SELECT flag FROM o c WHERE c.id=t.{column})"
+                  let parent, child = plans (query "k")
+                  Expect.equal (parent.AccessType, parent.Key, parent.Extra) (Some access, Some "ix", Some extra) clause
+                  Expect.equal (child.SelectType, child.AccessType, child.Key, child.KeyLength)
+                      (Some "DEPENDENT SUBQUERY", Some "eq_ref", Some "PRIMARY", Some "4") clause
+                  Expect.equal (child.Reference, child.EstimatedRows, child.Extra)
+                      (Some "fsdb.t.k", Some "1", None) clause
+                  let uncovered, _ = plans (query "payload")
+                  Expect.isFalse (uncovered.Extra |> Option.exists (fun text -> text.Contains "Using index")) clause
+
+          testCase "EXPLAIN orders outer and constant references by key position and respects hints"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT,payload INT NOT NULL,KEY ix(k))"
+                        "INSERT INTO t VALUES(4,20,200),(3,NULL,100),(1,10,100),(2,20,200)"
+                        "CREATE TABLE o(id INT NOT NULL,tenant INT NOT NULL,flag INT,PRIMARY KEY(tenant,id))"
+                        "INSERT INTO o VALUES(1,10,1),(2,10,0),(2,20,2),(3,100,4),(4,20,8),(4,200,4)" ]
+              let inner hint filter =
+                  run $"EXPLAIN SELECT p.id,(SELECT COUNT(*) FROM o c{hint} WHERE {filter}) FROM t p"
+                  |> TestSupport.Sql.explainRows |> List.last
+              for predicate, access, length, reference in
+                  [ "c.id=p.id AND c.tenant=p.k", "eq_ref", "8", "fsdb.p.k,fsdb.p.id"
+                    "10=c.tenant AND p.id=c.id", "eq_ref", "8", "const,fsdb.p.id"
+                    "tenant=k AND c.id=p.id", "eq_ref", "8", "fsdb.p.k,fsdb.p.id"
+                    "c.tenant=p.id", "ref", "4", "fsdb.p.id" ] do
+                  let plan = inner "" predicate
+                  Expect.equal (plan.AccessType, plan.Key, plan.KeyLength, plan.Reference, plan.Extra)
+                      (Some access, Some "PRIMARY", Some length, Some reference, Some "Using index") predicate
+              let ignored = inner " IGNORE INDEX(PRIMARY)" "c.tenant=p.id"
+              Expect.isNone ignored.Key "ignored lookup"
+
           testCase "EXPLAIN returns numeric plan fields and character-sized text descriptors at execution"
           <| fun _ ->
               for charset, width, collation in [ "utf8mb4", 4u, 255us; "utf8mb3", 3u, 33us; "latin1", 1u, 8us; "binary", 1u, 63us ] do
