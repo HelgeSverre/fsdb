@@ -1900,6 +1900,37 @@ let tests =
                     3594, $"SELECT ROW_NUMBER() OVER(ORDER BY p.id) AS x FROM t p HAVING {count}" ] do
                   TestSupport.Sql.expectError code (run sql) sql
 
+          testCase "Grouped HAVING subqueries can see directly selected and grouped columns"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
+                        "CREATE TABLE h(f INT PRIMARY KEY)"
+                        "INSERT INTO h VALUES(1),(2),(20)" ]
+              let count = "(SELECT COUNT(*) FROM h c WHERE c.f=p.k)"
+              let checkHidden () =
+                  for sql, clause in
+                      [ $"SELECT p.id FROM t p GROUP BY p.id HAVING {count}", "where clause"
+                        "SELECT p.id AS k FROM t p GROUP BY p.id HAVING (SELECT COUNT(*) FROM h c WHERE c.f=k)", "where clause"
+                        "SELECT p.id,p.k+1 FROM t p GROUP BY p.id HAVING (SELECT p.k)>0", "field list"
+                        $"SELECT COUNT(*) FROM t p HAVING {count}", "where clause"
+                        $"EXPLAIN SELECT COUNT(*) FROM t p GROUP BY p.id HAVING {count}", "where clause" ] do
+                      Expect.equal (run sql) (Err(1054, $"Unknown column 'fsdb.p.k' in '{clause}'")) sql
+              checkHidden ()
+              run "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)" |> ignore
+              checkHidden ()
+              for sql, expected in
+                  [ $"SELECT p.k AS x FROM t p GROUP BY p.id HAVING {count}", [ "20"; "20" ]
+                    $"SELECT COUNT(*) FROM t p GROUP BY p.k HAVING {count}", [ "2" ]
+                    "SELECT p.id FROM t p GROUP BY p.id HAVING (SELECT MAX(p.k))>0", [ "1"; "2"; "4" ]
+                    "SELECT p.id FROM t p GROUP BY p.id HAVING EXISTS(SELECT 1 FROM t p WHERE p.k=20)", [ "1"; "2"; "3"; "4" ] ] do
+                  match run sql with
+                  | ResultSet(_, rows) -> Expect.equal (List.sort rows) (expected |> List.map (Some >> List.singleton)) sql
+                  | other -> failtestf "%s returned %A" sql other
+              run "SET SESSION sql_mode=''" |> ignore
+              checkHidden ()
+
+
           testCase "EXPLAIN reports projected and grouped HAVING references in index order"
           <| fun _ ->
               let run =

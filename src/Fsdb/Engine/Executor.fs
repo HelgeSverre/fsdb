@@ -13007,7 +13007,7 @@ and private describeQueryColumnDescriptorsInScope
                             |> List.exists (fun expression ->
                                 not (bindNestedAggregates store registry dbName columnIndex qualifiers expression).Aggregates.IsEmpty)
                         if nestedGrouping then
-                            validateOnlyFullGroupBy store registry dbName columns qualifiers rewritten
+                            validateGroupedQuery store registry dbName columns qualifiers rewritten
                             |> Result.mapError (Err >> InvalidDescription)
                         else Ok())
                     |> Result.map (fun () -> rewritten)))
@@ -16583,7 +16583,7 @@ and private tryMergeDirectView
                     select.GroupBy.IsEmpty
                     || (describeStoredViewColumns store registry view.Schema view.Name
                         |> Option.exists (fun columns ->
-                            validateOnlyFullGroupBy store registry dbName columns (singleQualifier qualifier columns) select
+                            validateGroupedQuery store registry dbName columns (singleQualifier qualifier columns) select
                             |> Result.isOk))
                 match registryForView store registry view statement with
                 | Error(code, message) -> Error(Err(code, message))
@@ -25350,14 +25350,17 @@ and private rewriteAggregates registry ctxFor rows expr =
     let context () = ctxFor (rows |> List.tryHead |> Option.defaultValue [||])
     rewriteAggregateValues registry context (evalAggregate registry ctxFor rows) expr
 
+// A computed expression exposes its result, not the columns inside it.
+and private havingOutputPositions positionOf (projections: Projection list) groups =
+    (projections |> List.map _.Expression) @ groups
+    |> List.choose positionOf
+    |> Set.ofList
+
 // An ungrouped HAVING can see aliases and directly projected columns,
 // including those expanded from stars. A column used only inside an
 // expression is not itself an output. Nested blocks bind their own names.
 and private validateUngroupedHaving (context: EvalContext) (projections: Projection list) predicate =
-    let projected =
-        projections
-        |> List.choose (fun projection -> tryDirectColumnForExpr context projection.Expression |> Option.map fst)
-        |> Set.ofList
+    let projected = havingOutputPositions (tryDirectColumnForExpr context >> Option.map fst) projections []
     let alias name =
         projections |> List.exists (fun projection -> projection.Alias |> Option.exists (equalsIgnoreCase name))
     let validate (qualifier, name) =
@@ -25935,7 +25938,7 @@ and private tryGroupIndexOrder (store: Store) (registry: Registry) (dbName: stri
                       KeyOffset = grouping.KeyOffset
                       PredicateCovered = grouping.PredicateCovered } })
 
-and private validateOnlyFullGroupBy
+and private validateGroupedQuery
     (store: Store)
     (registry: Registry)
     (dbName: string)
@@ -26118,9 +26121,27 @@ and private validateOnlyFullGroupBy
                     (columnLabel position)
             )
 
-    if not store.ExecutionSettings.SqlMode.OnlyFullGroupBy then
-        Ok()
-    else
+    // A HAVING subquery reads the group's output even when functional
+    // dependencies (or relaxed SQL mode) permit other columns in the query.
+    let hiddenHavingReference () =
+        select.Having
+        |> Option.bind (fun predicate ->
+            match (bindNestedAggregates store registry dbName columnIndex qualifiers predicate).UngroupedColumns with
+            | [] -> None
+            | references ->
+                let projections = expandOrderProjections columns qualifiers select.Projections
+                let groups = select.GroupBy |> List.choose (resolveGroupByRef columnIndex projections >> Result.toOption)
+                let visible = havingOutputPositions tryColumnPosition projections groups
+                references
+                |> List.tryPick (fun (clause, reference) ->
+                    tryColumnPosition reference
+                    |> Option.filter (fun position -> not (visible.Contains position))
+                    |> Option.map (columnLabel >> unknownColumnIn clause)))
+
+    match hiddenHavingReference () with
+    | Some error -> Error error
+    | None when not store.ExecutionSettings.SqlMode.OnlyFullGroupBy -> Ok()
+    | None ->
         resolveGroupExprs ()
         |> Result.bind (fun groupExprs ->
             let bothWays (left, right) =
@@ -26624,7 +26645,7 @@ and private runGroupedSelect
         { select with
             OrderBy = select.OrderBy |> List.map (fun (expression, direction) -> bindOrderExpression columnIndex qualifiers orderProjections expression, direction) }
 
-    match validateOnlyFullGroupBy store registry dbName columns qualifiers validationSelect with
+    match validateGroupedQuery store registry dbName columns qualifiers validationSelect with
     | Error(code, message) -> Err(code, message), [], []
     | Ok() ->
 
@@ -26955,7 +26976,7 @@ and private runGroupedWindowSelect
     : QueryResult * ColumnMetadata list * Value[] list =
     let columnIndex = columnIndexOf columns
 
-    match validateOnlyFullGroupBy store registry dbName columns qualifiers select with
+    match validateGroupedQuery store registry dbName columns qualifiers select with
     | Error(code, message) -> Err(code, message), [], []
     | Ok() ->
 
@@ -32739,9 +32760,7 @@ let private explainOutputScope registry (query: SelectStmt) clause (scope: Expla
         if clause <> HavingClause then Set.empty
         else
             let groups = query.GroupBy |> List.choose (resolveGroupByRef context.ColumnIndex projections >> Result.toOption)
-            (projections |> List.map _.Expression) @ groups
-            |> List.choose (tryDirectColumnForExpr context >> Option.map fst)
-            |> Set.ofList
+            havingOutputPositions (tryDirectColumnForExpr context >> Option.map fst) projections groups
     { scope with Context = aliases context None; OutputPositions = positions }
 
 let rec private explainOuterReference scope expression =
