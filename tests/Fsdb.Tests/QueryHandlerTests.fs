@@ -17279,6 +17279,27 @@ let tests =
               canLock 3 false
               run reader "ROLLBACK" |> ignore
 
+          testCase "forced secondary indexes recognize implied bounds and impossible comparisons"
+          <| fun _ ->
+              let initial =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE o(pk INT PRIMARY KEY,owner INT,tenant INT NOT NULL,flag INT)"
+                        "INSERT INTO o VALUES(1,10,10,10),(2,11,10,20),(3,20,20,30),(4,99,30,40),(5,NULL,50,50)" ]
+              let reader = readerBeforeOwnerIndex initial "KEY u(tenant,owner)"
+              let query predicate = handle reader $"SELECT SUM(flag) FROM o FORCE INDEX(u) WHERE {predicate}" |> snd
+              for predicate in
+                  [ "tenant=owner AND owner=10"; "tenant=pk AND pk=owner AND owner=10"
+                    "tenant=owner AND owner>10"; "owner>tenant AND owner=10"; "tenant<=>owner AND owner=10"
+                    "tenant=owner+0 AND owner=10"; "tenant>1" ] do
+                  TestSupport.Sql.expectError 1412 (query predicate) predicate
+              for predicate in [ "tenant=owner AND owner=10 AND tenant=12"; "tenant<=>owner AND owner=10 AND tenant=12" ] do
+                  Expect.equal (query predicate) (ResultSet([ "SUM(flag)" ], [ [ None ] ])) predicate
+              Expect.equal (query "tenant=owner") (ResultSet([ "SUM(flag)" ], [ [ Some "40" ] ])) "no inferred bound"
+              TestSupport.Sql.expectError 1412 (query "owner<>tenant AND owner=10") "covered comparison"
+              Expect.equal (query "flag<>tenant AND flag=10")
+                  (ResultSet([ "SUM(flag)" ], [ [ None ] ])) "uncovered reversed inequality"
+              TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
+
           testCase "the read view accounts for outer columns used only by a scalar subquery"
           <| fun _ ->
               let initial =

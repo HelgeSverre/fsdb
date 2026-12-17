@@ -18435,7 +18435,11 @@ and private snapshotIndexReadError store registry dbName (table: Table) tref (se
     if unavailable.IsEmpty || metadataProbe.Value || planningProbe.Value
        || (not select.CalculateFoundRows && zeroLimitWithoutOffset select.Limit select.Offset) then None
     else
-        let impossible = predicateCannotMatch store registry dbName select.Where
+        let impossible =
+            predicateCannotMatch store registry dbName select.Where
+            || (select.Joins.IsEmpty
+                && (inferredScanConditions store registry dbName table tref select.Where
+                    |> List.exists (Some >> predicateCannotMatch store registry dbName)))
         let impossibleIndexRange =
             let bounds = lazy (rangeLookupBounds BareOrQualifiedColumn store registry table tref select.Where)
             unavailable |> List.forall (fun name ->
@@ -18549,9 +18553,59 @@ and private spansTable = function
     | RangeAccess range -> range.RangeRowCount = range.TableRowCount
     | _ -> false
 
+// Only ordinary equalities carry range bounds across columns. A null-safe
+// equality to a known non-NULL integer can still bind a direct comparison.
+// These facts choose an index. The original predicate decides membership.
+and private inferredScanConditions store registry dbName (table: Table) tref where =
+    let terms =
+        match where with
+        | Some(BinOp(And, _, _) as predicate) when localScanFilter table tref predicate -> conjuncts predicate
+        | _ -> []
+    let column expression =
+        localScanColumn table tref expression
+        |> Option.filter (fun definition -> isExactIntegerIndexType definition.Type)
+        |> Option.map _.Name
+    let literal = function
+        | LiteralValue((VInt _ | VUInt _) as value) -> Some value
+        | _ -> None
+    let connected =
+        terms
+        |> List.choose (function
+            | BinOp(Eq, left, right) -> Option.map2 (fun a b -> a, b) (column left) (column right)
+            | _ -> None)
+        |> equivalentKeys
+    let pins =
+        terms
+        |> List.choose (tryEqualityBinding column literal)
+        |> List.collect (fun (name, op, _, value) ->
+            connected name |> Set.toList |> List.map (fun key -> key, (op, value)))
+        |> Map.ofList
+    let context = lazy (contextFactory store registry dbName Map.empty Map.empty None [||])
+    let bind expression = column expression |> Option.bind (fun name -> Map.tryFind name pins)
+    let value = function
+        | BinOp((Add | Sub as op), source, (LiteralValue(VInt _) as amount)) ->
+            match bind source with
+            | Some(Eq, value) -> tryClosedNumericValue context.Value (BinOp(op, Lit value, amount))
+            | _ -> None
+        | other -> literal other |> Option.orElseWith (fun () -> bind other |> Option.map snd)
+    let bounds source comparison =
+        match column source with
+        | None -> []
+        | Some name -> connected name |> Set.toList |> List.map (Col >> comparison)
+    let infer = function
+        | BinOp((Eq | NullSafeEq | Neq | Lt | Lte | Gt | Gte as op), left, right) ->
+            match value left, value right with
+            | Some a, Some b -> [ BinOp(op, Lit a, Lit b) ]
+            | None, Some b -> bounds left (fun key -> BinOp(op, key, Lit b))
+            | Some a, None -> bounds right (fun key -> BinOp(op, Lit a, key))
+            | _ -> []
+        | _ -> []
+    (pins |> Map.toList |> List.map (fun (name, (_, value)) -> BinOp(Eq, Col name, Lit value)))
+    @ (terms |> List.collect infer)
+
 // A forced secondary range can open a composite index even when there
 // is no single-column range iterator for its leading part.
-and private forcedScanBound store registry table tref (index: IndexDef) where =
+and private forcedScanBound store registry dbName table tref (index: IndexDef) where =
     match index.KeyColumns with
     | leading :: _ when leading.Transform.IsNone ->
         let matches name = equalsIgnoreCase name leading.Name
@@ -18559,11 +18613,16 @@ and private forcedScanBound store registry table tref (index: IndexDef) where =
             | IsNotNull column ->
                 localScanColumn table tref column
                 |> Option.exists (fun definition -> definition.Nullable && matches definition.Name)
-            | BinOp(Neq, column, LiteralValue _) | BinOp(Neq, LiteralValue _, column) ->
+            // With the key on the right, <> needs every predicate column in the index.
+            | BinOp(Neq, LiteralValue _, _) when not (indexCoversExpressions table None (Option.toList where) index.Name) -> false
+            | BinOp((Eq | Neq | NullSafeEq), column, LiteralValue(VInt _ | VUInt _))
+            | BinOp((Eq | Neq | NullSafeEq), LiteralValue(VInt _ | VUInt _), column) ->
                 localScanColumn table tref column |> Option.exists (fun definition -> matches definition.Name)
             | _ -> false
-        optionalConjuncts where |> List.exists bound
-        || (rangeLookupBounds BareOrQualifiedColumn store registry table tref where |> List.exists (fun b -> matches b.Column))
+        let conditions = optionalConjuncts where @ inferredScanConditions store registry dbName table tref where
+        conditions |> List.exists bound
+        || (rangeLookupBounds BareOrQualifiedColumn store registry table tref (combineConjuncts conditions)
+            |> List.exists (fun b -> matches b.Column))
     | _ -> false
 
 and private snapshotScanIndexes store registry dbName (table: Table) (tref: TableRef) (select: SelectStmt) =
@@ -18574,7 +18633,7 @@ and private snapshotScanIndexes store registry dbName (table: Table) (tref: Tabl
     let forced () =
         match table.Indexes |> List.filter (fun index -> index.Kind = BTree && isForcedIndex IndexJoin tref index.Name) with
         | [ index ] when snapshotIndexCovers store dbName table select index.Name
-                         || forcedScanBound store registry table tref index select.Where -> [ index.Name ]
+                         || forcedScanBound store registry dbName table tref index select.Where -> [ index.Name ]
         | _ -> []
     let unordered = select.GroupBy.IsEmpty && List.forall (fst >> isScalarSubquery) select.OrderBy
     match select.Where |> Option.bind (snapshotNullSafeKey table tref) with
