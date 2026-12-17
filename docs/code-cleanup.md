@@ -377,3 +377,57 @@ checks Linux Release tests, package consumption and Debug branch coverage
 for each pushed revision. R5 and the [remaining plan differences](../torture/findings/2026-12-17-covering-scans.md#remaining-differences)
 limit the scope of this result. The concurrency tests exercise selected
 interleavings.
+
+## Dependent index selection
+
+This review starts at `cdb9038e` with a clean tree. It covers direct
+single-table equality subqueries in [Executor](../src/Fsdb/Engine/Executor.fs)
+plus prepared binding in [QueryHandler](../src/Fsdb/Wire/QueryHandler.fs)
+and the SQL and plan tests in [QueryHandlerTests](../tests/Fsdb.Tests/QueryHandlerTests.fs).
+The SQL, public facade, key catalog, statement memo and wire formats already
+existed. The new private planning helpers belong to this change. Storage
+publication, write scheduling, joined and ordered lookups, spatial and
+full-text algorithms, public package APIs and release configuration stay
+outside this review.
+
+### Transitions and ownership
+
+| State and entry point | Guard and effect | Outcome and recovery | Checks |
+| --- | --- | --- | --- |
+| D1. An indexed subquery binds a predicate | Resolve the inner table first. Match supported equalities against visible, permitted keys by uniqueness, matched width and full-key coverage and bind values in key order. | A full unique match may accept multiple NULLs under `<=>`. A missing leading part can leave only a covering scan. A literal-only key keeps the ordinary access path. | P1, P2 |
+| D2. A reader pins a consistent snapshot, then a writer adds a key | The table identity and column names own the statement's cached key candidates. Each probe supplies its own outer values. | An unavailable selected key raises 1412. The reader can retry with another permitted key or roll back. Metadata probes and zero limits without offsets skip the check. | P1, P3 |
+| D3. A unique parent lookup supplies constants | Resolve the output and apply WHERE, check HAVING subqueries, then apply HAVING before checking projection and sort subqueries. A unique inner key can open even in a skipped branch. | A missing parent or failed filter opens no inner key. A binding error retains priority. An ordinary variable parent leaves the branch lazy. | P1, P3 |
+| D7. A single-table query binds ungrouped HAVING | Resolve its column references and aliases against the expanded projection. Leave nested SELECT scopes to their own binder. | A missing reference returns 1054 before D3, including on empty input. | P1, P3 |
+| D4. EXPLAIN consumes a dependent access | Render ordered references, key width, residual filters and coverage independently of the outer access. | Producing a plan reads no outer values. The statement discards the memo on completion. | P2, P3 |
+| D5. A prepared statement binds its dependencies | PREPARE resolves current definitions under the temporary catalog. It does not pin a new snapshot. EXECUTE binds parameters and checks the selected key against any existing snapshot. | Rebinding after a column or key change refreshes dependencies. Retrying on the same snapshot repeats the check. | P1, P3 |
+| D6. A small table offers a point lookup | A complete unique equality retains its key. A forced NULL probe can still require a secondary key. | A partial or nonunique lookup can fall back to a scan. Ignored indexes remain ineligible. | P1, P3 |
+
+There is no new background work, persistent state, lock acquisition or
+retry loop. The executor uses the existing statement boundary. Read errors
+leave the transaction open.
+
+### Findings
+
+| ID | Reachable behavior | Owner and treatment | Evidence |
+| --- | --- | --- | --- |
+| D1–D2 | A writer added an index after a snapshot. The reader returned stale rows through a dependent probe where MySQL returned 1412. Competing primary keys and excluded indexes must remain usable. | Match keys before evaluating the first outer value. Separate a genuine constant lookup from a row that happens to contain NULL. | P1, P3 |
+| D3 | The first constant-parent implementation could check the inner key before rejecting the parent or reporting an unknown field. | Check the actual qualifying row at projection time. | P1, P3 |
+| D7 | An ungrouped HAVING could read an unprojected column or open a unique key before reporting an unknown name. | Bind direct output columns and aliases in the metadata pass, including when no parent rows qualify. The previous per-row test used an invalid MySQL query. It now tests row filtering and the 1054 error separately. | P1, P3 |
+| D4 | A scalar predicate, sort or HAVING could hide a covering scan. The inner lookup appeared as a table scan. | Share the selected key with EXPLAIN and preserve the existing behavior for unrelated secondary lookups. | P2, P3 |
+| D5 | PREPARE rejected a known late index with 1176. | Bind preparation and dependency capture to the same current catalog as consistent reads, without recording a first read. | P1, P3 |
+| D6 | The small-table fallback dropped unique equalities and missed forced NULL probes. | Check the selected point key independently of the table size. | P1, P3 |
+
+### Checks and review snapshots
+
+| Evidence | Scope | Baseline | Candidate |
+| --- | --- | --- | --- |
+| P1 | Native Release CLI, MySQL 8.4.11, two independent connections and an in-place index build | Engine through `364f273a`, unchanged through the baseline, DLL SHA-256 prefix `6f2705b0384d` | Rows and error replies for direct lookups, NULL bounds, competing keys, expression order and skipped branches |
+| P2 | Same CLI, ordinary queries and EXPLAIN | Compare rows and warnings separately from estimates and access details | Correlated equality, partial and composite keys, hints, direct and aliased columns |
+| P3 | Expecto Debug and CI | The three new SQL regressions failed against baseline source. Additional failing assertions reproduced early rejection in the first draft. | `just test` with the `read view`, `EXPLAIN` and `correlated` filters, then `just check` |
+
+| Round | Snapshot | Three review areas | Outcome |
+| --- | --- | --- | --- |
+| State discovery | `74724faf` plus patch SHA-256 prefix `639c7ccd` | Snapshot lifecycle, memo and transaction scope, plan consumers | The review suggested duplicate bindings and constant parents in additional clauses. New probes exposed D3. An existing secondary lookup test caught an overly broad D4 change. |
+| State challenge | `cf10da12` plus patch `be773524`, code committed in `70451751` | Clause timing, prepared dependencies and retries, consumer coverage | Confirmed D3 on a rejected projected HAVING condition. Clarified key preference in D1. The two outstanding prepared controls matched after D6. |
+| State verification | `70451751` plus patch `abfe593a`, code committed in `c6546d63` | D3 execution, retry and failure ordering, coverage | The projected HAVING controls matched. A challenge to invalid-column precedence reproduced D7 and triggered another review. |
+| State verification after D7 | `089ed921` | Single-table visibility, metadata effects, caller coverage | Reviewed the D7 delta against D3. The 13 HAVING and 10 read-view tests passed. Projection, invalid-column and clause controls all matched the oracle. |
