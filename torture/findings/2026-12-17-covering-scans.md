@@ -135,7 +135,9 @@ The following checks overlap with the main comparison.
   index visibility. The separate 160-case schema-change comparison went
   from 12 differences to zero. A further 30 cases with scalar subqueries
   went from 13 differences to zero on rows and errors. Sixteen of these
-  queries still had different diagnostic plans.
+  queries still had different diagnostic plans. The [dependent index
+  follow-up](2026-12-17-dependent-indexes.md) closed those outer-plan
+  differences and the four correlated inner lookups listed below.
 - Five index layouts retained the same results after replacements, rollbacks,
   replay of the live WAL and restart after a clean shutdown.
 - All 127 plan field descriptions and 12 binary prepared-execution samples

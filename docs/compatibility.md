@@ -90,6 +90,16 @@ values even though no predicate narrows the search. The tabular format
 returns numeric `id`, `rows` and `filtered` fields. Estimates and some
 correlated plans can still differ from MySQL.
 
+For [dependent equality lookups](../torture/findings/2026-12-17-dependent-indexes.md),
+`ref` lists constants and outer columns in index order. A unique key can
+produce `eq_ref` when at most one row can match. A partial key or a
+null-safe lookup that can match several NULLs can produce `ref`.
+
+An ungrouped single-table `HAVING` may use an output alias or a directly
+selected column. For example, `SELECT id, v+1 AS x FROM t HAVING x>5`
+can filter on `x`. Filtering on `v` there raises 1054 unless the projection
+also exposes `v`.
+
 Planner regressions pair each accelerated predicate with a scan-only twin and
 check the selected access through `EXPLAIN`. Literal values and the supported
 row-independent numeric expressions are exercised across equality, `IN`,
@@ -241,7 +251,10 @@ can keep locks on earlier entries until the transaction ends.
 
 A consistent snapshot can reject a covering index created later with error
 1412. Coverage includes outer columns needed by scalar subqueries, even
-when they appear only in `WHERE`, `HAVING` or `ORDER BY`.
+when they appear only in `WHERE`, `HAVING` or `ORDER BY`. The same check
+applies to the selected inner key of a dependent lookup. A prepared query
+can bind a hint naming a new index and then fail at execution if it uses
+that index. Preparing the query alone does not establish a read view.
 
 Ordinary transactions retain metadata locks on opened permanent tables.
 Conflicting DDL waits for release, and eligible locks acquired after a

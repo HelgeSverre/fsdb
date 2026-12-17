@@ -218,6 +218,16 @@ matching-collation text `IN` lists bound to direct outer columns or literals
 reuse statement-local equality keys. [Multiple compatible materialized `IN`
 predicates](torture/findings/2026-10-15-correlated-materialized-in-intersection.md)
 intersect their candidate rows before residual evaluation.
+
+[Dependent equality plans](torture/findings/2026-12-17-dependent-indexes.md)
+report outer and literal references in key order for direct scalar subqueries.
+A complete unique equality can use `eq_ref`. A leading prefix or a nullable
+key that can match several NULLs uses `ref`. Estimates, some HAVING
+references and competing access paths still differ. On a single table,
+ungrouped HAVING can use output aliases and directly projected columns.
+Mentioning a column only inside a projected expression does not expose it
+as a separate output.
+
 [Routine-variable shadowing](torture/findings/2026-10-17-routine-variable-index-probes.md)
 now keeps bare names out of physical index pins and pass-through derived
 projections when a stored-routine parameter or local has that name; qualified
@@ -1107,7 +1117,11 @@ without ending the transaction. A plan that eliminates the read can
 still return an empty result.
 Audited single-table SELECTs now distinguish inherited B-tree keys from
 new keys, including renames, covering scans, point misses, and ordered
-limits. Single-table locking reads also check the selected key before
+limits. For [dependent subqueries](torture/findings/2026-12-17-dependent-indexes.md),
+a constant parent can make an inner unique lookup eligible before deciding
+which projection branch to evaluate. Prepared hints can name a new key.
+Execution still checks whether the snapshot permits the chosen access.
+Single-table locking reads also check the selected key before
 acquiring row locks while keeping current row versions for clustered
 reads. Direct UPDATE and DELETE bind current index hints and reject
 unavailable access paths before taking row locks. Values-based inserts
