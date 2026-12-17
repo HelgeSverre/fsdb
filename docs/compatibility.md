@@ -327,9 +327,10 @@ from an edge, [a line can intersect without touching, crossing or lying
 within the polygon](../torture/findings/2026-12-16-geographic-ring-position.md#a-line-beside-a-hole).
 For a line very close to a north–south edge, [reversing the line can
 change the result](../torture/findings/2026-12-16-geographic-meridian-turns.md).
-Fsdb can still differ from MySQL when the line extends past both ends
-of that edge. Near a hole or a segment endpoint,
-[MySQL results can vary by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
+This also applies when the line [extends past one or both corners](../torture/findings/2026-12-17-geographic-line-extensions.md).
+For two nearby north–south lines, `ST_Touches` can still differ from
+MySQL. Near a hole or a segment endpoint, [MySQL results can vary
+by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
 
 For geographic predicates, [point-only collections](../torture/findings/2026-12-16-geographic-point-predicates.md)
 can include nested points, multipoints and empty members. The first

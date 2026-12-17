@@ -632,7 +632,7 @@ limited derived sources and limited or `TEMPTABLE` views use the exposed alias.
 
 | Missing family | Functions | Impact |
 |---|---|---|
-| Remaining spatial behavior | Geographic point sets use member positions for crossing. Audited predicates cover [line/line](torture/findings/2026-10-11-geographic-line-topology-oracle.md), [line/polygon](torture/findings/2026-10-11-geographic-line-polygon-topology.md) and [polygon/polygon](torture/findings/2026-10-11-geographic-polygon-topology.md) pairs. [Near-hole contacts and a short GRS 1980 distance](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences) still differ. Coverage remains partial for near-tangent crossings, geodesic paths, non-point topology and other reference systems. | low |
+| Remaining spatial behavior | Geographic point sets use member positions for crossing. Audited predicates cover [line/line](torture/findings/2026-10-11-geographic-line-topology-oracle.md), [line/polygon](torture/findings/2026-10-11-geographic-line-polygon-topology.md) and [polygon/polygon](torture/findings/2026-10-11-geographic-polygon-topology.md) pairs. [Touches between nearby meridians and a short GRS 1980 distance](torture/findings/2026-12-17-geographic-line-extensions.md#remaining-differences) still differ. Coverage remains partial for near-tangent crossings, geodesic paths, non-point topology and other reference systems. | low |
 
 The [November 26 geographic relation recheck](torture/findings/2026-11-06-geographic-residual-vertex-audit.md#november-26-line-relation-recheck)
 matches all 448 original near-edge line/polygon cases and all 5,000
@@ -661,8 +661,9 @@ show why a rounded distance of zero cannot decide intersection.
 The [meridian turn comparison](torture/findings/2026-12-16-geographic-meridian-turns.md)
 matches the 2,808 directed line/polygon cases and 1,080 point cases in
 the [ring sample](torture/findings/2026-12-16-geographic-ring-position.md)
-on Linux and macOS ARM64. Lines that extend past both ends of a nearby
-edge can still report an extra touch or the wrong crossing. The
+on Linux and macOS ARM64. The [extended line comparison](torture/findings/2026-12-17-geographic-line-extensions.md)
+also matches lines that pass one or both ends of a nearby polygon edge.
+Two lines on nearby meridians can still disagree on `ST_Touches`. The
 [earlier 13,784 distance comparisons](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences)
 found one macOS difference of at least a centimetre. Both Linux runs
 agreed within that tolerance.
@@ -3906,9 +3907,10 @@ implementation effort:
    now reports boundary contact. The [offset recheck](torture/findings/2026-12-16-geographic-ring-position.md#a-line-beside-a-hole)
    matches the original seven meridians beside a hole, including
    intersection without touching, crossing or containment. Directed
-   turns cover a single segment beside a continuous chain of meridian
-   edges. [Lines extending past both ends](torture/findings/2026-12-16-geographic-meridian-turns.md#remaining-differences)
-   still differ in some cases.
+   turns cover a single segment beside a chain of meridian edges,
+   including [lines extending beyond the chain](torture/findings/2026-12-17-geographic-line-extensions.md).
+   A separate hole or notch crossing the line still requires the general
+   polygon test.
    The [point-distance decomposition](torture/findings/2026-10-14-geographic-edge-topology-audit.md#point-distance-decomposition-2026-11-04)
    traced the original 34 near-hole differences to the standalone hole line.
    [Endpoint ordering](torture/findings/2026-11-04-geographic-cross-track-trial.md#meridian-endpoint-ordering-follow-up),
@@ -3917,8 +3919,8 @@ implementation effort:
    narrowed the differences. The [winding control](torture/findings/2026-11-06-geographic-polar-hole-current-head.md)
    exposed regressions when all holes used standalone-ring orientation.
    The [platform comparison](torture/findings/2026-12-16-geographic-linux-distances.md)
-   now matches the original point and line samples. It records remaining
-   differences for lines just inside holes and a near-endpoint distance.
+   matches the original point and line distance samples. A short
+   near-endpoint distance in SRID 4258 still differs on macOS ARM64.
    [Shared-endpoint and Sjöberg corrections](torture/findings/2026-11-17-geographic-intersection-fix.md)
    fixed two long-edge failures in the earlier 300-ring validity corpus.
    The expanded 3,000-ring corpus agrees.

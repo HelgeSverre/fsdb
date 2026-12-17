@@ -32,11 +32,12 @@ polygon. When there are no turns, the position of the first point
 determines the result. Winding and turn classification now share the
 same bearing calculation.
 
-This rule applies to a single segment beside a single polygon. A chain
-of edges on the same longitude must span the segment, even if the ring
-starts midway along the chain. Fsdb checks the edges at both ends. If
-another boundary could intersect the line, fsdb uses the general polygon
-test so that a narrow hole or notch can still produce a crossing.
+This comparison covered a single segment beside a single polygon. At
+the time, a chain of edges on the same longitude had to span the segment,
+even if the ring started midway along the chain. Fsdb checks the edges
+at both ends. If another boundary could intersect the line, fsdb uses
+the general polygon test so that a narrow hole or notch can still
+produce a crossing.
 
 ## Comparison with MySQL 8.4.11
 
@@ -83,8 +84,9 @@ macOS multipoint equality differences.
 All remaining disagreements in the table involve lines extending
 beyond both ends of the nearby edge. In the example above replace the
 line with `LINESTRING(61.75 2.999999999999999,64.25 2.999999999999999)`.
-MySQL returns `0, 0, 0, 0`. Fsdb returns `1, 1, 0, 0`. The extra touch
-and other crossing differences in this group remain open.
+MySQL returned `0, 0, 0, 0`. Fsdb returned `1, 1, 0, 0`. The
+[extended line comparison](2026-12-17-geographic-line-extensions.md)
+now matches this example and the other line/polygon cases in the table.
 
 The original 252-case meridian group also records seven diagnostic
 columns outside its line/polygon score. Comparing all 11 columns reduced
