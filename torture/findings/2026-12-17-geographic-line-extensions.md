@@ -91,9 +91,9 @@ covered line pairs and ring and polygon validity.
 ## Remaining differences
 
 The 252 meridian queries in the original sample include seven additional
-diagnostic columns. On each platform 66 rows still differ in one of
-those columns, `ST_Touches` between two lines. MySQL returns 1 and fsdb
-returns 0 for this pair.
+diagnostic columns. At `c2490167`, 66 rows on each platform differed in
+one of those columns, `ST_Touches` between two lines. MySQL returned 1
+and fsdb returned 0 for this pair.
 
 ```sql
 SELECT ST_Touches(
@@ -103,5 +103,6 @@ SELECT ST_Touches(
 ```
 
 The [short GRS 1980 distance](2026-12-16-geographic-linux-distances.md#remaining-differences)
-also remains open. For that query MySQL returns zero on both platforms.
-Fsdb returns zero on Linux ARM64 and about 0.09535 metres on macOS ARM64.
+also differed on macOS ARM64. The [line contact follow-up](2026-12-17-geographic-line-contacts.md)
+matches all 66 diagnostic rows and returns zero for that distance on
+both ARM64 platforms.

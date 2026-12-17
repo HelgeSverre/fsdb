@@ -632,7 +632,7 @@ limited derived sources and limited or `TEMPTABLE` views use the exposed alias.
 
 | Missing family | Functions | Impact |
 |---|---|---|
-| Remaining spatial behavior | Geographic point sets use member positions for crossing. Audited predicates cover [line/line](torture/findings/2026-10-11-geographic-line-topology-oracle.md), [line/polygon](torture/findings/2026-10-11-geographic-line-polygon-topology.md) and [polygon/polygon](torture/findings/2026-10-11-geographic-polygon-topology.md) pairs. [Touches between nearby meridians and a short GRS 1980 distance](torture/findings/2026-12-17-geographic-line-extensions.md#remaining-differences) still differ. Coverage remains partial for near-tangent crossings, geodesic paths, non-point topology and other reference systems. | low |
+| Remaining spatial behavior | Geographic point sets use member positions for crossing. Audited predicates cover [line/line](torture/findings/2026-10-11-geographic-line-topology-oracle.md), [line/polygon](torture/findings/2026-10-11-geographic-line-polygon-topology.md) and [polygon/polygon](torture/findings/2026-10-11-geographic-polygon-topology.md) pairs. [Nearby meridians](torture/findings/2026-12-17-geographic-line-contacts.md) can be disjoint at zero distance. The two-vertex sample now agrees with MySQL. Coverage remains partial for near-tangent crossings, geodesic paths, non-point topology and other reference systems. | low |
 
 The [November 26 geographic relation recheck](torture/findings/2026-11-06-geographic-residual-vertex-audit.md#november-26-line-relation-recheck)
 matches all 448 original near-edge line/polygon cases and all 5,000
@@ -663,10 +663,11 @@ matches the 2,808 directed line/polygon cases and 1,080 point cases in
 the [ring sample](torture/findings/2026-12-16-geographic-ring-position.md)
 on Linux and macOS ARM64. The [extended line comparison](torture/findings/2026-12-17-geographic-line-extensions.md)
 also matches lines that pass one or both ends of a nearby polygon edge.
-Two lines on nearby meridians can still disagree on `ST_Touches`. The
-[earlier 13,784 distance comparisons](torture/findings/2026-12-16-geographic-linux-distances.md#remaining-differences)
-found one macOS difference of at least a centimetre. Both Linux runs
-agreed within that tolerance.
+The [line contact comparison](torture/findings/2026-12-17-geographic-line-contacts.md#comparison-with-mysql-8411)
+now matches all 66 earlier `ST_Touches` differences and all nine outputs
+for 62,684 two-vertex line pairs on each ARM64 platform. All 13,784
+earlier distance cases and 10,287 additional point-to-line cases agree
+within a centimetre. Near-coincident multipart paths need separate checks.
 
 [`ST_DISTANCE_SPHERE` with a large finite radius](torture/findings/2026-10-17-spherical-radius-overflow.md)
 now retains finite and zero point-set distances and reports MySQL error 3049
@@ -3795,8 +3796,9 @@ implementation effort:
    resolve both recorded global ring disagreements, including the missed
    crossing's 183.6 km distance error. The three-seed, 3,000-ring corpus now
    agrees with MySQL, as do 1,000 shared-endpoint triples and 3,000 independent
-   line pairs across WGS 84, GRS 1980, and Clarke 1866. A common proper-crossing
-   predicate feeds line topology, line distance, and simple-ring validity.
+   line pairs across WGS 84, GRS 1980, and Clarke 1866. The
+   [two-vertex line strategy](torture/findings/2026-12-17-geographic-line-contacts.md#how-fsdb-decides-contact)
+   tests both directed arcs and applies geographic bounds to the predicates.
    [Geographic point-set overlays](torture/findings/2026-11-25-geographic-point-overlays.md)
    cover point membership on lines and in polygons, including hole boundaries.
    [Geographic line-string overlays](torture/findings/2026-10-11-geographic-line-topology-oracle.md#geographic-line-string-overlays)
@@ -3919,8 +3921,9 @@ implementation effort:
    narrowed the differences. The [winding control](torture/findings/2026-11-06-geographic-polar-hole-current-head.md)
    exposed regressions when all holes used standalone-ring orientation.
    The [platform comparison](torture/findings/2026-12-16-geographic-linux-distances.md)
-   matches the original point and line distance samples. A short
-   near-endpoint distance in SRID 4258 still differs on macOS ARM64.
+   matches the original point and line distance samples. The
+   [projection follow-up](torture/findings/2026-12-17-geographic-line-contacts.md#point-to-line-distance)
+   resolved the short SRID 4258 distance on macOS ARM64.
    [Shared-endpoint and Sjöberg corrections](torture/findings/2026-11-17-geographic-intersection-fix.md)
    fixed two long-edge failures in the earlier 300-ring validity corpus.
    The expanded 3,000-ring corpus agrees.

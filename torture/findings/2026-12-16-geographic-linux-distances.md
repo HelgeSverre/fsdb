@@ -19,10 +19,10 @@ SELECT ST_Distance(
 
 ## How the distance is computed
 
-Fsdb resolves exact endpoints and points inside the latitude bounds of a
-meridian segment before projecting. A repeated endpoint reduces the segment
-to a single vertex. For points on one meridian the arc calculation precedes
-the near-equality check. This preserves the roughly 1.106 nanometres between
+Fsdb resolves exact endpoints before projecting. A repeated endpoint
+reduces the segment to a single vertex. For points on one meridian the
+arc calculation precedes the near-equality check. This preserves the
+roughly 1.106 nanometres between
 `POINT(0 1)` and `POINT(0.00000000000001 1)` in EPSG 4326.
 
 For an interior projection, fsdb converts the coordinates using the
@@ -106,6 +106,8 @@ for the focused regressions without a MySQL installation.
 The extra distance sample found one near-endpoint case in SRID 4258.
 MySQL returned zero on all three platforms. Fsdb returned zero on Linux
 and 0.09534668596559202 metres on macOS, unchanged from the baseline.
+The [projection follow-up](2026-12-17-geographic-line-contacts.md#point-to-line-distance)
+now returns zero on both ARM64 platforms.
 
 ```sql
 SELECT ST_Distance(
@@ -121,7 +123,8 @@ The wider relation sweep also found lines just inside the longitude
 bounds of a hole. For this example MySQL returned 1 for both predicates
 and fsdb returned 0 for both on all three platforms. The
 [ring contact follow-up](2026-12-16-geographic-ring-position.md) now
-matches both predicates and records a remaining case near the other corner.
+matches both predicates. The [meridian turn comparison](2026-12-16-geographic-meridian-turns.md)
+covers the case near the other corner.
 
 ```sql
 SELECT ST_Touches(l, a), ST_Intersects(l, a)

@@ -93,4 +93,6 @@ columns outside its line/polygon score. Comparing all 11 columns reduced
 the number of differing rows from 80 to 66 on each platform. All 66
 involve `ST_Touches` between **two lines**. For example, MySQL reports
 a touch between `LINESTRING(0.5 0.500000000000001,2 0.500000000000001)`
-and `LINESTRING(0.5 0.5,3.5 0.5)` in SRID 4326. Fsdb reports no touch.
+and `LINESTRING(0.5 0.5,3.5 0.5)` in SRID 4326. Fsdb previously missed
+that touch. The [line contact follow-up](2026-12-17-geographic-line-contacts.md)
+matches all 11 columns for all 252 queries on both ARM64 platforms.

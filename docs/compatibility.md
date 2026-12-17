@@ -328,9 +328,10 @@ within the polygon](../torture/findings/2026-12-16-geographic-ring-position.md#a
 For a line very close to a north–south edge, [reversing the line can
 change the result](../torture/findings/2026-12-16-geographic-meridian-turns.md).
 This also applies when the line [extends past one or both corners](../torture/findings/2026-12-17-geographic-line-extensions.md).
-For two nearby north–south lines, `ST_Touches` can still differ from
-MySQL. Near a hole or a segment endpoint, [MySQL results can vary
-by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
+For [two nearby north–south lines](../torture/findings/2026-12-17-geographic-line-contacts.md),
+a small shift in longitude can change a touch into a disjoint pair
+while the distance stays zero. Near a hole or a segment endpoint,
+[MySQL results can vary by platform](../torture/findings/2026-12-16-geographic-linux-distances.md).
 
 For geographic predicates, [point-only collections](../torture/findings/2026-12-16-geographic-point-predicates.md)
 can include nested points, multipoints and empty members. The first

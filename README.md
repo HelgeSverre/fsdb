@@ -610,6 +610,8 @@ current boundaries live in [GAPS.md](GAPS.md).
   geographic point, line, and polygon distances, line length, projected
   distance and length in 3857 and 3395, and spherical point and multipoint
   distances. Supported units and axis order depend on the reference system.
+  Use `ST_Intersects` to test whether geographic lines meet. Even
+  [disjoint lines can have zero measured distance](torture/findings/2026-12-17-geographic-line-contacts.md).
 - Writes and schema: `INSERT`, `INSERT ... SELECT`, `REPLACE`, multi-table
   `UPDATE`/`DELETE`, generated columns, foreign keys, HASH partition metadata,
   persisted database character defaults, atomic multi-pair and cross-database table renames, foreign-server catalog
