@@ -3763,16 +3763,18 @@ let private collectWindowFuncs (expr: Expr) : Expr list =
         expr
     |> List.rev
 
-let private windowSpecifications (select: SelectStmt) =
+let private selectedWindows (select: SelectStmt) =
+    (select.Projections |> List.collect (_.Expression >> collectWindowFuncs))
+    @ (select.OrderBy |> List.collect (fst >> collectWindowFuncs))
+
+let private windowSpecifications (select: SelectStmt) windows =
     let inlineSpecs =
-        (select.Projections |> List.map _.Expression) @ (select.OrderBy |> List.map fst)
-        |> List.collect collectWindowFuncs
-        |> List.choose (function WindowOver(_, OverSpec spec) -> Some("<unnamed window>", spec) | _ -> None)
+        windows |> List.choose (function WindowOver(_, OverSpec spec) -> Some("<unnamed window>", spec) | _ -> None)
     inlineSpecs @ select.Windows
 
-let private windowKeyBindings select =
-    windowSpecifications select |> List.map snd
-    |> List.collect (fun spec ->
+let private windowKeyBindings select windows =
+    windowSpecifications select windows
+    |> List.collect (fun (_, spec) ->
         (spec.PartitionBy |> List.map (fun expression -> WindowPartitionClause, expression))
         @ (spec.OrderBy |> List.map (fun (expression, _) -> WindowOrderClause, expression)))
 
@@ -12954,7 +12956,7 @@ and private describeQueryColumnDescriptorsInScope
                         | None, _ -> Ok()) expression)
 
             let windowReferences =
-                windowKeyBindings select
+                windowKeyBindings select (selectedWindows select)
                 |> traverse (fun (clause, expression) ->
                     validateExpression seen dbName cteMap (scope :: outerScopes)
                         (resolveReference (scope :: outerScopes) (clauseLabel clause)) expression)
@@ -26292,7 +26294,7 @@ and private validateGroupedQuery
                     |> traverse id
                     |> Result.map ignore)
             |> Result.bind (fun () ->
-                windowSpecifications select
+                windowSpecifications select (selectedWindows select)
                 |> traverse (fun (name, spec) ->
                     let clause = $"PARTITION BY or ORDER BY clause of window '{name}'"
                     let check keys =
@@ -27104,9 +27106,10 @@ and private runGroupedWindowSelect
 
         let rewriteOrder (expression, direction) = rewriteGroupedExpression expression, direction
         let rewriteWindow (name, spec: WindowSpec) =
-            name, { spec with
-                        PartitionBy = List.map rewriteGroupedExpression spec.PartitionBy
-                        OrderBy = List.map rewriteOrder spec.OrderBy }
+            name,
+            { spec with
+                PartitionBy = List.map rewriteGroupedExpression spec.PartitionBy
+                OrderBy = List.map rewriteOrder spec.OrderBy }
 
         let outerSelect =
             { select with
@@ -27146,10 +27149,7 @@ and private runWindowedSelect
     // carries one (`SELECT v FROM t ORDER BY LAG(v) OVER (...)`), so
     // collection spans both lists — each becomes a synthetic column either
     // way, and the `select'` rewrite below substitutes both lists too.
-    let windowFuncs =
-        (select.Projections |> List.collect (_.Expression >> collectWindowFuncs))
-        @ (select.OrderBy |> List.collect (fst >> collectWindowFuncs))
-        |> List.distinct
+    let windowFuncs = selectedWindows select |> List.distinct
 
     if windowFuncs.IsEmpty then
         Err(1064, "runWindowedSelect called without a window-function projection"), [], []
@@ -29426,8 +29426,9 @@ and private runSelect
         let make = contextFactory store registry dbName columnIndex qualifiers outer >> joinOutputScope qualifiers select.From select.Joins
         if not constantSource then make
         else fun row -> { make row with ReadViewConstant = true }
+    let windows = selectedWindows select
     let windowBindings =
-        match windowKeyBindings select with
+        match windowKeyBindings select windows with
         | [] -> Ok()
         | keys ->
             let context = baseCtxFor (probeRow columns)
@@ -29443,6 +29444,12 @@ and private runSelect
     match orderingValidation |> Result.bind (fun () -> windowBindings) with
     | Error(code, message) -> Err(code, message), [], []
     | Ok() ->
+
+    let grouping =
+        not select.GroupBy.IsEmpty
+        || (select.Having |> Option.exists hasOwnedAggregate)
+        || projections |> List.exists (_.Expression >> hasOwnedAggregate)
+        || orderBy |> List.exists (fst >> hasOwnedAggregate)
 
     // A source-free SELECT has no columns to expand into a result header.
     if select.From.IsNone && Projection.hasStar projections then
@@ -29465,32 +29472,14 @@ and private runSelect
             | _ -> "row_number"
 
         Err(3593, sprintf "You cannot use the window function '%s' in this context.'" name), [], []
-    elif
-        projections |> List.exists (_.Expression >> collectWindowFuncs >> List.isEmpty >> not)
-        || orderBy |> List.exists (fst >> collectWindowFuncs >> List.isEmpty >> not)
-    then
-        // GROUP BY/window functions are honest barriers — every row must be
-        // seen before either can produce anything — so `rows` (lazy when a
-        // `JOIN`'s hash-probe fed it straight through) is forced here rather
-        // than threading `seq` any further than the paths that can actually
-        // stop early. A windowed SELECT that *also* groups runs the window
-        // pass over the grouped rows, MySQL's own evaluation order.
-        let grouping =
-            not select.GroupBy.IsEmpty
-            || (select.Having |> Option.exists hasOwnedAggregate)
-            || projections |> List.exists (_.Expression >> hasOwnedAggregate)
-            || orderBy |> List.exists (fst >> hasOwnedAggregate)
-
+    elif not windows.IsEmpty then
+        // Windows consume all input rows after grouping and HAVING.
+        let input = List.ofSeq rows
         if grouping then
-            runGroupedWindowSelect store registry dbName columns qualifiers (List.ofSeq rows) groupInputOrder select outer
+            runGroupedWindowSelect store registry dbName columns qualifiers input groupInputOrder select outer
         else
-            runWindowedSelect sortInput store registry dbName columns qualifiers (List.ofSeq rows) select outer
-    elif
-        not select.GroupBy.IsEmpty
-        || (select.Having |> Option.exists hasOwnedAggregate)
-        || projections |> List.exists (_.Expression >> hasOwnedAggregate)
-        || orderBy |> List.exists (fst >> hasOwnedAggregate)
-    then
+            runWindowedSelect sortInput store registry dbName columns qualifiers input select outer
+    elif grouping then
         runGroupedSelect QueryOutput store registry dbName columns qualifiers rows groupInputOrder { select with OrderBy = originalOrderBy } outer
     else
 

@@ -22,6 +22,15 @@ let private queryFixture statements =
         session <- next
         result
 
+let private havingSource = "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
+let private havingRows = "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)"
+let private havingTables = [ havingSource; "CREATE TABLE h(f INT PRIMARY KEY)"; "INSERT INTO h VALUES(1),(2),(20)" ]
+
+let private expectUnorderedRows run sql expected =
+    match run sql with
+    | ResultSet(_, actual) -> Expect.equal (List.sort actual) (List.sort expected) sql
+    | other -> failtestf "%s returned %A" sql other
+
 let private readerBeforeOwnerIndex (writer: Session) key =
     let run = TestSupport.Sql.runOk
     let reader = run (create 2 writer.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
@@ -1872,18 +1881,9 @@ let tests =
 
           testCase "HAVING subqueries bind projected aliases after looking for source columns"
           <| fun _ ->
-              let run =
-                  queryFixture
-                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
-                        "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)"
-                        "CREATE TABLE h(f INT PRIMARY KEY)"
-                        "INSERT INTO h VALUES(1),(2),(20)"
-                        "CREATE TABLE shadow(f INT PRIMARY KEY,x INT)"
-                        "INSERT INTO shadow VALUES(1,1),(2,2),(20,20)" ]
-              let rows sql expected =
-                  match run sql with
-                  | ResultSet(_, actual) -> Expect.equal (List.sort actual) (List.sort expected) sql
-                  | other -> failtestf "%s returned %A" sql other
+              let shadow = [ "CREATE TABLE shadow(f INT PRIMARY KEY,x INT)"; "INSERT INTO shadow VALUES(1,1),(2,2),(20,20)" ]
+              let run = queryFixture (havingTables @ (havingRows :: shadow))
+              let rows = expectUnorderedRows run
               let count = "(SELECT COUNT(*) FROM h c WHERE c.f=x)"
               rows $"SELECT p.id AS x FROM t p HAVING {count}" [ [ Some "1" ]; [ Some "2" ] ]
               rows $"SELECT p.id+1 AS x FROM t p GROUP BY p.id HAVING {count}" [ [ Some "2" ] ]
@@ -1902,11 +1902,7 @@ let tests =
 
           testCase "Grouped HAVING subqueries can see directly selected and grouped columns"
           <| fun _ ->
-              let run =
-                  queryFixture
-                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
-                        "CREATE TABLE h(f INT PRIMARY KEY)"
-                        "INSERT INTO h VALUES(1),(2),(20)" ]
+              let run = queryFixture havingTables
               let count = "(SELECT COUNT(*) FROM h c WHERE c.f=p.k)"
               let checkHidden () =
                   for sql, clause in
@@ -1917,26 +1913,21 @@ let tests =
                         $"EXPLAIN SELECT COUNT(*) FROM t p GROUP BY p.id HAVING {count}", "where clause" ] do
                       Expect.equal (run sql) (Err(1054, $"Unknown column 'fsdb.p.k' in '{clause}'")) sql
               checkHidden ()
-              run "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)" |> ignore
+              run havingRows |> ignore
               checkHidden ()
               for sql, expected in
                   [ $"SELECT p.k AS x FROM t p GROUP BY p.id HAVING {count}", [ "20"; "20" ]
                     $"SELECT COUNT(*) FROM t p GROUP BY p.k HAVING {count}", [ "2" ]
                     "SELECT p.id FROM t p GROUP BY p.id HAVING (SELECT MAX(p.k))>0", [ "1"; "2"; "4" ]
                     "SELECT p.id FROM t p GROUP BY p.id HAVING EXISTS(SELECT 1 FROM t p WHERE p.k=20)", [ "1"; "2"; "3"; "4" ] ] do
-                  match run sql with
-                  | ResultSet(_, rows) -> Expect.equal (List.sort rows) (expected |> List.map (Some >> List.singleton)) sql
-                  | other -> failtestf "%s returned %A" sql other
+                  expectUnorderedRows run sql (expected |> List.map (Some >> List.singleton))
               run "SET SESSION sql_mode=''" |> ignore
               checkHidden ()
 
 
           testCase "Grouped HAVING resolves an output alias without exposing the columns inside it"
           <| fun _ ->
-              let run =
-                  queryFixture
-                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
-                        "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)" ]
+              let run = queryFixture [ havingSource; havingRows ]
               for mode in [ "ONLY_FULL_GROUP_BY"; "" ] do
                   run $"SET SESSION sql_mode='{mode}'" |> ignore
                   for sql, name in
@@ -1950,24 +1941,14 @@ let tests =
                       [ "SELECT p.id+1 AS x FROM t p GROUP BY x HAVING x>1", [ "2"; "3"; "4"; "5" ]
                         "SELECT p.id AS k FROM t p GROUP BY p.id HAVING k>1", [ "2"; "3"; "4" ]
                         "SELECT p.id FROM t p GROUP BY p.id HAVING COUNT(p.k)>0", [ "1"; "2"; "4" ] ] do
-                      match run sql with
-                      | ResultSet(_, rows) -> Expect.equal (List.sort rows) (expected |> List.map (Some >> List.singleton)) sql
-                      | other -> failtestf "%s returned %A" sql other
+                      expectUnorderedRows run sql (expected |> List.map (Some >> List.singleton))
 
           testCase "HAVING filters the rows before assigning window numbers"
           <| fun _ ->
-              let run =
-                  queryFixture
-                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
-                        "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)"
-                        "CREATE TABLE h(f INT PRIMARY KEY)"
-                        "INSERT INTO h VALUES(1),(2),(20)" ]
+              let run = queryFixture (havingTables @ [ havingRows ])
               let number = "ROW_NUMBER() OVER(ORDER BY p.id)"
               let count = "(SELECT COUNT(*) FROM h c WHERE c.f=x)"
-              let rows sql expected =
-                  match run sql with
-                  | ResultSet(_, actual) -> Expect.equal (List.sort actual) expected sql
-                  | other -> failtestf "%s returned %A" sql other
+              let rows = expectUnorderedRows run
               rows $"SELECT {number} AS x FROM t p HAVING (SELECT COUNT(*) FROM h c WHERE c.f=p.k)"
                   [ [ Some "1" ]; [ Some "2" ] ]
               for group in [ ""; " GROUP BY p.id" ] do
@@ -1977,12 +1958,9 @@ let tests =
 
           testCase "An aggregate owned by HAVING forms a group before window evaluation"
           <| fun _ ->
-              let run = queryFixture [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)" ]
+              let run = queryFixture [ havingSource ]
               let scalar = "(SELECT MAX(p.k))>0"
-              let rows sql expected =
-                  match run sql with
-                  | ResultSet(_, actual) -> Expect.equal actual expected sql
-                  | other -> failtestf "%s returned %A" sql other
+              let rows = expectUnorderedRows run
               let checkEmptyOrPopulated expected =
                   for predicate in [ "COUNT(*)>0"; "MAX(p.k)>0"; scalar ] do
                       rows $"SELECT ROW_NUMBER() OVER() AS w FROM t p HAVING {predicate}" expected
@@ -1994,7 +1972,7 @@ let tests =
                           $"In aggregated query without GROUP BY, expression #1 of PARTITION BY or ORDER BY clause of window '{name}' contains nonaggregated column 'fsdb.p.id'; this is incompatible with sql_mode=only_full_group_by"
                       Expect.equal (run sql) (Err(1140, message)) sql
               checkEmptyOrPopulated []
-              run "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)" |> ignore
+              run havingRows |> ignore
               checkEmptyOrPopulated [ [ Some "1" ] ]
               run "SET SESSION sql_mode=''" |> ignore
               rows $"SELECT COUNT(*) AS x,ROW_NUMBER() OVER(ORDER BY p.id) AS w FROM t p HAVING {scalar}"
