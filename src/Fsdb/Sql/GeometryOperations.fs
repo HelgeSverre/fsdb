@@ -267,9 +267,6 @@ let private geographicInverseDistanceRadians preserveTinyMeridians referenceSyst
 
 let private geographicPointDistanceRadians = geographicInverseDistanceRadians true
 
-let private andoyerInverse ellipsoid =
-    andoyerDistance platformMultiplyAdd false ellipsoid.Major ellipsoid.Flattening
-
 /// MySQL converts each geographic coordinate with its SRS angular unit before
 /// calling Boost's Andoyer strategy.
 let internal geographicPointDistance referenceSystem (firstLatitude, firstLongitude) (secondLatitude, secondLongitude) =
@@ -293,7 +290,7 @@ let private geographicAzimuthsUsing multiplyAdd subtractProduct flattening (stru
             else
                 let denominator = subtractProduct cos1 (sin2 / cos2) (sin1 * cosLongitude)
                 let angle = atan2 sinLongitude denominator
-                angle, flattening / 2.0 * cos1 * cos1 * sin (2.0 * angle)
+                angle, flattening / 2.0 * (cos1 * cos1) * sin (2.0 * angle)
 
         let secondAngle, secondAdjustment =
             if abs cos1 < 1e-15 then
@@ -301,16 +298,17 @@ let private geographicAzimuthsUsing multiplyAdd subtractProduct flattening (stru
             else
                 let denominator = subtractProduct cos2 (sin1 / cos1) (sin2 * cosLongitude)
                 let angle = atan2 sinLongitude denominator
-                angle, flattening / 2.0 * cos2 * cos2 * sin (2.0 * angle)
+                angle, flattening / 2.0 * (cos2 * cos2) * sin (2.0 * angle)
 
         let clamp angle correction azimuth =
             if angle >= 0.0 then
                 if correction >= 0.0 then max 0.0 azimuth else min Math.PI azimuth
             elif correction <= 0.0 then min 0.0 azimuth
             else max -Math.PI azimuth
-        let firstCorrection = secondAdjustment * angularDistance / sineDistance - firstAdjustment
-        let reverseCorrection =
-            -firstAdjustment * angularDistance / sineDistance + secondAdjustment
+        // Both corrections use the same rounded angular ratio.
+        let factor = angularDistance / sineDistance
+        let firstCorrection = multiplyAdd (secondAdjustment, factor, -firstAdjustment)
+        let reverseCorrection = multiplyAdd (-firstAdjustment, factor, secondAdjustment)
         let forward = clamp firstAngle firstCorrection (firstAngle - firstCorrection)
         let reverse =
             (if secondAngle >= 0.0 then Math.PI - secondAngle else -Math.PI - secondAngle)
@@ -340,14 +338,16 @@ let private geographicAzimuthsFromRadians = geographicAzimuthsFromRadiansWith Ma
 let private geographicSegmentAzimuthsFromRadians =
     geographicAzimuthsFromRadians fusedSubtractProduct
 
-let private geographicTurnAzimuth flattening (latitude1, longitude1) (latitude2, longitude2) =
+let private geographicTurnAzimuths flattening (latitude1, longitude1) (latitude2, longitude2) =
     // Paired trigonometry matches the native side strategy's rounding.
     // A single bit can keep a short, nonzero segment's azimuth intact.
     geographicAzimuthsUsing platformMultiplyAdd platformSubtractProduct flattening
         (Math.SinCos latitude1)
         (Math.SinCos latitude2)
         (Math.SinCos(longitude2 - longitude1))
-    |> fst
+
+let private geographicTurnAzimuth flattening first last =
+    geographicTurnAzimuths flattening first last |> fst
 
 let private geographicSegmentAzimuthsUsing azimuths flattening (latitude1, firstLongitude) (latitude2, secondLongitude) =
     azimuths flattening latitude1 latitude2 (secondLongitude - firstLongitude)
@@ -512,6 +512,14 @@ let private geographicBearingSide flattening first last point =
 let private longitudeDistanceRadians first second = normalizedLongitudeRadians (second - first)
 let private longitudeEqualRadians first second = boostGeoEqual (longitudeDistanceRadians first second) 0.0
 
+let private andoyerInverse ellipsoid first second =
+    if equalGeographicCoordinates first second then 0.0
+    else andoyerDistance platformMultiplyAdd false ellipsoid.Major ellipsoid.Flattening first second
+
+let private projectionAzimuths flattening first second =
+    if equalGeographicCoordinates first second then 0.0, 0.0
+    else geographicTurnAzimuths flattening first second
+
 let private vertexDistanceRadians ellipsoid first second =
     let firstLatitude, firstLongitude = first
     let secondLatitude, secondLongitude = second
@@ -527,13 +535,13 @@ let private vertexDistanceRadians ellipsoid first second =
     if sameMeridian || boostGeoEqual (abs longitudeDelta) Math.PI then
         let n = ellipsoid.Flattening / (2.0 - ellipsoid.Flattening)
         let scale = ellipsoid.Major / (1.0 + n)
-        let arc latitude = scale * platformMultiplyAdd (-1.5 * n, sin (2.0 * latitude), latitude)
+        // Round each arc separately before subtracting close latitudes.
+        let arc latitude = scale * (latitude - 1.5 * n * sin (2.0 * latitude))
         if sameMeridian then
             arc north - arc south
         else
             let poleArc = if south + north < 0.0 then -(arc pole) else arc pole
             abs (2.0 * poleArc - arc south - arc north)
-    elif equalGeographicCoordinates first second then 0.0
     else andoyerInverse ellipsoid first second
 
 let internal geographicVertexDistance referenceSystem first second =
@@ -547,9 +555,11 @@ let private sphericalProjection radius (lat1, lon1) (lat2, lon2) (lat3, lon3) =
         platformMultiplyAdd (cos lat * cos otherLat, sin ((otherLon - lon) / 2.0) ** 2.0,
                              sin ((otherLat - lat) / 2.0) ** 2.0)
     let bearing lat lon otherLat otherLon =
-        let delta = otherLon - lon
-        atan2 (sin delta * cos otherLat)
-            (platformMultiplyAdd (cos lat, sin otherLat, -sin lat * cos otherLat * cos delta))
+        let struct (sinDelta, cosDelta) = Math.SinCos(otherLon - lon)
+        let struct (sinLat, cosLat) = Math.SinCos lat
+        let struct (sinOther, cosOther) = Math.SinCos otherLat
+        atan2 (sinDelta * cosOther)
+            (platformMultiplyAdd (cosLat, sinOther, -sinLat * cosOther * cosDelta))
 
     let forward = bearing lat1 lon1 lat2 lon2
     let delta = lon2 - lon1
@@ -559,7 +569,9 @@ let private sphericalProjection radius (lat1, lon1) (lat2, lon2) (lat3, lon3) =
     let fromEnd = bearing lat2 lon2 lat3 lon3 - reverse
     let toPoint = haversine lat1 lon1 lat3 lon3
     let crossTrack =
-        if cos fromStart > 0.0 && cos fromEnd > 0.0 then
+        // A zero-length segment on the sphere takes its first endpoint.
+        if boostGeoEqual (haversine lat1 lon1 lat2 lon2) 0.0 then toPoint
+        elif cos fromStart > 0.0 && cos fromEnd > 0.0 then
             let sine = sin fromStart
             let projected = toPoint * sine
             let d = projected * (sine - projected)
@@ -570,23 +582,24 @@ let private sphericalProjection radius (lat1, lon1) (lat2, lon2) (lat3, lon3) =
     let distance h = 2.0 * radius * asin (sqrt (min 1.0 h))
     let fraction = cos (distance toPoint / radius) / cos (distance crossTrack / radius)
     let along = radius * acos (max -1.0 (min 1.0 fraction))
-    let sinAzimuth, cosAzimuth = sin forward, cos forward
+    let struct (sinAzimuth, cosAzimuth) = Math.SinCos forward
     let struct (sinLat, cosLat) = Math.SinCos lat1
     let norm = sqrt (platformMultiplyAdd (cosAzimuth, cosAzimuth, sinAzimuth * sinAzimuth * sinLat * sinLat))
     let equatorialAzimuth = atan2 (sinAzimuth * cosLat) norm
     let sigma1 = atan2 sinLat (cosAzimuth * cosLat)
     let sigma2 = sigma1 + along / radius
-    let s, c = sin equatorialAzimuth, cos equatorialAzimuth
-    let norm2 = sqrt (platformMultiplyAdd (c * c * cos sigma2, cos sigma2, s * s))
-    let latitude = atan2 (c * sin sigma2) norm2
-    let longitude sigma = atan2 (s * sin sigma) (cos sigma)
-    latitude, lon1 + longitude sigma2 - longitude sigma1
+    let struct (s, c) = Math.SinCos equatorialAzimuth
+    let struct (sin2, cos2) = Math.SinCos sigma2
+    let norm2 = sqrt (platformMultiplyAdd (c * c * cos2, cos2, s * s))
+    let latitude = atan2 (c * sin2) norm2
+    let struct (sin1, cos1) = Math.SinCos sigma1
+    latitude, lon1 + atan2 (s * sin2) cos2 - atan2 (s * sin1) cos1
 
 let private crossTrackCorrection ellipsoid onLatitude pointLatitude forward reverse angle =
     let flattening = ellipsoid.Flattening
     let minor = ellipsoid.Minor
-    let sinLat1, cosLat1 = sin onLatitude, cos onLatitude
-    let sinLat2, cosLat2 = sin pointLatitude, cos pointLatitude
+    let struct (sinLat1, cosLat1) = Math.SinCos onLatitude
+    let struct (sinLat2, cosLat2) = Math.SinCos pointLatitude
     let oneMinus = 1.0 - flattening
     let sinBet1, unnormalizedCosBet1 = oneMinus * sinLat1, cosLat1
     let sinBet2, unnormalizedCosBet2 = oneMinus * sinLat2, cosLat2
@@ -595,25 +608,26 @@ let private crossTrackCorrection ellipsoid onLatitude pointLatitude forward reve
         x / norm, y / norm
     let sinBet1, cosBet1 = normalize sinBet1 unnormalizedCosBet1
     let sinBet2, cosBet2 = normalize sinBet2 unnormalizedCosBet2
-    let sinSig1, cosSig1 = normalize sinBet1 (cos forward * cosBet1)
+    let struct (sinForward, cosForward) = Math.SinCos forward
+    let sinSig1, cosSig1 = normalize sinBet1 (cosForward * cosBet1)
     let sinSig2, cosSig2 = normalize sinBet2 (cos reverse * cosBet2)
-    let sinAlp0 = sin forward * cosBet1
+    let sinAlp0 = sinForward * cosBet1
     let cosAlp0Squared = 1.0 - sinAlp0 * sinAlp0
-    let sigma = atan2 (cosSig1 * sinSig2 - sinSig1 * cosSig2)
-                      (cosSig1 * cosSig2 + sinSig1 * sinSig2)
+    let sinSigma = platformMultiplyAdd (cosSig1, sinSig2, -sinSig1 * cosSig2)
+    let cosSigma = platformMultiplyAdd (cosSig1, cosSig2, sinSig1 * sinSig2)
+    let sigma = atan2 sinSigma cosSigma
     let j12 = cosAlp0Squared * flattening
               * (sigma - ((2.0 * cosSig2 * sinSig2) - (2.0 * cosSig1 * sinSig1)) / 2.0)
     let eccentricity = flattening * (2.0 - flattening)
     let ep2 = eccentricity / (oneMinus * oneMinus)
-    let dn1 = sqrt (1.0 + ep2 * sinBet1 * sinBet1)
-    let dn2 = sqrt (1.0 + ep2 * sinBet2 * sinBet2)
+    let dn1 = sqrt (platformMultiplyAdd (ep2, sinBet1 * sinBet1, 1.0))
+    let dn2 = sqrt (platformMultiplyAdd (ep2, sinBet2 * sinBet2, 1.0))
     // Keep Boost's grouping: the nearly equal terms can cancel to a
     // sub-metre reduced length near a geodesic endpoint.
     let reduced =
-        (dn2 * (cosSig1 * sinSig2) - dn1 * (sinSig1 * cosSig2)
+        (platformMultiplyAdd (dn2, cosSig1 * sinSig2, -dn1 * (sinSig1 * cosSig2))
          - cosSig1 * cosSig2 * j12) * minor
     let scale =
-        let cosSigma = cosSig1 * cosSig2 + sinSig1 * sinSig2
         let t = ep2 * (cosBet1 - cosBet2) * (cosBet1 + cosBet2) / (dn1 + dn2)
         cosSigma + (t * sinSig2 - cosSig2 * j12) * sinSig1 / dn1
     // Normalize the angle and its derivative together on the same branch.
@@ -632,7 +646,7 @@ let private geographicCrossTrackDistance ellipsoid point start endpoint forward 
     let radius = (2.0 * ellipsoid.Major + ellipsoid.Minor) / 3.0
     let projected = sphericalProjection radius start endpoint point
     let seed = vertexDistanceRadians ellipsoid start projected
-    let azimuths = platformAzimuths ellipsoid.Flattening
+    let azimuths = projectionAzimuths ellipsoid.Flattening
     let direct = geographicDirectPoint platformMultiplyAdd ellipsoid.Major ellipsoid.Flattening start forward
     let rec refine remaining previous position =
         let candidate = direct position
@@ -663,7 +677,7 @@ let private geographicProjectedDistance ellipsoid point start endpoint =
     let endLatitude, endLongitude = endpoint
     let vertexDistance = vertexDistanceRadians ellipsoid point
     let inverse = andoyerInverse ellipsoid
-    let azimuths = platformAzimuths ellipsoid.Flattening
+    let azimuths = projectionAzimuths ellipsoid.Flattening
 
     if boostGeoEqual startLatitude 0.0 && boostGeoEqual endLatitude 0.0
        && not (boostGeoEqual (endLongitude - startLongitude) Math.PI) then

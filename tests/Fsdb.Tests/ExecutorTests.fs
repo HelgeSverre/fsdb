@@ -20773,6 +20773,39 @@ let tests =
                         | ResultSet(_, [ [ Some "1" ] ]) -> ()
                         | result -> failtestf "expected MySQL geographic point-line distance for %s, got %A" expression result
 
+                for name, srid, point, segment, expected in
+                    [ "short GRS 80 approach", 4258,
+                      "78.0693359787 -33.6122180511", "78.0693354611 -33.6122175336,78.4019568420 -32.6120324515", 0.0
+                      "nearly coincident meridian tip", 4326,
+                      "3 0.000000000000001", "0 0,3 0", 3.7287817868196873
+                      "longitude within angular precision", 4326,
+                      "3 0", "3 -0.00000000000001,4 -0.00000000000001", 0.0
+                      "short northern meridian", 4326,
+                      "80.000002 166", "80 166,80.000001 166", geographicOracle 0.2131634759252033 0.23351749877920758
+                      "the start of a vertical segment", 4326,
+                      "34.793894929152259 23.617247575933391", "34.793894929152259 23.617247576305068,36.678450010692906 23.617247576305068",
+                      geographicOracle 0.0 0.134555924488472
+                      "a shallow approach from the south", 4326,
+                      "-19.998072767662901 117.9653805058343", "-19.998072767662904 117.96537738151568,-17.547679462577321 118.83776895193856",
+                      geographicOracle 0.31503361064685487 0.3003434449880277
+                      "the end of a sloping GRS 80 arc", 4258,
+                      "-14.070787248490694 -164.11532857104487", "-14.60779973936701 -163.33118862272744,-14.070784837763323 -164.11532857104487",
+                      geographicOracle 0.18891733976163358 0.21167200847886344
+                      "a Clarke 1866 meridian", 4267,
+                      "-55.282618535692997 -69.202944618015209", "-58.176632139883147 -69.202945156747816,-55.282618535692997 -69.202945156747816",
+                      geographicOracle 0.0 0.09526037312773315 ] do
+                    testCase $"geographic projections match MySQL for {name}"
+                    <| fun _ ->
+                        let store = newStore ()
+                        let p = $"ST_GeomFromText('POINT({point})',{srid})"
+                        let line = $"ST_GeomFromText('LINESTRING({segment})',{srid})"
+                        for args in [ $"{p},{line}"; $"{line},{p}" ] do
+                            let distance = $"ST_Distance({args})"
+                            let sql =
+                                if expected = 0.0 then $"SELECT {distance}=0"
+                                else sprintf "SELECT ABS(%s-%.17g)<1e-9" distance expected
+                            Expect.equal (TestSupport.Sql.rows store sql) [ [ Some "1" ] ] sql
+
                 testCase "geographic distance recognizes endpoints and bounded meridian segments"
                 <| fun _ ->
                     let store = newStore ()
