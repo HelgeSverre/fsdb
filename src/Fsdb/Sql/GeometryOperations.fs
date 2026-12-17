@@ -1168,6 +1168,20 @@ type private GeographicCrossingRounding =
 let private geographicForwardBearing baseline azimuth =
     abs (normalizedLongitudeRadians (azimuth - baseline)) <= Math.PI / 2.0
 
+// The intersection strategy measures sides from the southern endpoint.
+// A point can align with the opposite tip yet have a distinct bearing.
+let private geographicOrderedSides distance azimuth (origin, tip) =
+    let baseline = azimuth origin tip
+    fun point ->
+        if equalGeographicCoordinates origin point || boostGeoEqual (distance origin point) 0.0 then 0
+        else geographicAzimuthSide (azimuth origin point) baseline
+
+// A rounded zero is on the arc for a solved crossing. An endpoint
+// contact also needs a forward bearing, even at zero distance.
+let private geographicArcReaches distance bearing (origin, tip) point =
+    distance origin point <= distance origin tip
+    && geographicForwardBearing (bearing origin tip) (bearing origin point)
+
 let private geographicArcContains distance azimuth (start, endpoint, baseline) point =
     let offset = distance start point
     let along = if geographicForwardBearing baseline (azimuth start point) then offset else -offset
@@ -1187,6 +1201,21 @@ let private solveGeographicCrossing rounding flattening (a, b, firstAzimuth) (c,
             separateMultiplyAdd, bearing a b, bearing c d
         | ContractedCrossing -> Math.FusedMultiplyAdd, firstAzimuth, secondAzimuth
     GeographicIntersection.intersect multiplyAdd flattening a b firstBearing c d secondBearing
+
+let private tryGeographicTurnCrossing flattening distance bearing (south, north) (low, high) =
+    let source = south, north, bearing south north
+    let target = low, high, bearing low high
+    let onArc (a, b, _ as arc) point =
+        equalGeographicCoordinates point a || equalGeographicCoordinates point b
+        || geographicArcContains distance bearing arc point
+    // A solution at a rounded endpoint belongs to that endpoint even
+    // when the distance ratio lies just outside the segment.
+    solveGeographicCrossing TurnCrossing flattening source target
+    |> Option.filter (fun point -> onArc source point && onArc target point)
+    |> Option.map (fun point ->
+        [ south; north; low; high ]
+        |> List.tryFind (equalGeographicCoordinates point)
+        |> Option.defaultValue point)
 
 let private tryGeographicSegmentCrossingWith rounding referenceSystem first second =
     if geographicSegmentsShareEndpoint first second then None
@@ -1889,15 +1918,13 @@ let internal geographicLineLineTopology referenceSystem firstLines secondLines =
     let firstSegments = geographicLineSegments firstLines
     let secondSegments = geographicLineSegments secondLines
     let sharedEndpoints = geographicSharedSegmentEndpoints referenceSystem
-    let pairs =
-        [ for first in firstSegments do
-            for second in secondSegments do
-                first, second ]
+    let anyPair predicate =
+        firstSegments |> List.exists (fun first -> secondSegments |> List.exists (predicate first))
     let position point lines = geographicAlignedLinePosition referenceSystem point lines
     // Two distinct points shared by the same geodesic segments form an interval,
     // which changes the relation from a point crossing or touch.
     let commonInterval =
-        pairs |> List.exists (fun (first, second) -> List.length (sharedEndpoints first second) >= 2)
+        anyPair (fun first second -> List.length (sharedEndpoints first second) >= 2)
     let pointLike lines = lines |> List.collect id |> List.distinct |> List.length = 1
     let firstContainsSecond, secondContainsFirst =
         (if commonInterval || pointLike secondLines then geographicLineCovers referenceSystem firstLines secondLines else false),
@@ -1905,8 +1932,7 @@ let internal geographicLineLineTopology referenceSystem firstLines secondLines =
     let overlaps = commonInterval && not (firstContainsSecond || secondContainsFirst)
     // A shared vertex can lie in the interior of both complete lines.
     let crosses =
-        pairs
-        |> List.exists (fun (first, second) ->
+        anyPair (fun first second ->
             let contacts = sharedEndpoints first second
             geographicSegmentsProperlyCross referenceSystem first second
             || (List.length contacts < 2
@@ -1915,8 +1941,7 @@ let internal geographicLineLineTopology referenceSystem firstLines secondLines =
                         position point firstLines = GeographicPointPosition.Interior
                         && position point secondLines = GeographicPointPosition.Interior))))
     let hasBoundaryContact =
-        pairs
-        |> List.exists (fun (first, second) ->
+        anyPair (fun first second ->
             sharedEndpoints first second
             |> List.exists (fun point ->
                 position point firstLines = GeographicPointPosition.Boundary
@@ -2416,14 +2441,6 @@ type private GeographicMeridianTurn =
     | PassesCorner of GeographicMeridianPassage
     | Arrives of fromInside: bool
 
-// The intersection strategy measures sides from the southern endpoint.
-// A point can align with the opposite tip yet have a distinct bearing.
-let private geographicOrderedSides distance azimuth (origin, tip) =
-    let baseline = azimuth origin tip
-    fun point ->
-        if equalGeographicCoordinates origin point || boostGeoEqual (distance origin point) 0.0 then 0
-        else geographicAzimuthSide (azimuth origin point) baseline
-
 // The inverse formula can lose the longitude offset in its cosine term.
 // Bearings and the arc bounds decide whether a candidate contributes a turn.
 let private tryOverlappingMeridian (south, longitude) (north, _) ring =
@@ -2433,21 +2450,6 @@ let private tryOverlappingMeridian (south, longitude) (north, _) ring =
         let (low, x), (high, y) = geographicLatitudeOrderedSegment edge
         if x = y && low < high && low < north && south < high && boostGeoEqual (cos (x - longitude)) 1.0 then Some x
         else None)
-
-let private geographicMeridianCrossing flattening distance bearing (south, north) (low, high) =
-    let source = south, north, bearing south north
-    let target = low, high, bearing low high
-    let onArc (a, b, _ as arc) point =
-        equalGeographicCoordinates point a || equalGeographicCoordinates point b
-        || geographicArcContains distance bearing arc point
-    // A solution at a rounded endpoint belongs to that endpoint even
-    // when the distance ratio lies just outside the segment.
-    solveGeographicCrossing TurnCrossing flattening source target
-    |> Option.filter (fun point -> onArc source point && onArc target point)
-    |> Option.map (fun point ->
-        [ south; north; low; high ]
-        |> List.tryFind (equalGeographicCoordinates point)
-        |> Option.defaultValue point)
 
 let private geographicPositionAfterTurn direction =
     if direction > 0 then GeographicPointPosition.Interior
@@ -2505,12 +2507,7 @@ let private geographicMeridianTurns referenceSystem flattening ((first, last) as
     let orderedLine = geographicSouthFirst source
     let lineSide = orderedSides orderedLine
     let side = geographicTurnSide referenceSystem
-
-    // A rounded zero is on the arc for a solved crossing. An endpoint
-    // contact also needs a forward bearing, even at zero distance.
-    let along (origin, tip) point =
-        distance origin point <= distance origin tip
-        && geographicForwardBearing (bearing origin tip) (bearing origin point)
+    let along = geographicArcReaches distance bearing
 
     fun corner ->
         let a, b, c = corner.Previous, corner.Vertex, corner.Following
@@ -2553,7 +2550,7 @@ let private geographicMeridianTurns referenceSystem flattening ((first, last) as
             let contact =
                 if startsAtTip then Some first
                 elif endsAtTip then Some last
-                elif atVertex <> 0 then geographicMeridianCrossing flattening distance bearing orderedLine edge
+                elif atVertex <> 0 then tryGeographicTurnCrossing flattening distance bearing orderedLine edge
                 elif along orderedLine b then Some b
                 else None
             match contact with
