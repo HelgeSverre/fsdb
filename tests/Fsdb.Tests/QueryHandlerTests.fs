@@ -1931,6 +1931,27 @@ let tests =
               checkHidden ()
 
 
+          testCase "HAVING filters the rows before assigning window numbers"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
+                        "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)"
+                        "CREATE TABLE h(f INT PRIMARY KEY)"
+                        "INSERT INTO h VALUES(1),(2),(20)" ]
+              let number = "ROW_NUMBER() OVER(ORDER BY p.id)"
+              let count = "(SELECT COUNT(*) FROM h c WHERE c.f=x)"
+              let rows sql expected =
+                  match run sql with
+                  | ResultSet(_, actual) -> Expect.equal (List.sort actual) expected sql
+                  | other -> failtestf "%s returned %A" sql other
+              rows $"SELECT {number} AS x FROM t p HAVING (SELECT COUNT(*) FROM h c WHERE c.f=p.k)"
+                  [ [ Some "1" ]; [ Some "2" ] ]
+              for group in [ ""; " GROUP BY p.id" ] do
+                  rows $"SELECT p.id+1 AS x,{number} AS w FROM t p{group} HAVING {count}" [ [ Some "2"; Some "1" ] ]
+                  let sql = $"SELECT {number} AS x FROM t p{group} HAVING {count}"
+                  TestSupport.Sql.expectError 3594 (run sql) sql
+
           testCase "EXPLAIN reports projected and grouped HAVING references in index order"
           <| fun _ ->
               let run =

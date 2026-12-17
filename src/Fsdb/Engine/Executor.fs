@@ -3843,6 +3843,10 @@ type private AggregateInputLifetime =
     | PerGroupLevel
     | SharedAcrossGroupLevels
 
+type private GroupOutput =
+    | QueryOutput
+    | WindowInput of Projection list
+
 type private GroupInputRow =
     { Values: Value[]
       AggregateInputs: (Expr * Value) list }
@@ -3984,29 +3988,8 @@ let private selectMatchNodes (select: SelectStmt) =
     @ (select.Joins |> List.collect (Join.conditions >> List.collect collectMatchAgainst))
     |> List.distinct
 
-/// Bare column names outside window expressions, including MATCH columns.
-let private collectColRefs (expr: Expr) : string list =
-    Expression.fold
-        (fun found node ->
-            match node with
-            | Col name -> Expression.Descend(name :: found)
-            | MatchAgainst(columns, _, _) ->
-                columns
-                |> List.fold (fun names column -> column.Name :: names) found
-                |> Expression.Descend
-            | WindowOver _ -> Expression.Prune found
-            | _ -> Expression.Descend found)
-        []
-        expr
-    |> List.rev
-
-/// The first column reference — bare `Col` or table-qualified
-/// `QualifiedCol` — anywhere in an expression, left to right.
-/// `collectColRefs` above deliberately skips `QualifiedCol`; JSON_TABLE's
-/// uncorrelated source needs both, because MySQL rejects each with a
-/// *different* error (1109 vs 1054 — see `resolveFromItem`'s
-/// `FromJsonTable` case). Subqueries stay opaque, same ceiling as
-/// `collectColRefs`.
+/// JSON_TABLE distinguishes unqualified and qualified references (1054 and 1109).
+/// Only the first reference in this block can determine that diagnostic.
 let private firstColumnRef (expr: Expr) : Expr option =
     Expression.fold
         (fun found node ->
@@ -4276,6 +4259,10 @@ let private resolveOrderProjection columnIndex qualifiers (projections: Projecti
             | _ -> Error(1052, sprintf "Column '%s' in order clause is ambiguous" name)
     choose 0 None projections
 
+// MySQL's window alias diagnostic ends with a stray apostrophe.
+let private windowAliasError name =
+    3594, sprintf "You cannot use the alias '%s' of an expression containing a window function in this context.'" name
+
 let private correlatedProjectionBindings registry columnIndex qualifiers projections =
     projections
     |> List.map projectionLabel
@@ -4291,7 +4278,7 @@ let private correlatedProjectionBindings registry columnIndex qualifiers project
                         | Some(ComputedProjection original) -> original
                         | _ -> projection.Expression
                     if not (collectWindowFuncs expression).IsEmpty then
-                        Error(3594, sprintf "You cannot use the alias '%s' of an expression containing a window function in this context.'" name)
+                        Error(windowAliasError name)
                     elif containsAggregate registry expression then
                         Error(1247, sprintf "Reference '%s' not supported (reference to group function)" name)
                     else Ok(position, projection))
@@ -25428,6 +25415,7 @@ and private resolveHavingRef
         match projections |> List.tryPick (function
             | { Expression = projection; Alias = Some alias } when equalsIgnoreCase alias name -> Some projection
             | _ -> None) with
+        | Some projection when not (collectWindowFuncs projection).IsEmpty -> Error(windowAliasError name)
         | Some projection -> Ok projection
         | None -> resolveGroupOrHavingCol columnIndex projections name
     | FuncCall(name, args) ->
@@ -26338,7 +26326,40 @@ and private indexedGroupProjectionValue keyOffset (key: Value list) (count: int)
         if key.[keyOffset + index] = VNull then VInt 0L else VInt(int64 count)
     | GroupConstant value -> value
 
+// Both regular and windowed queries filter rows before computing the output.
+// Resolve the names once, including on an empty input.
+and private prepareRowHaving registry columnIndex qualifiers ctxFor (select: SelectStmt) orderProjections =
+    let projections = select.Projections
+    let havingExpression = select.Having |> Option.map (resolveHavingRef registry columnIndex projections false)
+    let constantHaving =
+        havingExpression |> Option.bind (fun resolved -> resolved |> Result.toOption) |> Option.bind (fun expression ->
+            let context = { ctxFor [||] with Clause = HavingClause }
+            if isLiteralConstantExpression registry expression then
+                Some(evalExpr context expression |> Result.map (truthy >> (=) (Some true)))
+            else None)
+
+    let bindHavingAliases =
+        select.Having |> Option.toList
+        |> prepareProjectionAliases registry columnIndex qualifiers orderProjections
+    let havingContext row = bindHavingAliases { ctxFor row with Clause = HavingClause } None
+
+    let matchesHaving row =
+        match constantHaving, havingExpression with
+        | Some result, _ -> result
+        | None, None -> Ok true
+        | None, Some(Error error) -> Error error
+        | None, Some(Ok expr) -> evalExpr (havingContext row) expr |> Result.map (fun v -> truthy v = Some true)
+
+    let validate row =
+        match select.From, select.Joins, select.Having, havingExpression with
+        | _, _, _, Some(Error error) -> Error error
+        | Some(FromTable _), [], Some predicate, _ ->
+            validateUngroupedHaving (havingContext row) orderProjections predicate
+        | _ -> Ok()
+    havingContext, matchesHaving, validate
+
 and private runGroupedSelect
+    output
     (store: Store)
     (registry: Registry)
     (dbName: string)
@@ -26353,16 +26374,22 @@ and private runGroupedSelect
 
     let orderProjections = expandOrderProjections columns qualifiers select.Projections
     let orderBinding = validateOrderAliases columnIndex qualifiers orderProjections select.OrderBy
-    let prepareAliases = prepareProjectionAliases registry columnIndex qualifiers orderProjections
-    let bindOrderAliases = select.OrderBy |> List.map fst |> prepareAliases
-    let bindHavingAliases = select.Having |> Option.toList |> prepareAliases
+    // Window input columns hold group keys and aggregates. HAVING still
+    // resolves names against the projections the user wrote.
+    let havingProjections, havingOutputs =
+        match output with
+        | QueryOutput -> select.Projections, orderProjections
+        | WindowInput projections -> projections, expandOrderProjections columns qualifiers projections
+    let prepareAliases = prepareProjectionAliases registry columnIndex qualifiers
+    let bindOrderAliases = select.OrderBy |> List.map fst |> prepareAliases orderProjections
+    let bindHavingAliases = select.Having |> Option.toList |> prepareAliases havingOutputs
 
     let jsonViewSourceNames = viewJsonSourceNames store dbName qualifiers select.Projections select
     let baseCtxFor = contextFactory store registry dbName columnIndex qualifiers outer >> joinOutputScope qualifiers select.From select.Joins
     let ctxFor =
         if Map.isEmpty jsonViewSourceNames then baseCtxFor
         else fun row -> { baseCtxFor row with JsonViewSourceNames = jsonViewSourceNames }
-    let havingExpression = select.Having |> Option.map (resolveHavingRef registry columnIndex select.Projections false)
+    let havingExpression = select.Having |> Option.map (resolveHavingRef registry columnIndex havingProjections false)
     let tryProjectedExpressionIndex expression =
         orderProjections |> List.tryFindIndex (fun projection -> projection.Expression = expression)
     let orderExpressions =
@@ -26505,6 +26532,10 @@ and private runGroupedSelect
         match havingExpression with
         | None -> Ok true
         | Some resolved ->
+            let projected =
+                match output with
+                | QueryOutput -> projected
+                | WindowInput _ -> None
             let bindProjectedAliases expression =
                 match projected with
                 | None -> expression
@@ -26641,11 +26672,15 @@ and private runGroupedSelect
     | Error(code, message) -> Err(code, message), [], []
     | Ok probeRewrite ->
 
-    let validationSelect =
-        { select with
-            OrderBy = select.OrderBy |> List.map (fun (expression, direction) -> bindOrderExpression columnIndex qualifiers orderProjections expression, direction) }
+    let validation =
+        match output with
+        | WindowInput _ -> Ok() // Already checked before lowering the window query.
+        | QueryOutput ->
+            let orderBy = select.OrderBy |> List.map (fun (expression, direction) ->
+                bindOrderExpression columnIndex qualifiers orderProjections expression, direction)
+            validateGroupedQuery store registry dbName columns qualifiers { select with OrderBy = orderBy }
 
-    match validateGroupedQuery store registry dbName columns qualifiers validationSelect with
+    match validation with
     | Error(code, message) -> Err(code, message), [], []
     | Ok() ->
 
@@ -27008,7 +27043,7 @@ and private runGroupedWindowSelect
             Offset = None
             GroupBy = groupExprs }
 
-    let grouped = runGroupedSelect store registry dbName columns qualifiers rows groupInputOrder innerSelect outer
+    let grouped = runGroupedSelect (WindowInput select.Projections) store registry dbName columns qualifiers rows groupInputOrder innerSelect outer
 
     match grouped with
     | Err(code, message), _, _ -> Err(code, message), [], []
@@ -27078,37 +27113,19 @@ and private runWindowedSelect
         Err(1064, "runWindowedSelect called without a window-function projection"), [], []
     else
 
-    // MySQL rejects a `HAVING` referencing a windowed projection's alias
-    // with a dedicated error (3594, ER_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE
-    // — its errmsg really does end with a stray `.'`) rather than resolving
-    // the alias.
-    let windowedAliases =
-        select.Projections
-        |> List.choose (fun { Expression = expr; Alias = alias } ->
-            match alias with
-            | Some a when not (collectWindowFuncs expr |> List.isEmpty) -> Some(a.ToLowerInvariant())
-            | _ -> None)
-        |> Set.ofList
-
-    let havingWindowAlias =
-        select.Having
-        |> Option.map collectColRefs
-        |> Option.defaultValue []
-        |> List.tryFind (fun name -> windowedAliases.Contains(name.ToLowerInvariant()))
-
-    match havingWindowAlias with
-    | Some alias ->
-        Err(
-            3594,
-            sprintf "You cannot use the alias '%s' of an expression containing a window function in this context.'" alias
-        ),
-        [],
-        []
-    | None ->
-
     let columnIndex = columnIndexOf columns
     let ctxFor = contextFactory store registry dbName columnIndex qualifiers outer >> joinOutputScope qualifiers select.From select.Joins
-    let matches = prepareWhereMatches ctxFor select.Where
+    let matchesWhere = prepareWhereMatches ctxFor select.Where
+    let projections = expandOrderProjections columns qualifiers select.Projections
+    let _, matchesHaving, validateHaving = prepareRowHaving registry columnIndex qualifiers ctxFor select projections
+    let matches row =
+        match matchesWhere row with
+        | Ok true -> matchesHaving row
+        | outcome -> outcome
+
+    match validateHaving (probeRow columns) with
+    | Error(code, message) -> Err(code, message), [], []
+    | Ok() ->
 
     match rows |> traverseSeq (fun row -> matches row |> Result.map (fun keep -> if keep then Some row else None)) with
     | Error(code, message) -> Err(code, message), [], []
@@ -28389,6 +28406,7 @@ and private runWindowedSelect
                 { select with
                     Projections = select.Projections |> List.collect rewriteProjection
                     Where = None
+                    Having = None
                     OrderBy =
                         match streamedRowOrder with
                         | Some _ -> []
@@ -29431,7 +29449,7 @@ and private runSelect
         || projections |> List.exists (_.Expression >> hasOwnedAggregate)
         || orderBy |> List.exists (fst >> hasOwnedAggregate)
     then
-        runGroupedSelect store registry dbName columns qualifiers rows groupInputOrder { select with OrderBy = originalOrderBy } outer
+        runGroupedSelect QueryOutput store registry dbName columns qualifiers rows groupInputOrder { select with OrderBy = originalOrderBy } outer
     else
 
     let jsonViewSourceNames = viewJsonSourceNames store dbName qualifiers projections select
@@ -29513,31 +29531,9 @@ and private runSelect
             collect [] orderBy
         else None
 
-    // A non-aggregate, GROUP-BY-less `HAVING` (e.g. `HAVING v > 5`) filters
-    // per-row exactly like `WHERE` — `runGroupedSelect` only owns the case
-    // where `HAVING` actually needs a group's aggregated results (see the
-    // `containsAggregate`/`GroupBy.IsEmpty` routing above) — so it's just
-    // ANDed onto the same per-row `matches` check here.
     let matchesWhere = prepareWhereMatches ctxFor whereExpr
-    let havingExpression = select.Having |> Option.map (resolveHavingRef registry columnIndex projections false)
-    let constantHaving =
-        havingExpression |> Option.bind (fun resolved -> resolved |> Result.toOption) |> Option.bind (fun expression ->
-            let context = { ctxFor [||] with Clause = HavingClause }
-            if isLiteralConstantExpression registry expression then
-                Some(evalExpr context expression |> Result.map (truthy >> (=) (Some true)))
-            else None)
-
-    let bindHavingAliases =
-        select.Having |> Option.toList
-        |> prepareProjectionAliases registry columnIndex qualifiers orderProjections
-    let havingContext row = bindHavingAliases { ctxFor row with Clause = HavingClause } None
-
-    let matchesHaving row =
-        match constantHaving, havingExpression with
-        | Some result, _ -> result
-        | None, None -> Ok true
-        | None, Some(Error error) -> Error error
-        | None, Some(Ok expr) -> evalExpr (havingContext row) expr |> Result.map (fun v -> truthy v = Some true)
+    let havingContext, matchesHaving, validateHaving =
+        prepareRowHaving registry columnIndex qualifiers ctxFor select orderProjections
 
     let matches (row: Value[]) : Result<bool, EvalError> =
         match matchesWhere row with
@@ -29650,12 +29646,7 @@ and private runSelect
                     |> Result.bind (fun empty ->
                         describeRow probe
                         |> Result.bind (fun outputCols ->
-                            let havingBindings =
-                                match select.From, select.Joins, select.Having with
-                                | Some(FromTable _), [], Some predicate ->
-                                    validateUngroupedHaving (havingContext probe) orderProjections predicate
-                                | _ -> Ok()
-                            havingBindings
+                            validateHaving probe
                             |> Result.bind (fun () -> orderKeysWith true probe outputCols)
                             |> Result.map (fun _ -> empty, outputCols))))))
 
