@@ -1820,6 +1820,29 @@ let tests =
               Expect.equal (range.AccessType, range.PossibleKeys, range.Key, range.Extra)
                   (Some "index", Some "PRIMARY", Some "PRIMARY", Some "Using where; Using index") "covered scan"
 
+          testCase "EXPLAIN distinguishes local self comparisons from outer index references"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE t(id INT PRIMARY KEY)"
+                        "INSERT INTO t VALUES(1),(2)"
+                        "CREATE TABLE o(pk INT PRIMARY KEY,owner INT,flag INT,KEY u(owner))"
+                        "INSERT INTO o VALUES(1,10,10),(2,11,20),(3,20,30),(4,99,40),(5,NULL,50)" ]
+              let child where =
+                  run $"EXPLAIN SELECT t.id,(SELECT COUNT(*) FROM o c WHERE {where}) FROM t"
+                  |> TestSupport.Sql.explainRows |> List.last
+              for condition, extra in
+                  [ "pk=pk", "Using index"
+                    "c.owner=c.owner", "Using where; Using index"
+                    "owner<=>owner", "Using index"
+                    "owner=pk", "Using where; Using index" ] do
+                  let row = child condition
+                  Expect.equal (row.SelectType, row.AccessType, row.PossibleKeys, row.Key, row.Extra)
+                      (Some "SUBQUERY", Some "index", None, Some "u", Some extra) condition
+              let uncovered = child "flag=flag"
+              Expect.equal (uncovered.AccessType, uncovered.Key, uncovered.Extra)
+                  (Some "ALL", None, Some "Using where") "unindexed input"
+
           testCase "EXPLAIN distinguishes dependent equality probes from outer covering scans"
           <| fun _ ->
               let run =
@@ -17202,6 +17225,59 @@ let tests =
               for query in [ "SELECT COUNT(*) FROM t FORCE INDEX(PRIMARY)"; "SELECT COUNT(*) FROM t IGNORE INDEX(ix) FOR SHARE" ] do
                   Expect.equal (run query) (ResultSet([ "COUNT(*)" ], [ [ Some "2" ] ])) query
               TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
+
+          testCase "the read view checks filtered covering scans and retains selective primary ranges"
+          <| fun _ ->
+              let initial =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE t(id INT PRIMARY KEY)"
+                        "INSERT INTO t VALUES(1),(2)"
+                        "CREATE TABLE o(pk INT PRIMARY KEY,owner INT,tenant INT NOT NULL,flag INT)"
+                        "INSERT INTO o VALUES(1,10,10,10),(2,11,10,20),(3,20,20,30),(4,99,30,40),(5,NULL,50,50)" ]
+              let reader = readerBeforeOwnerIndex initial "KEY u(owner)"
+              let read = handle reader >> snd
+              for predicate in
+                  [ "c.owner=c.owner"; "owner<=>owner"; "owner=pk"; "pk=pk"; "pk>0"
+                    "owner=owner LIMIT 1"; "pk=pk FOR SHARE"; "pk>0 FOR SHARE"; "owner=owner FOR UPDATE" ] do
+                  let count = $"SELECT COUNT(*) FROM o c WHERE {predicate}"
+                  for sql in [ count; $"SELECT t.id,({count}) FROM t" ] do
+                      TestSupport.Sql.expectError 1412 (read sql) sql
+              let expectCount query expected =
+                  Expect.equal (read ("SELECT COUNT(*) FROM o " + query))
+                      (ResultSet([ "COUNT(*)" ], [ [ Some expected ] ])) query
+              expectCount "IGNORE INDEX(u) WHERE owner=owner" "4"
+              expectCount "WHERE owner=owner AND pk=1" "1"
+              expectCount "WHERE pk>=2" "4"
+              expectCount "WHERE owner=owner AND 1=0" "0"
+              let missing = "SELECT COUNT(*) FROM o WHERE owner=owner AND missing=1"
+              TestSupport.Sql.expectError 1054 (read missing) missing
+              Expect.equal (read "SELECT COUNT(*) FROM o WHERE owner=owner LIMIT 0")
+                  (ResultSet([ "COUNT(*)" ], [])) "zero limit"
+              TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
+
+          testCase "a rejected covering scan leaves no primary range locks"
+          <| fun _ ->
+              let initial =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE o(pk INT PRIMARY KEY,owner INT,flag INT)"
+                        "INSERT INTO o VALUES(1,10,10),(2,11,20),(3,20,30),(4,99,40),(5,NULL,50)" ]
+              let reader = readerBeforeOwnerIndex initial "KEY u(owner)"
+              let run = TestSupport.Sql.runOk
+              let canLock id expected =
+                  let writer = run initial "START TRANSACTION"
+                  let sql = $"SELECT pk FROM o WHERE pk={id} FOR UPDATE NOWAIT"
+                  let writer, result = handle writer sql
+                  if expected then Expect.equal result (ResultSet([ "pk" ], [ [ Some(string id) ] ])) sql
+                  else TestSupport.Sql.expectError 3572 result sql
+                  run writer "ROLLBACK" |> ignore
+              let all = "SELECT COUNT(*) FROM o WHERE pk>0 FOR SHARE"
+              TestSupport.Sql.expectError 1412 (handle reader all |> snd) all
+              canLock 1 true
+              canLock 3 true
+              let reader = run reader "SELECT COUNT(*) FROM o WHERE pk>=2 FOR SHARE"
+              canLock 1 true
+              canLock 3 false
+              run reader "ROLLBACK" |> ignore
 
           testCase "the read view accounts for outer columns used only by a scalar subquery"
           <| fun _ ->

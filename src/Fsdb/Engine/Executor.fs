@@ -17807,8 +17807,8 @@ and private prepareLockingRead
 
             let scanIndexes (source: LockingReadSource) access =
                 match access with
-                | Some plan -> physicalAccessKeyNames plan
-                | None ->
+                | Some plan when not (spansTable plan) -> physicalAccessKeyNames plan
+                | _ ->
                     unavailableTable
                     |> Option.map (fun table ->
                         tryIndexOrder store registry dbName source.Reference select
@@ -17817,7 +17817,7 @@ and private prepareLockingRead
                             || snapshotIndexCovers store dbName table select plan.KeyName
                             || (select.Limit.IsSome && isForcedIndex IndexOrderBy source.Reference plan.KeyName))
                         |> Option.map (fun plan -> [ plan.KeyName ])
-                        |> Option.defaultWith (fun () -> snapshotScanIndexes store dbName table source.Reference select))
+                        |> Option.defaultWith (fun () -> snapshotScanIndexes store registry dbName table source.Reference select))
                     |> Option.defaultValue []
 
             let ordered =
@@ -18517,21 +18517,73 @@ and private snapshotNullSafeKey (table: Table) (tref: TableRef) predicate =
             && ((key.Unique && value <> VNull) || isForcedIndex IndexJoin tref key.Name))
         |> Option.map _.Name)
 
-// The read view restricts the selected index, even when an older index also
-// covers the query. A forced index still applies to a filtered or limited scan.
-and private snapshotScanIndexes store dbName (table: Table) (tref: TableRef) (select: SelectStmt) =
-    if select.Limit.IsNone && select.GroupBy.IsEmpty
-       && Option.forall scalarScanFilter select.Where && List.forall (fst >> isScalarSubquery) select.OrderBy then
+and private localScanColumn (table: Table) (tref: TableRef) expression =
+    match expression with
+    | Col name when (tryRoutineVariable name).IsSome -> None
+    | _ ->
+        rangeColumnNameFor BareOrQualifiedColumn tref expression
+        |> Option.bind (fun name -> table.Columns |> List.tryFind (fun column -> equalsIgnoreCase column.Name name))
+
+and private localScanFilter table tref predicate =
+    (Expression.collectSubqueries predicate).IsEmpty
+    && not (Expression.exists (function
+        | Col _ | QualifiedCol _ as column -> (localScanColumn table tref column).IsNone
+        | _ -> false) predicate)
+
+// A range that spans every row can lose to a shorter covering key. A
+// selective primary range must still win when the row store favors a scan.
+and private scanSearchAccess store registry (table: Table) tref where =
+    match where with
+    | Some predicate when not (scalarScanFilter predicate) ->
+        Diagnostics.suppress (fun () ->
+            tryPhysicalAccessInTableWith CandidateNarrowing store registry table tref where)
+    | _ -> None
+
+and private spansTable = function
+    | RangeAccess range -> range.RangeRowCount = range.TableRowCount
+    | _ -> false
+
+// A forced secondary range can open a composite index even when there
+// is no single-column range iterator for its leading part.
+and private forcedScanBound store registry table tref (index: IndexDef) where =
+    match index.KeyColumns with
+    | leading :: _ when leading.Transform.IsNone ->
+        let matches name = equalsIgnoreCase name leading.Name
+        let bound = function
+            | IsNotNull column ->
+                localScanColumn table tref column
+                |> Option.exists (fun definition -> definition.Nullable && matches definition.Name)
+            | BinOp(Neq, column, LiteralValue _) | BinOp(Neq, LiteralValue _, column) ->
+                localScanColumn table tref column |> Option.exists (fun definition -> matches definition.Name)
+            | _ -> false
+        optionalConjuncts where |> List.exists bound
+        || (rangeLookupBounds BareOrQualifiedColumn store registry table tref where |> List.exists (fun b -> matches b.Column))
+    | _ -> false
+
+and private snapshotScanIndexes store registry dbName (table: Table) (tref: TableRef) (select: SelectStmt) =
+    let covering () =
         match fullScanAccess tref table (scanExpressions store dbName select) with
         | CoveringScan(index, _) -> [ index ]
         | ClusteredScan -> []
-    else
-        match select.Where |> Option.bind (snapshotNullSafeKey table tref) with
-        | Some key -> [ key ]
-        | None ->
-            match table.Indexes |> List.filter (fun index -> index.Kind = BTree && isForcedIndex IndexJoin tref index.Name) with
-            | [ index ] when snapshotIndexCovers store dbName table select index.Name -> [ index.Name ]
-            | _ -> []
+    let forced () =
+        match table.Indexes |> List.filter (fun index -> index.Kind = BTree && isForcedIndex IndexJoin tref index.Name) with
+        | [ index ] when snapshotIndexCovers store dbName table select index.Name
+                         || forcedScanBound store registry table tref index select.Where -> [ index.Name ]
+        | _ -> []
+    let unordered = select.GroupBy.IsEmpty && List.forall (fst >> isScalarSubquery) select.OrderBy
+    match select.Where |> Option.bind (snapshotNullSafeKey table tref) with
+    | Some key -> [ key ]
+    | None when unordered && select.Limit.IsNone && Option.forall scalarScanFilter select.Where -> covering ()
+    | None when unordered && select.Where |> Option.exists (localScanFilter table tref) ->
+        match scanSearchAccess store registry table tref select.Where with
+        | Some access when not (spansTable access) ->
+            physicalAccessKeyNames access
+            |> List.filter (fun name -> isForcedIndex IndexJoin tref name || snapshotIndexCovers store dbName table select name)
+        | _ ->
+            match covering () with
+            | [] -> forced ()
+            | names -> names
+    | None -> forced ()
 
 and private filterSnapshotIndexCandidates store dbName (table: Table) (tref: TableRef) select candidates =
     if table.UnavailableReadIndexes.IsEmpty || not (QueryPlanner.preferScanForSmallSecondaryRead table.RowsArray.Count) then
@@ -18822,7 +18874,7 @@ and private runUnlockedSelectStmt
                                     | None ->
                                         let fullScanIndex () =
                                             restrictedTable
-                                            |> Option.map (fun table -> snapshotScanIndexes store dbName table tref select)
+                                            |> Option.map (fun table -> snapshotScanIndexes store registry dbName table tref select)
                                             |> Option.defaultValue []
                                         let names = physicalAccess |> Option.map physicalAccessKeyNames |> Option.defaultWith fullScanIndex
                                         withIndexes names (fun () ->
@@ -29691,6 +29743,70 @@ let rec private boundPlanningExpression = function
     | RuntimeExpression operand -> boundPlanningExpression operand
     | expression -> Expression.mapChildren boundPlanningExpression expression
 
+// MySQL can discard a scan before taking row or gap locks. The reduced
+// predicate chooses the access path while the original still drives evaluation.
+let private simplifyScanPredicate (context: Lazy<EvalContext>) (column: Expr -> ColumnDef option) predicate =
+    let constant truth = Lit(boolToValue truth)
+    let literalNumber = function
+        | LiteralValue(VUInt value) -> Some(decimal value)
+        | LiteralValue(VDecimal value) -> Some value
+        | value -> trySignedIntegerConstant value |> Option.map decimal
+    let comparison left right =
+        match column left, literalNumber right with
+        | Some definition, Some value ->
+            integerTypeBounds definition.Type
+            |> Option.map (fun (minimum, maximum) -> definition.Name, decimal minimum, decimal maximum, value)
+        | _ -> None
+    let conflictingEqualities terms =
+        let values = Dictionary<string, decimal>(System.StringComparer.OrdinalIgnoreCase)
+        terms |> List.exists (function
+            | BinOp(Eq, left, right) ->
+                comparison left right |> Option.orElseWith (fun () -> comparison right left)
+                |> Option.filter (fun (_, _, _, value) -> System.Decimal.Truncate value = value)
+                |> Option.exists (fun (name, _, _, value) ->
+                    match values.TryGetValue name with
+                    | true, previous -> value <> previous
+                    | _ ->
+                        values.Add(name, value)
+                        false)
+            | _ -> false)
+    let comparesToSelf comparison left right =
+        match column left, column right with
+        | Some leftColumn, Some rightColumn ->
+            equalsIgnoreCase leftColumn.Name rightColumn.Name && (comparison = NullSafeEq || not leftColumn.Nullable)
+        | _ -> false
+    let outsideDomain operator left right =
+        let impossible op (_, minimum, maximum, value) =
+            match op with
+            | Eq -> value < minimum || value > maximum
+            | Lt -> value <= minimum
+            | Lte -> value < minimum
+            | Gt -> value >= maximum
+            | Gte -> value > maximum
+            | _ -> false
+        (comparison left right |> Option.exists (impossible operator))
+        || (comparison right left |> Option.exists (impossible (reverseComparison operator)))
+    let rec simplify expression =
+        match expression with
+        | BinOp(And, _, _) ->
+            let terms = conjuncts expression |> List.map simplify
+            if List.contains (constant false) terms || conflictingEqualities terms then constant false
+            else terms |> List.filter ((<>) (constant true)) |> combineConjuncts |> Option.defaultValue (constant true)
+        | BinOp(Or, left, right) ->
+            match simplify left, simplify right with
+            | Lit(VInt 1L), _ | _, Lit(VInt 1L) -> constant true
+            | Lit(VInt 0L), other | other, Lit(VInt 0L) -> other
+            | left, right -> BinOp(Or, left, right)
+        | IsNull operand when column operand |> Option.exists (fun definition -> not definition.Nullable) -> constant false
+        | IsNotNull operand when column operand |> Option.exists (fun definition -> not definition.Nullable) -> constant true
+        | BinOp((Eq | NullSafeEq as op), left, right) when comparesToSelf op left right -> constant true
+        | BinOp((Eq | Lt | Lte | Gt | Gte as op), left, right) when outsideDomain op left right -> constant false
+        | other ->
+            tryClosedNumericValue context.Value other
+            |> Option.map (fun value -> constant (truthy value = Some true))
+            |> Option.defaultValue other
+    simplify (boundPlanningExpression predicate)
+
 type private JoinPlanning =
     | RetainJoinPlanning
     | EliminateJoinPlanning
@@ -32622,22 +32738,18 @@ type private ExplainInput =
     | SelectInput of SelectStmt * IndexOrderPlan option
     | OtherInput of Expr list
 
-// For a full covering scan the chosen index can differ from the indexes
-// that could narrow the search. Without a predicate there are no such keys.
+// The selected covering key need not be a key that narrows the search.
 let private explainCoveringScan store registry source (table: Table) (query: SelectStmt) expressions =
-    let possibleKeys () =
-        match query.Where with
-        | None -> Some []
-        | Some filter when scalarScanFilter filter -> Some []
-        | Some filter when isPlainRowPredicate filter ->
-            match tryPhysicalAccessInTableWith CandidateNarrowing store registry table source query.Where with
-            | Some(RangeAccess range) when range.RangeRowCount = table.RowsArray.Count -> Some [ range.RangeIndexName ]
-            | _ -> None
-        | _ -> None
-
-    tryCoveringScanKey source table expressions |> Option.bind (fun (name, length) ->
-        possibleKeys () |> Option.map (fun candidates ->
-            { Names = [ name ]; PossibleNames = candidates; Length = Some length } : ExplainRendering.ExplainKey))
+    let supported predicate = scalarScanFilter predicate || localScanFilter table source predicate
+    tryCoveringScanKey source table expressions
+    |> Option.filter (fun _ -> Option.forall supported query.Where)
+    |> Option.bind (fun (name, length) ->
+        let key possible : ExplainRendering.ExplainKey =
+            { Names = [ name ]; PossibleNames = possible; Length = Some length }
+        match scanSearchAccess store registry table source query.Where with
+        | None -> Some(key [])
+        | Some access when spansTable access -> Some(key (physicalAccessKeyNames access))
+        | _ -> None)
 
 let rec private explainJoinBlock
     (store: Store)
@@ -33139,8 +33251,18 @@ and private explainSelectBlock
         | _ -> indexOrderPlan
 
     let readsInCorrelatedOrder = correlatedOrder |> Option.exists (snd >> snd)
+    let needsFilter =
+        match select.From, joins, select.Where with
+        | _, _, None -> false
+        | Some(FromTable tref), [], Some predicate when not usesCte && isPlainRowPredicate predicate ->
+            match physicalFastPathTable store dbName tref with
+            | Some table when localScanFilter table tref predicate ->
+                let context = lazy (contextFactory store registry dbName Map.empty Map.empty None [||])
+                simplifyScanPredicate context (localScanColumn table tref) predicate <> Lit(VInt 1L)
+            | _ -> true
+        | _ -> true
     let extra =
-        [ if select.Where.IsSome then "Using where"
+        [ if needsFilter then "Using where"
           if not select.OrderBy.IsEmpty && selectedIndexOrderPlan.IsNone && not readsInCorrelatedOrder then "Using filesort"
           if (not select.GroupBy.IsEmpty && selectedIndexOrderPlan.IsNone) || select.Distinct then "Using temporary" ]
 
@@ -41061,70 +41183,6 @@ let validateSafeMutation (store: Store) (registry: Registry) (dbName: string) (s
         check delete.From delete.Joins delete.Where delete.Limit singleTarget
     | _ -> Ok()
 
-// MySQL can discard a scan before taking row or gap locks. The reduced
-// predicate chooses the access path while the original still drives evaluation.
-let private simplifyLockingScanPredicate (context: Lazy<EvalContext>) (column: Expr -> ColumnDef option) predicate =
-    let constant truth = Lit(boolToValue truth)
-    let literalNumber = function
-        | LiteralValue(VUInt value) -> Some(decimal value)
-        | LiteralValue(VDecimal value) -> Some value
-        | value -> trySignedIntegerConstant value |> Option.map decimal
-    let comparison left right =
-        match column left, literalNumber right with
-        | Some definition, Some value ->
-            integerTypeBounds definition.Type
-            |> Option.map (fun (minimum, maximum) -> definition.Name, decimal minimum, decimal maximum, value)
-        | _ -> None
-    let conflictingEqualities terms =
-        let values = Dictionary<string, decimal>(System.StringComparer.OrdinalIgnoreCase)
-        terms |> List.exists (function
-            | BinOp(Eq, left, right) ->
-                comparison left right |> Option.orElseWith (fun () -> comparison right left)
-                |> Option.filter (fun (_, _, _, value) -> System.Decimal.Truncate value = value)
-                |> Option.exists (fun (name, _, _, value) ->
-                    match values.TryGetValue name with
-                    | true, previous -> value <> previous
-                    | _ ->
-                        values.Add(name, value)
-                        false)
-            | _ -> false)
-    let sameNotNullColumn left right =
-        match column left, column right with
-        | Some leftColumn, Some rightColumn ->
-            not leftColumn.Nullable && equalsIgnoreCase leftColumn.Name rightColumn.Name
-        | _ -> false
-    let outsideDomain operator left right =
-        let impossible op (_, minimum, maximum, value) =
-            match op with
-            | Eq -> value < minimum || value > maximum
-            | Lt -> value <= minimum
-            | Lte -> value < minimum
-            | Gt -> value >= maximum
-            | Gte -> value > maximum
-            | _ -> false
-        (comparison left right |> Option.exists (impossible operator))
-        || (comparison right left |> Option.exists (impossible (reverseComparison operator)))
-    let rec simplify expression =
-        match expression with
-        | BinOp(And, _, _) ->
-            let terms = conjuncts expression |> List.map simplify
-            if List.contains (constant false) terms || conflictingEqualities terms then constant false
-            else terms |> List.filter ((<>) (constant true)) |> combineConjuncts |> Option.defaultValue (constant true)
-        | BinOp(Or, left, right) ->
-            match simplify left, simplify right with
-            | Lit(VInt 1L), _ | _, Lit(VInt 1L) -> constant true
-            | Lit(VInt 0L), other | other, Lit(VInt 0L) -> other
-            | left, right -> BinOp(Or, left, right)
-        | IsNull operand when column operand |> Option.exists (fun definition -> not definition.Nullable) -> constant false
-        | IsNotNull operand when column operand |> Option.exists (fun definition -> not definition.Nullable) -> constant true
-        | BinOp(Eq, left, right) when sameNotNullColumn left right -> constant true
-        | BinOp((Eq | Lt | Lte | Gt | Gte as op), left, right) when outsideDomain op left right -> constant false
-        | other ->
-            tryClosedNumericValue context.Value other
-            |> Option.map (fun value -> constant (truthy value = Some true))
-            |> Option.defaultValue other
-    simplify (boundPlanningExpression predicate)
-
 type internal LockingReadPreparation =
     | NoReadScan of SelectStmt
     | LockPrimaryRead of Storage.PrimaryReadPlan * SelectStmt * string list
@@ -41442,12 +41500,12 @@ let internal tryLockingRead protectGaps wait (store: Store) registry dbName (out
                     let context = lazy (contextFactory store registry database Map.empty Map.empty None [||])
                     if isPlainRowPredicate predicate then
                         if referencedColumns predicate |> List.exists (column >> Option.isNone) then None
-                        else Some(simplifyLockingScanPredicate context column predicate)
+                        else Some(simplifyScanPredicate context column predicate)
                     else
                         tryClosedNumericValue context.Value (boundPlanningExpression predicate)
                         |> Option.map (fun value -> Lit(boolToValue (truthy value = Some true)))))
             let projectionCoveredBySecondary () =
-                let expressions = select.Projections |> List.map _.Expression
+                let expressions = output.Projections |> List.map _.Expression
                 secondaries.Value |> List.exists (fun index -> indexCoversExpressions table None expressions index.Name)
             let secondaryStoresColumn column =
                 secondaries.Value |> List.exists (fun index ->
@@ -41534,7 +41592,17 @@ let internal tryLockingRead protectGaps wait (store: Store) registry dbName (out
                         Some(LockCoveringIndex(plan, output))
                     | _ -> None
 
-            if not (List.forall supportedProjection select.Projections) then None
+            // Defer to the read-view check before opening a primary cursor.
+            // Otherwise a rejected covering scan could retain primary locks.
+            let needsIndexCheck () =
+                if primaryIsOnlyChoice || not fullScanShape || select.Where.IsNone then false
+                else
+                    let unavailable = Storage.lockingReadUnavailableIndexes store database source.Table table
+                    not unavailable.IsEmpty
+                    && (snapshotScanIndexes store registry dbName table source output
+                        |> List.exists (fun name -> unavailable.Contains(name.ToLowerInvariant())))
+
+            if not (List.forall supportedProjection select.Projections) || needsIndexCheck () then None
             elif fullInput then fullScan ()
             else
                 exactRead.Value
