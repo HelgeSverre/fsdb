@@ -8043,12 +8043,16 @@ let tests =
               let session = create 1 (Fsdb.Storage.create ())
               Expect.equal (handle session "CREATE TABLE grouping_inputs(v INT)" |> snd) (Affected 0UL) "table"
               Expect.equal (handle session "INSERT INTO grouping_inputs VALUES(-1),(1)" |> snd) (Affected 2UL) "rows"
-              for sql in [ "SELECT v FROM grouping_inputs GROUP BY ABS(v)"; "SELECT ABS(v)+1 AS n FROM grouping_inputs GROUP BY ABS(v)" ] do
+              for sql in
+                  [ "SELECT v FROM grouping_inputs GROUP BY ABS(v)"
+                    "SELECT ABS(v)+1 AS n FROM grouping_inputs GROUP BY ABS(v)"
+                    "SELECT ABS(v) AS n FROM grouping_inputs GROUP BY ABS(v) ORDER BY ABS(v)+1" ] do
                   match handle session sql |> snd with
                   | Err(1055, _) -> ()
                   | result -> failtestf "%s: expected an undetermined expression, got %A" sql result
-              Expect.equal (handle session "SELECT ABS(v) AS n FROM grouping_inputs GROUP BY ABS(v)" |> snd)
-                  (ResultSet([ "n" ], [ [ Some "1" ] ])) "the grouped expression remains usable"
+              for suffix in [ ""; " HAVING n>0"; " ORDER BY n+1" ] do
+                  let sql = $"SELECT ABS(v) AS n FROM grouping_inputs GROUP BY ABS(v){suffix}"
+                  Expect.equal (handle session sql |> snd) (ResultSet([ "n" ], [ [ Some "1" ] ])) sql
               Expect.equal (handle session "SELECT ABS(v) AS n,GROUPING(ABS(v)) AS g FROM grouping_inputs GROUP BY ABS(v) WITH ROLLUP" |> snd)
                   (ResultSet([ "n"; "g" ], [ [ Some "1"; Some "0" ]; [ None; Some "1" ] ])) "GROUPING inspects a group key"
               Expect.equal (handle session "SELECT v+1 AS n FROM grouping_inputs GROUP BY v ORDER BY n" |> snd)

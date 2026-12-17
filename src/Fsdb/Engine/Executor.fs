@@ -26065,7 +26065,12 @@ and private validateGroupedQuery
                 (fun invalid node ->
                     match invalid with
                     | Some _ -> Expression.Prune invalid
-                    | None when isAggregateCall registry node || List.contains node groupExprs -> Expression.Prune None
+                    | None when isAggregateCall registry node -> Expression.Prune None
+                    // Alias binding reuses the projection node. Repeating the
+                    // same syntax inside a larger expression still reads its inputs.
+                    | None when List.contains node groupExprs
+                                && select.Projections |> List.exists (fun projection -> obj.ReferenceEquals(projection.Expression, node)) ->
+                        Expression.Prune None
                     | None ->
                         match node with
                         | node when ignoresGroupingColumns node -> Expression.Prune None
@@ -27062,6 +27067,8 @@ and private runGroupedWindowSelect
     let collectInput inputs node =
         match node with
         | _ when List.contains node groupExprs -> Expression.Prune inputs
+        // A bare ORDER BY alias is resolved from the final output.
+        | Col name when not (Map.containsKey (name.ToLowerInvariant()) columnIndex) -> Expression.Prune inputs
         | Col _ | QualifiedCol _ -> Expression.Prune(node :: inputs)
         | _ when isAggregateCall registry node -> Expression.Prune(node :: inputs)
         | _ -> Expression.Descend inputs
