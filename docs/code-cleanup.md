@@ -431,3 +431,18 @@ leave the transaction open.
 | State challenge | `cf10da12` plus patch `be773524`, code committed in `70451751` | Clause timing, prepared dependencies and retries, consumer coverage | Confirmed D3 on a rejected projected HAVING condition. Clarified key preference in D1. The two outstanding prepared controls matched after D6. |
 | State verification | `70451751` plus patch `abfe593a`, code committed in `c6546d63` | D3 execution, retry and failure ordering, coverage | The projected HAVING controls matched. A challenge to invalid-column precedence reproduced D7 and triggered another review. |
 | State verification after D7 | `089ed921` | Single-table visibility, metadata effects, caller coverage | Reviewed the D7 delta against D3. The 13 HAVING and 10 read-view tests passed. Projection, invalid-column and clause controls all matched the oracle. |
+| Module discovery | `854e05fb` | Equality and key order, prepared stores, HAVING and snapshot consumers | The shared key-ordering map runs once per outer row. Measure it before adding another branch. Retain separate binding and evaluation steps. |
+| Module challenge | `854e05fb` plus patch `5d24c79d`, code committed in `a34f3605` | Equality semantics, dependency callers and tests, module boundaries | Preserved operand order and name normalization. Verified separate cardinality and declared uniqueness, the shared test setup and the removal of the session-only prepared store call. |
+
+### Module decisions
+
+All changed implementation surfaces are private to the library. SQL, the
+public F# API and serialized storage retain their existing formats.
+
+| Cluster | Before | Decision and callers | Evidence |
+| --- | --- | --- | --- |
+| Equality and key order | Probes and counts classified both operand orders separately. Each scope built a list and an immutable tree of normalized names. | `tryEqualityBinding` matches both directions once. The probe scope constructs a read-only name set and owns normalization. Keep the statement memo for key candidates and keep row values outside it. `orderedValuesForColumns` also serves write targets. A single-column special case saved no allocations in the measured workload and was discarded. | P1–P3, P4 |
+| Plan and read view | Ordinary probes, snapshot checks and EXPLAIN each had only part of the key-selection rule. | Keep `tryDependentAccess` as the common key and coverage decision. `AtMostOneRow` distinguishes a nullable null-safe lookup from a declared unique key. Direct NULL probes and the small-table filter handle separate decisions. | P1, P2 |
+| Parent and clause lifetime | Binding, row eligibility and projection were separate phases without constant-source information. | Keep one per-context marker for the resolved parent. `validateUngroupedHaving` owns output visibility and `resolveHavingRef` still expands expressions. The projected-column check cannot wait for row evaluation. | P1, P3 |
+| Prepared statements | The old session-only store and independent dependency lookup could use stale definitions. | `preparedStore` needs the statement for access discovery. Validation, initial types, parameter binding and metadata all use it. Creation and execution give that same store to `preparedDependencies`. Keep the helper for already computed accesses so execution does not walk the statement twice. | P1, P3 |
+| SQL fixtures | Each late-index test opened the same snapshot and changed an owner row. | `readerBeforeOwnerIndex` owns setup. Key-specific checks and rollback stay in each test. The direct point assertions specify the expected automatic lookup for each predicate. | P3 |
