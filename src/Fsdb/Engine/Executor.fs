@@ -183,12 +183,14 @@ type private ColumnReferenceScope =
 
 type private CorrelatedProbeSource =
     { Qualifier: string
-      ColumnNames: Set<string> }
+      ColumnNames: IReadOnlySet<string> }
+
+    member source.HasColumn(name: string) = source.ColumnNames.Contains(name.ToLowerInvariant())
 
 type private DependentIndexLookup =
     { Key: Storage.EqualityIndexMatch
       Bounds: (Expr * Op) list
-      Unique: bool
+      AtMostOneRow: bool
       HasResidual: bool
       Covering: bool }
 
@@ -8173,9 +8175,12 @@ let private scalarScanFilter = function
 
 let private tryEqualityBinding columnName boundValue = function
     | BinOp((Eq | NullSafeEq as comparison), left, right) ->
-        let bind indexed bound =
-            Option.map2 (fun column value -> column, comparison, bound, value) (columnName indexed) (boundValue bound)
-        bind left right |> Option.orElseWith (fun () -> bind right left)
+        match columnName left, boundValue right with
+        | Some column, Some value -> Some(column, comparison, right, value)
+        | _ ->
+            match columnName right, boundValue left with
+            | Some column, Some value -> Some(column, comparison, left, value)
+            | _ -> None
     | _ -> None
 
 let private isSecondaryBtree (index: IndexDef) =
@@ -18380,7 +18385,7 @@ and private tryDependentAccess store dbName (table: Table) (tref: TableRef) (que
                 DependentLookup
                     { Key = key
                       Bounds = ordered |> List.map (fun (value, op, _) -> value, op)
-                      Unique = key.Unique && not (List.exists matchesNull ordered)
+                      AtMostOneRow = key.Unique && not (List.exists matchesNull ordered)
                       HasResidual = key.KeyColumnCount <> terms.Length || List.exists needsCheck ordered
                       Covering = indexCoversExpressions table None columns key.Name })
 
@@ -19749,8 +19754,10 @@ and private tryInAccess
     tryInAccessWith CostedRead store registry dbName tref whereExpr
 
 and private correlatedProbeSource qualifier (columns: ColumnDef list) : CorrelatedProbeSource =
-    { Qualifier = qualifier
-      ColumnNames = columns |> List.map (_.Name >> fun name -> name.ToLowerInvariant()) |> Set.ofList }
+    let names = HashSet<string>(columns.Length, System.StringComparer.Ordinal)
+    for column in columns do
+        names.Add(column.Name.ToLowerInvariant()) |> ignore
+    { Qualifier = qualifier; ColumnNames = names }
 
 and private correlatedSourceRef qualifier =
     { Database = None
@@ -19760,10 +19767,10 @@ and private correlatedSourceRef qualifier =
       IndexHints = [] }
 
 and private tryCorrelatedInnerColumn source = function
-    | Col name when source.ColumnNames.Contains(name.ToLowerInvariant()) -> Some name
+    | Col name when source.HasColumn name -> Some name
     | QualifiedCol(qualifier, name)
         when qualifier.Equals(source.Qualifier, System.StringComparison.OrdinalIgnoreCase)
-             && source.ColumnNames.Contains(name.ToLowerInvariant()) ->
+             && source.HasColumn name ->
         Some name
     | _ -> None
 
@@ -19776,7 +19783,7 @@ and private tryCorrelatedOuterScope source expression =
         (fun scope node ->
             match scope, node with
             | None, _ -> Expression.Prune None
-            | Some _, Col name when source.ColumnNames.Contains(name.ToLowerInvariant()) -> Expression.Prune None
+            | Some _, Col name when source.HasColumn name -> Expression.Prune None
             | Some(scope: SubqueryScope), Col name ->
                 Expression.Descend(Some { scope with Columns = Set.add (name.ToLowerInvariant()) scope.Columns })
             | Some _, QualifiedCol(qualifier, _) when qualifier.Equals(source.Qualifier, System.StringComparison.OrdinalIgnoreCase) ->
@@ -19934,9 +19941,9 @@ and private canSplitProjectedFunctionalTextInequality
     compatible left right || compatible right left
 
 and private tryEqualityPredicate columnName boundValue expression =
-    tryEqualityBinding columnName boundValue expression
-    |> Option.bind (fun (column, comparison, _, value) ->
-        if comparison = Eq || value <> VNull then Some(column, value) else None)
+    match tryEqualityBinding columnName boundValue expression with
+    | Some(column, comparison, _, value) when comparison = Eq || value <> VNull -> Some(column, value)
+    | _ -> None
 
 and private tryCorrelatedEqualityPredicate source context =
     tryEqualityPredicate (tryCorrelatedInnerColumn source) (tryCorrelatedOuterValue source context)
@@ -32750,7 +32757,7 @@ let rec private explainJoinBlock
                         let index = plan.Key
                         let key = sourceKey index.Name table.Columns index.ColumnIndices index.PrefixLengths
                         let count =
-                            if plan.Unique || not index.UsesFullKey then 1
+                            if plan.AtMostOneRow || not index.UsesFullKey then 1
                             else
                                 let distinct = Storage.equalityIndexDistinctKeyCount table index.Index
                                 max 1 (QueryPlanner.estimateUniformEqualityCandidates table.RowsArray.Count distinct 1)
@@ -32758,10 +32765,10 @@ let rec private explainJoinBlock
                             accessExtra
                             |> List.filter (function
                                 | "Using where" -> plan.HasResidual
-                                | "Using filesort" -> not plan.Unique
+                                | "Using filesort" -> not plan.AtMostOneRow
                                 | _ -> true)
                             |> withIndex plan.Covering
-                        emitIndexed (if plan.Unique then "eq_ref" else "ref") key (Some references) (uint64 count) extra
+                        emitIndexed (if plan.AtMostOneRow then "eq_ref" else "ref") key (Some references) (uint64 count) extra
                 | Some(DependentScan(name, bytes)) ->
                     let key: ExplainRendering.ExplainKey = { Names = [ name ]; PossibleNames = []; Length = Some bytes }
                     emitScan "index" (Some key) (uint64 table.RowsArray.Count) (withIndex true accessExtra)

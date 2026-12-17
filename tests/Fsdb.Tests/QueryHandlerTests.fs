@@ -22,6 +22,13 @@ let private queryFixture statements =
         session <- next
         result
 
+let private readerBeforeOwnerIndex (writer: Session) key =
+    let run = TestSupport.Sql.runOk
+    let reader = run (create 2 writer.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+    let writer = run writer "UPDATE o SET flag=109 WHERE pk=1"
+    run writer $"ALTER TABLE o ADD {key}, ALGORITHM=INPLACE" |> ignore
+    reader
+
 let private numericJoinTables =
     [ "CREATE TABLE names(id INT PRIMARY KEY,k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,KEY(k))"
       "CREATE TABLE labels(k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)"
@@ -17239,9 +17246,7 @@ let tests =
                             "INSERT INTO t VALUES(1,10,100),(2,20,200),(3,NULL,100),(4,99,400)"
                             "CREATE TABLE o(pk INT PRIMARY KEY,tenant INT,owner INT,flag INT)"
                             "INSERT INTO o VALUES(1,1,10,100),(2,1,20,200),(3,1,NULL,300)" ]
-                  let reader = TestSupport.Sql.runOk (create 2 initial.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
-                  let writer = TestSupport.Sql.runOk initial "UPDATE o SET flag=109 WHERE pk=1"
-                  TestSupport.Sql.runOk writer $"ALTER TABLE o ADD {key}, ALGORITHM=INPLACE" |> ignore
+                  let reader = readerBeforeOwnerIndex initial key
                   let run = handle reader >> snd
                   let lookup = "(SELECT o.flag FROM o WHERE o.owner=t.k AND o.tenant=t.id)"
                   let rejected sql = TestSupport.Sql.expectError 1412 (run sql) $"{key} / {sql}"
@@ -17295,9 +17300,7 @@ let tests =
                         "CREATE TABLE o(pk INT PRIMARY KEY,owner INT,flag INT)"
                         "INSERT INTO o VALUES(1,10,100),(2,20,200),(3,NULL,300)" ]
               let run = TestSupport.Sql.runOk
-              let reader = run (create 2 initial.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
-              let writer = run initial "UPDATE o SET flag=109 WHERE pk=1"
-              run writer "ALTER TABLE o ADD UNIQUE KEY u(owner), ALGORITHM=INPLACE" |> ignore
+              let reader = readerBeforeOwnerIndex initial "UNIQUE KEY u(owner)"
               let prepare session name hint =
                   run session $"PREPARE {name} FROM 'SELECT (SELECT o.flag FROM o {hint} INDEX(u) WHERE o.owner=t.k AND o.pk=1) AS flag FROM t WHERE id=?'"
               let reader = prepare reader "seek" "FORCE"
@@ -17323,16 +17326,18 @@ let tests =
                           [ "CREATE TABLE o(pk INT PRIMARY KEY,owner INT,flag INT,KEY v(flag))"
                             "INSERT INTO o VALUES(1,10,100),(2,20,200)" ]
                   let run = TestSupport.Sql.runOk
-                  let reader = run (create 2 initial.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
-                  let writer = run initial "UPDATE o SET flag=101 WHERE pk=1"
-                  run writer $"ALTER TABLE o ADD {key}, ALGORITHM=INPLACE" |> ignore
-                  for predicate, expected in [ "owner=10", [ [ Some "100" ] ]; "owner=12", []; "owner<=>10", [ [ Some "100" ] ]; "owner IS NULL", [] ] do
-                      for hint in [ ""; " FORCE INDEX(u)"; " IGNORE INDEX(u)" ] do
-                          let sql = $"SELECT flag FROM o{hint} WHERE {predicate}"
-                          let result = handle reader sql |> snd
-                          if hint = " FORCE INDEX(u)" || (hint = "" && unique && predicate <> "owner IS NULL") then
-                              TestSupport.Sql.expectError 1412 result sql
-                          else Expect.equal result (ResultSet([ "flag" ], expected)) sql
+                  let reader = readerBeforeOwnerIndex initial key
+                  let check predicate expected automaticLookup =
+                      let query hint = $"SELECT flag FROM o{hint} WHERE {predicate}"
+                      let reject sql = TestSupport.Sql.expectError 1412 (handle reader sql |> snd) sql
+                      let visible sql = Expect.equal (handle reader sql |> snd) (ResultSet([ "flag" ], expected)) sql
+                      reject (query " FORCE INDEX(u)")
+                      visible (query " IGNORE INDEX(u)")
+                      if automaticLookup then reject (query "") else visible (query "")
+                  check "owner=10" [ [ Some "100" ] ] unique
+                  check "owner=12" [] unique
+                  check "owner<=>10" [ [ Some "100" ] ] unique
+                  check "owner IS NULL" [] false
                   run reader "ROLLBACK" |> ignore
 
           testCase "locking reads cannot scan layouts created after their read view"
