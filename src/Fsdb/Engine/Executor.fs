@@ -4276,7 +4276,7 @@ let private resolveOrderProjection columnIndex qualifiers (projections: Projecti
             | _ -> Error(1052, sprintf "Column '%s' in order clause is ambiguous" name)
     choose 0 None projections
 
-let private correlatedOrderBindings registry columnIndex qualifiers projections =
+let private correlatedProjectionBindings registry columnIndex qualifiers projections =
     projections
     |> List.map projectionLabel
     |> List.distinctBy (fun name -> name.ToLowerInvariant())
@@ -4566,6 +4566,10 @@ let private regexpOp
             with :? RegexMatchTimeoutException ->
                 Error(3699, "Timeout exceeded in regular expression match.")
 
+type private BoundProjection =
+    { AliasExpression: Expr
+      AliasValue: Lazy<Result<Value, EvalError>> }
+
 type private ProjectedViewColumn =
     { Value: Lazy<Result<Value, EvalError>>
       Definition: Lazy<ColumnDef option> }
@@ -4604,8 +4608,8 @@ type private EvalContext =
       EvaluatedExpressions: (Expr * Value) list
       /// Subtotal keys evaluate to NULL while retaining their expression metadata.
       RollupKeys: Expr list
-      /// Only ordering subqueries may fall back to already-projected aliases.
-      ProjectionAliases: Map<string, Result<Expr * Value, EvalError>>
+      /// HAVING and ORDER BY subqueries look here after checking physical columns.
+      ProjectionAliases: Map<string, Result<BoundProjection, EvalError>>
       /// MySQL uses the projected column name in expression range warnings.
       ProjectionLabel: string option
       /// A JSON expression projected by a stored view keeps its function name
@@ -4842,7 +4846,7 @@ let rec private resolveCol (ctx: EvalContext) (name: string) : Result<Value, Eva
         | UnboundColumn ->
             match Map.tryFind (name.ToLowerInvariant()) ctx.ProjectionAliases with
             | Some binding ->
-                binding |> Result.map snd
+                binding |> Result.bind (fun projection -> projection.AliasValue.Value)
                 |> Result.mapError (fun (code, message) ->
                     if code = 1052 then code, sprintf "Column '%s' in %s is ambiguous" name (clauseLabel ctx.Clause)
                     else code, message)
@@ -4930,7 +4934,7 @@ let rec private tryProjectionAlias (ctx: EvalContext) (name: string) =
     match unqualifiedColumn ctx (name.ToLowerInvariant()) with
     | UnboundColumn when (tryRoutineVariable name).IsNone ->
         match Map.tryFind (name.ToLowerInvariant()) ctx.ProjectionAliases with
-        | Some(Ok(expression, _)) -> Some(ctx, expression)
+        | Some(Ok projection) -> Some(ctx, projection.AliasExpression)
         | Some(Error _) -> None
         | None -> ctx.Outer |> Option.bind (fun outer -> tryProjectionAlias outer name)
     | _ -> None
@@ -4955,7 +4959,7 @@ let rec private tryColumnDefForExpr (ctx: EvalContext) (expr: Expr) : ColumnDef 
             | ProjectedColumn column -> column.Definition.Value
             | UnboundColumn ->
                 match Map.tryFind (name.ToLowerInvariant()) ctx.ProjectionAliases with
-                | Some(Ok(expression, _)) -> tryColumnDefForExpr ctx expression
+                | Some(Ok projection) -> tryColumnDefForExpr ctx projection.AliasExpression
                 | Some(Error _) -> None
                 | None -> ctx.Outer |> Option.bind (fun outer -> tryColumnDefForExpr outer expr)
     | QualifiedCol(table, col) ->
@@ -8158,14 +8162,14 @@ let private tryStoredInterval store (table: Table) allowed forced predicate (col
                    RangeAccesses = if hasWarnings then [ NumericIntervalProbe(pushed, report) ] else [] })
 
 // JOIN conditions belong to their respective sources and are handled separately.
-let private selectClauseExpressions (select: SelectStmt) =
-    (select.Where |> Option.toList)
-    @ (select.Having |> Option.toList)
-    @ select.GroupBy
-    @ (select.OrderBy |> List.map fst)
+let private mapSelectClauses map (select: SelectStmt) =
+    [ for expression in Option.toList select.Where do yield map WhereClause expression
+      for expression in Option.toList select.Having do yield map HavingClause expression
+      for expression in select.GroupBy do yield map GroupStatement expression
+      for expression, _ in select.OrderBy do yield map OrderClause expression ]
 
 let private selectBlockExpressions (select: SelectStmt) =
-    (select.Projections |> List.map _.Expression) @ selectClauseExpressions select
+    (select.Projections |> List.map _.Expression) @ mapSelectClauses (fun _ expression -> expression) select
 
 let private indexReadExpressions (select: SelectStmt) =
     selectBlockExpressions select @ (select.Joins |> List.map _.On)
@@ -9460,6 +9464,12 @@ and private trySourceFreeScalarSubquery (ctx: EvalContext) (select: SelectStmt) 
             | _ -> None
         | Some _ -> None
 
+and private validateExpressionSubquery context nested =
+    let scope = expressionSubqueryContext context nested
+    match describeQueryColumnsInScope scope.Store scope.Registry scope.DbName (QueryBody(PlainSelect nested)) (Some scope) (fun _ -> Ok()) with
+    | Error(InvalidDescription(Err(code, message))) -> Error(code, message)
+    | _ -> Ok()
+
 and private validateExpressionInContext ctx expression =
     let nodeDiagnostic node =
         Expression.tryLiteralNodeDiagnostic node
@@ -9469,11 +9479,7 @@ and private validateExpressionInContext ctx expression =
                 metadataOfExpr ctx argument |> Option.exists (fun metadata -> metadata.TypeId = TypeGeometry)) node)
     validateExpressionBindings
         (validateColumnReference ctx)
-        (fun nested ->
-            let ctx = expressionSubqueryContext ctx nested
-            match describeQueryColumnsInScope ctx.Store ctx.Registry ctx.DbName (QueryBody(PlainSelect nested)) (Some ctx) (fun _ -> Ok()) with
-            | Error(InvalidDescription(Err(code, message))) -> Error(code, message)
-            | _ -> Ok())
+        (validateExpressionSubquery ctx)
         nodeDiagnostic id (fun _ -> Ok()) expression
 
 and private evalCaseResult ctx caseExpression subject whens elseBranch evaluateResult =
@@ -12639,7 +12645,8 @@ and private describeQueryColumnDescriptorsInScope
         let sources = scope.Sources |> List.map (fun (qualifier, descriptors) -> qualifier, descriptors |> List.map _.Column)
         let columns = sources |> List.collect snd
         let context = contextFactory store registry dbName (columnIndexOf columns) (qualifierRanges sources) outer (probeRow columns)
-        { context with ProjectionAliases = scope.ProjectionAliases |> Map.map (fun _ binding -> binding |> Result.map (fun expression -> expression, VNull)) }
+        let describe expression = { AliasExpression = expression; AliasValue = lazy (Ok VNull) }
+        { context with ProjectionAliases = scope.ProjectionAliases |> Map.map (fun _ -> Result.map describe) }
         |> withMergedColumns (mergedColumnExpressions scope.LogicalColumns)
 
     let resolveReference (scopes: DescribedJoinScope list) clause (qualifier, name) =
@@ -12935,23 +12942,23 @@ and private describeQueryColumnDescriptorsInScope
                     validateExpression seen dbName cteMap (scopes @ outerScopes)
                         (resolveReference (scope :: outerScopes) clause) expression)
 
-            let orderingAliases =
+            let subqueryAliases =
                 { emptyScope with
                     Sources = scope.Sources
                     ProjectionAliases =
                         expandOrderProjections columns qualifiers select.Projections
-                        |> correlatedOrderBindings registry columnIndex qualifiers
+                        |> correlatedProjectionBindings registry columnIndex qualifiers
                         |> Map.map (fun _ binding -> binding |> Result.map (snd >> _.Expression)) }
 
             let qualifiedClauseReferences =
                 (select.GroupBy |> List.map (fun expression -> expression, "group statement", [ scope ]))
-                @ (select.Having |> Option.toList |> List.map (fun expression -> expression, "having clause", [ scope; projectionAliases ]))
+                @ (select.Having |> Option.toList |> List.map (fun expression -> expression, "having clause", [ scope; subqueryAliases ]))
                 |> traverse (fun (expression, clause, scopes) ->
                     validateExpression seen dbName cteMap (scopes @ outerScopes)
                         (function
                         | Some _, _ as reference -> resolveReference (scope :: outerScopes) clause reference
                         | None, _ as reference when clause = "having clause" ->
-                            resolveReference (scopes @ outerScopes) clause reference
+                            resolveReference ([ scope; projectionAliases ] @ outerScopes) clause reference
                         | None, _ -> Ok()) expression)
 
             let windowReferences =
@@ -12986,7 +12993,7 @@ and private describeQueryColumnDescriptorsInScope
                     rewritten.OrderBy
                     |> List.mapi (fun index (expression, _) -> index, expression)
                     |> traverse (fun (index, expression) ->
-                        validateExpression seen dbName cteMap ([ scope; orderingAliases ] @ outerScopes)
+                        validateExpression seen dbName cteMap ([ scope; subqueryAliases ] @ outerScopes)
                             (resolveOrderingReference expression) expression
                         |> Result.bind (fun () ->
                             validateAggregate (index, bindOrderExpression columnIndex qualifiers projections expression)
@@ -13200,7 +13207,7 @@ and private describeQueryColumnDescriptorsInScope
                     (context.Qualifiers |> Map.toList |> List.map (fun (name, (columns, _)) -> name, List.map describeColumn columns))
                     @ viewSources
                   LogicalColumns = logicalColumns @ mergedColumns
-                  ProjectionAliases = context.ProjectionAliases |> Map.map (fun _ binding -> binding |> Result.map fst) }
+                  ProjectionAliases = context.ProjectionAliases |> Map.map (fun _ -> Result.map _.AliasExpression) }
             scope :: enclosingScopes context.Outer
 
     let enclosingCtes () =
@@ -18344,7 +18351,16 @@ and private tryDependentAccess store dbName (table: Table) (tref: TableRef) (que
     let bound = function
         | LiteralValue VNull -> None
         | LiteralValue _ -> Some(fun _ -> true)
-        | (Col _ | QualifiedCol _) as column -> outerColumn column |> Option.map compatible
+        | (Col _ | QualifiedCol _) as column ->
+            match outerColumn column with
+            | Some definition -> Some(compatible definition)
+            | None ->
+                match column with
+                | ProjectionAlias outer (context, expression) when (tryCorrelatedOuterScope source column).IsSome ->
+                    metadataOfExpr context expression
+                    |> Option.filter isNumericResultMetadata
+                    |> Option.map (fun _ (inner: ColumnDef) -> isExactNumericIndexType inner.Type)
+                | _ -> None
         | BinOp((Add | Sub), ((Col _ | QualifiedCol _) as column), LiteralValue(VInt _)) ->
             outerColumn column
             |> Option.filter (fun column -> isExactIntegerIndexType column.Type)
@@ -23684,21 +23700,26 @@ and private resolveOrderAliasValue columnIndex qualifiers projections name outpu
             | Some(_, value) -> Ok(Some(projection.Expression, value))
             | None -> Error(1105, "ORDER BY projection position is outside the output row"))
 
-/// Resolve alias identities once; each row contributes only its projected values.
-and private prepareOrderProjectionAliases registry columnIndex qualifiers projections expressions =
+// A HAVING subquery can request an alias before the output exists. Defer
+// that expression until it is referenced. Grouped and sorted rows can
+// instead reuse the value already projected for this row.
+and private prepareProjectionAliases registry columnIndex qualifiers projections expressions =
     if expressions |> List.forall (Expression.collectSubqueries >> List.isEmpty) then
         fun (ctx: EvalContext) _ -> ctx
     else
-        let bindings = correlatedOrderBindings registry columnIndex qualifiers projections
+        let bindings = correlatedProjectionBindings registry columnIndex qualifiers projections
         fun (ctx: EvalContext) outputColumns ->
-            let aliases =
-                bindings
-                |> Map.map (fun _ binding ->
-                    binding |> Result.bind (fun (position, projection) ->
-                        match List.tryItem position outputColumns with
-                        | Some(_, value) -> Ok(projection.Expression, value)
-                        | None -> Error(1105, "ORDER BY projection position is outside the output row")))
-            { ctx with ProjectionAliases = aliases }
+            let bind (position, projection: Projection) =
+                let expression = projection.Expression
+                let value = lazy (
+                    match outputColumns with
+                    | None -> evalExpr ctx expression
+                    | Some columns ->
+                        match List.tryItem position columns with
+                        | Some(_, value) -> Ok value
+                        | None -> Error(1105, "Projection position is outside the output row"))
+                { AliasExpression = expression; AliasValue = value }
+            { ctx with ProjectionAliases = bindings |> Map.map (fun _ -> Result.map bind) }
 
 and private transformUsesStoredSemantics (registry: Registry) expression = function
     | None -> true
@@ -25350,7 +25371,7 @@ and private validateUngroupedHaving (context: EvalContext) (projections: Project
                 let label = qualifier |> Option.map (fun owner -> owner + "." + name) |> Option.defaultValue name
                 Error(unknownColumnIn HavingClause label)
             | _ -> validateColumnReference context (qualifier, name)
-    validateExpressionBindings validate (fun _ -> Ok()) (fun _ -> None) id (fun _ -> Ok()) predicate
+    validateExpressionBindings validate (validateExpressionSubquery context) (fun _ -> None) id (fun _ -> Ok()) predicate
 
 /// GROUP BY resolves source columns before projection aliases.
 and private resolvePositionalOrAlias (projections: Projection list) (expr: Expr) : Expr =
@@ -26321,9 +26342,9 @@ and private runGroupedSelect
 
     let orderProjections = expandOrderProjections columns qualifiers select.Projections
     let orderBinding = validateOrderAliases columnIndex qualifiers orderProjections select.OrderBy
-    let bindOrderAliases =
-        select.OrderBy |> List.map fst
-        |> prepareOrderProjectionAliases registry columnIndex qualifiers orderProjections
+    let prepareAliases = prepareProjectionAliases registry columnIndex qualifiers orderProjections
+    let bindOrderAliases = select.OrderBy |> List.map fst |> prepareAliases
+    let bindHavingAliases = select.Having |> Option.toList |> prepareAliases
 
     let jsonViewSourceNames = viewJsonSourceNames store dbName qualifiers select.Projections select
     let baseCtxFor = contextFactory store registry dbName columnIndex qualifiers outer >> joinOutputScope qualifiers select.From select.Joins
@@ -26485,7 +26506,9 @@ and private runGroupedSelect
             resolved
             |> Result.map (bindProjectedAliases >> rollup)
             |> Result.bind (rewriteGroupAggregates groupRows)
-            |> Result.bind (evalExpr { ctxFor (representativeOf groupRows) with Clause = HavingClause; RollupKeys = rolledKeys })
+            |> Result.bind (fun predicate ->
+                let context = { ctxFor (representativeOf groupRows) with Clause = HavingClause; RollupKeys = rolledKeys }
+                evalExpr (bindHavingAliases context projected) predicate)
             |> Result.map (fun v -> truthy v = Some true)
 
     let orderKeysOf evaluateValue (rollup: Expr -> Expr, rolledKeys: Expr list) (outputCols: (string * Value) list) (groupRows: GroupInputRow list) : Result<(Value * Collation.Collation option) list, EvalError> =
@@ -26505,7 +26528,7 @@ and private runGroupedSelect
                 |> Option.map (fun (expression, value) -> name, (RuntimeExpression expression, value)))
         let cachedContext =
             let context = { ctx with EvaluatedExpressions = aliases |> List.map snd }
-            bindOrderAliases context outputCols
+            bindOrderAliases context (Some outputCols)
         let bindCachedAlias =
             bindOrderExpressionWith columnIndex (fun name ->
                 aliases
@@ -29493,18 +29516,23 @@ and private runSelect
                 Some(evalExpr context expression |> Result.map (truthy >> (=) (Some true)))
             else None)
 
+    let bindHavingAliases =
+        select.Having |> Option.toList
+        |> prepareProjectionAliases registry columnIndex qualifiers orderProjections
+    let havingContext row = bindHavingAliases { ctxFor row with Clause = HavingClause } None
+
     let matchesHaving row =
         match constantHaving, havingExpression with
         | Some result, _ -> result
         | None, None -> Ok true
         | None, Some(Error error) -> Error error
-        | None, Some(Ok expr) -> evalExpr { ctxFor row with Clause = HavingClause } expr |> Result.map (fun v -> truthy v = Some true)
+        | None, Some(Ok expr) -> evalExpr (havingContext row) expr |> Result.map (fun v -> truthy v = Some true)
 
     let matches (row: Value[]) : Result<bool, EvalError> =
         match matchesWhere row with
         | Ok true when constantSource && not metadataProbe.Value ->
             let check = checkConstantSubqueries (ctxFor row)
-            check (Option.toList select.Having)
+            checkConstantSubqueries (havingContext row) (Option.toList select.Having)
             |> Result.bind (fun () -> matchesHaving row)
             |> Result.bind (fun keep ->
                 if not keep then Ok false
@@ -29534,7 +29562,7 @@ and private runSelect
     let describeRow = projectWith describeProjectionByProbe
     let bindOrderAliases =
         orderBy |> List.map (fst >> resolveOrderExpr)
-        |> prepareOrderProjectionAliases registry columnIndex qualifiers orderProjections
+        |> prepareProjectionAliases registry columnIndex qualifiers orderProjections
 
     // `outputCols` (the row's own projection) is computed once by the
     // caller and threaded in here, rather than re-run per `ORDER BY`
@@ -29543,7 +29571,7 @@ and private runSelect
     let orderKeysWith describe (row: Value[]) (outputCols: (string * Value) list) : Result<(Value * Collation.Collation option) list, EvalError> =
         orderBinding
         |> Result.bind (fun () ->
-            let context = bindOrderAliases (ctxFor row) outputCols
+            let context = bindOrderAliases (ctxFor row) (Some outputCols)
             orderBy |> traverse (fun (expr, _) ->
                 let expression = resolveOrderExpr expr
                 let key = resolveOrderKey sortInput context orderProjections outputCols expression
@@ -29614,7 +29642,7 @@ and private runSelect
                             let havingBindings =
                                 match select.From, select.Joins, select.Having with
                                 | Some(FromTable _), [], Some predicate ->
-                                    validateUngroupedHaving { ctxFor probe with Clause = HavingClause } orderProjections predicate
+                                    validateUngroupedHaving (havingContext probe) orderProjections predicate
                                 | _ -> Ok()
                             havingBindings
                             |> Result.bind (fun () -> orderKeysWith true probe outputCols)
@@ -32515,6 +32543,7 @@ let private tryExplainBoundViewUpdate (store: Store) registry account dbName id 
 type private ExplainOuterScope =
     { Context: EvalContext
       Sources: (string option * string * ColumnDef list) list
+      OutputPositions: Set<int>
       Outer: ExplainOuterScope option }
 
 type private ExplainCte =
@@ -32676,7 +32705,7 @@ let private explainOuterScope store registry dbName outer items =
             let context =
                 contextFactory store registry dbName (columnIndexOf columns) (qualifierRanges bindings)
                     (outer |> Option.map _.Context) (probeRow columns)
-            Some { Context = context; Sources = sources; Outer = outer }
+            Some { Context = context; Sources = sources; OutputPositions = Set.empty; Outer = outer }
 
     let describeDerived scope alias item =
         describeQueryColumnsInScope store registry dbName (SourceBody item) (scope |> Option.map _.Context) (fun _ -> Ok())
@@ -32706,6 +32735,25 @@ let private explainOuterScope store registry dbName outer items =
     |> List.fold addSource (Some [])
     |> Option.bind (List.rev >> makeScope)
 
+// HAVING can reference the output of the current block. A key supplied
+// through an output slot is reported as func, even for a direct column.
+let private explainOutputScope registry (query: SelectStmt) clause (scope: ExplainOuterScope) =
+    let context = scope.Context
+    let columns = scope.Sources |> List.collect (fun (_, _, columns) -> columns)
+    let projections = expandOrderProjections columns context.Qualifiers query.Projections
+    let expressions =
+        if clause = HavingClause then Option.toList query.Having
+        else List.map fst query.OrderBy
+    let aliases = prepareProjectionAliases registry context.ColumnIndex context.Qualifiers projections expressions
+    let positions =
+        if clause <> HavingClause then Set.empty
+        else
+            let groups = query.GroupBy |> List.choose (resolveGroupByRef context.ColumnIndex projections >> Result.toOption)
+            (projections |> List.map _.Expression) @ groups
+            |> List.choose (tryDirectColumnForExpr context >> Option.map fst)
+            |> Set.ofList
+    { scope with Context = aliases context None; OutputPositions = positions }
+
 let rec private explainOuterReference scope expression =
     scope |> Option.bind (fun current ->
         let reference (schema, alias, columns) =
@@ -32724,7 +32772,11 @@ let rec private explainOuterReference scope expression =
                     else None))
 
         match matches, expression with
-        | [ label ], _ -> Some label
+        | [ label ], _ ->
+            match tryDirectColumnForExpr current.Context expression with
+            | Some(position, _) when current.OutputPositions.Contains position -> Some "func"
+            | _ -> Some label
+        | [], Col name when current.Context.ProjectionAliases.ContainsKey(name.ToLowerInvariant()) -> Some "func"
         | [], QualifiedCol _ when not candidates.IsEmpty -> None
         | [], _ -> explainOuterReference current.Outer expression
         | _ -> None)
@@ -32827,13 +32879,16 @@ let rec private explainJoinBlock
         if analysis.IsSome then None else explainOuterScope store registry dbName outer items
     // MySQL numbers projection subqueries before materialized FROM sources;
     // predicate and later-clause subqueries follow those sources.
+    let subqueries clause expression =
+        collectSubqueries expression |> List.map (fun subquery -> clause, subquery)
     let earlySubqueries, laterSubqueries, indexOrderPlan =
         match input with
         | SelectInput(query, order) ->
-            let projections = query.Projections |> List.collect (fun projection -> collectSubqueries projection.Expression)
-            projections, selectClauseExpressions query |> List.collect collectSubqueries, order
-        | OtherInput expressions -> [], expressions |> List.collect collectSubqueries, None
-    let reservedSubqueries = earlySubqueries |> List.map (fun subquery -> nextId (), subquery)
+            let projections = query.Projections |> List.collect (fun projection -> subqueries FieldList projection.Expression)
+            projections, mapSelectClauses subqueries query |> List.concat, order
+        | OtherInput expressions -> [], expressions |> List.collect (subqueries FieldList), None
+    let number (clause, subquery) = nextId (), clause, subquery
+    let reservedSubqueries = earlySubqueries |> List.map number
 
     let sourcePredicates =
         from
@@ -33186,14 +33241,23 @@ let rec private explainJoinBlock
                   Rows = None
                   Extra = [ "No tables used" ] })
     |> Result.bind (fun () ->
-        let expressionSubqueries =
-            reservedSubqueries @ (laterSubqueries |> List.map (fun subquery -> nextId (), subquery))
-
         let queryScope = lazy (scopeFor items)
-        expressionSubqueries
-        |> traverse (fun (sid, sub) ->
+        let outputScope clause = lazy (
+            match input with
+            | SelectInput(query, _) when not items.IsEmpty ->
+                queryScope.Value |> Option.map (explainOutputScope registry query clause)
+            | _ -> queryScope.Value)
+        let having = outputScope HavingClause
+        let ordering = outputScope OrderClause
+        reservedSubqueries @ (laterSubqueries |> List.map number)
+        |> traverse (fun (sid, clause, sub) ->
             let stype = if Expression.hasQualifiedOuterReference sub then "DEPENDENT SUBQUERY" else "SUBQUERY"
-            explainSelectBlock store registry dbName nextId acc analysis sid stype sub queryScope.Value)
+            let scope =
+                match clause with
+                | HavingClause -> having.Value
+                | OrderClause -> ordering.Value
+                | _ -> queryScope.Value
+            explainSelectBlock store registry dbName nextId acc analysis sid stype sub scope)
         |> Result.map ignore)
 
 /// One `SELECT`'s (or `FROM (SELECT ...)` derived table's) `EXPLAIN` block.

@@ -1870,6 +1870,58 @@ let tests =
                   let uncovered, _ = plans (query "payload")
                   Expect.isFalse (uncovered.Extra |> Option.exists (fun text -> text.Contains "Using index")) clause
 
+          testCase "HAVING subqueries bind projected aliases after looking for source columns"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
+                        "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)"
+                        "CREATE TABLE h(f INT PRIMARY KEY)"
+                        "INSERT INTO h VALUES(1),(2),(20)"
+                        "CREATE TABLE shadow(f INT PRIMARY KEY,x INT)"
+                        "INSERT INTO shadow VALUES(1,1),(2,2),(20,20)" ]
+              let rows sql expected =
+                  match run sql with
+                  | ResultSet(_, actual) -> Expect.equal (List.sort actual) (List.sort expected) sql
+                  | other -> failtestf "%s returned %A" sql other
+              let count = "(SELECT COUNT(*) FROM h c WHERE c.f=x)"
+              rows $"SELECT p.id AS x FROM t p HAVING {count}" [ [ Some "1" ]; [ Some "2" ] ]
+              rows $"SELECT p.id+1 AS x FROM t p GROUP BY p.id HAVING {count}" [ [ Some "2" ] ]
+              rows $"SELECT p.k AS x,COUNT(*) AS total FROM t p GROUP BY p.k HAVING {count}" [ [ Some "20"; Some "2" ] ]
+              rows "SELECT p.id AS x FROM t p HAVING (SELECT (SELECT x))>2" [ [ Some "3" ]; [ Some "4" ] ]
+              rows "SELECT p.id AS k FROM t p HAVING (SELECT COUNT(*) FROM h c WHERE c.f=k)" [ [ Some "2" ]; [ Some "4" ] ]
+              rows "SELECT p.id AS x FROM t p HAVING EXISTS(SELECT 1 FROM shadow c WHERE c.f=x)"
+                  [ for id in 1..4 -> [ Some(string id) ] ]
+              for code, sql in
+                  [ 1054, $"SELECT p.id AS x FROM t p WHERE {count}"
+                    1054, "SELECT p.id AS x FROM t p WHERE p.id=7 HAVING (SELECT COUNT(*) FROM h WHERE f=p.x)"
+                    1052, $"SELECT p.id AS x,p.k AS x FROM t p WHERE p.id=7 HAVING {count}"
+                    1247, $"SELECT COUNT(*) AS x FROM t p HAVING {count}"
+                    3594, $"SELECT ROW_NUMBER() OVER(ORDER BY p.id) AS x FROM t p HAVING {count}" ] do
+                  TestSupport.Sql.expectError code (run sql) sql
+
+          testCase "EXPLAIN reports projected and grouped HAVING references in index order"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT,payload INT,KEY ix(k))"
+                        "INSERT INTO t VALUES(1,10,100),(2,20,200),(3,NULL,100),(4,99,400)"
+                        "CREATE TABLE o(id INT NOT NULL,tenant INT NOT NULL,flag INT,PRIMARY KEY(tenant,id))"
+                        "INSERT INTO o VALUES(1,10,1),(2,20,2),(3,30,3),(10,10,1),(20,10,3)" ]
+              for projection, clause, source, reference in
+                  [ "p.id", "HAVING", "p.id", "fsdb.p.k,func"
+                    "p.id AS x", "HAVING", "x", "fsdb.p.k,func"
+                    "p.id+1 AS x", "HAVING", "x", "fsdb.p.k,func"
+                    "p.id+1 AS x", "HAVING", "p.id", "fsdb.p.k,fsdb.p.id"
+                    "p.*", "HAVING", "p.id", "func,func"
+                    "p.id AS x", "GROUP BY p.id,p.k HAVING", "x", "func,func"
+                    "p.id,p.k AS x", "WHERE", "p.id", "fsdb.p.k,fsdb.p.id"
+                    "p.id,p.k AS x", "ORDER BY", "p.id", "fsdb.p.k,fsdb.p.id" ] do
+                  let sql = $"EXPLAIN SELECT {projection} FROM t p {clause} (SELECT COUNT(*) FROM o c WHERE c.id={source} AND c.tenant=p.k)"
+                  let child = run sql |> TestSupport.Sql.explainRows |> List.last
+                  Expect.equal (child.SelectType, child.AccessType, child.Key, child.Reference)
+                      (Some "DEPENDENT SUBQUERY", Some "eq_ref", Some "PRIMARY", Some reference) sql
+
           testCase "EXPLAIN orders outer and constant references by key position and respects hints"
           <| fun _ ->
               let run =
