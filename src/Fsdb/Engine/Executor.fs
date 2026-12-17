@@ -18491,6 +18491,27 @@ and private scanExpressions store dbName (select: SelectStmt) =
 and private snapshotIndexCovers store dbName table select name =
     indexCoversExpressions table None (scanExpressions store dbName select) name
 
+// A null-safe comparison can still choose a key when the ordinary
+// equality lookup cannot supply candidates for execution.
+and private snapshotNullSafeKey (table: Table) (tref: TableRef) predicate =
+    let source = correlatedProbeSource (defaultArg tref.Alias tref.Table) table.Columns
+    let column = tryCorrelatedInnerColumn source
+    let literal = function LiteralValue value -> Some value | _ -> None
+    let point =
+        match predicate with
+        | IsNull expression -> column expression |> Option.map (fun name -> name, VNull)
+        | BinOp(NullSafeEq, _, _) ->
+            tryEqualityBinding column literal predicate
+            |> Option.map (fun (name, _, _, value) -> name, value)
+        | _ -> None
+    point |> Option.bind (fun (column, value) ->
+        storedEqualityMatches table [ column ] (indexAllowedBy (indexHintsFor IndexJoin tref))
+        |> List.tryHead
+        |> Option.filter (fun key ->
+            key.UsesWholeStoredValues && (value <> VNull || table.Columns.[key.ColumnIndices.Head].Nullable)
+            && ((key.Unique && value <> VNull) || isForcedIndex IndexJoin tref key.Name))
+        |> Option.map _.Name)
+
 // The read view restricts the selected index, even when an older index also
 // covers the query. A forced index still applies to a filtered or limited scan.
 and private snapshotScanIndexes store dbName (table: Table) (tref: TableRef) (select: SelectStmt) =
@@ -18500,22 +18521,27 @@ and private snapshotScanIndexes store dbName (table: Table) (tref: TableRef) (se
         | CoveringScan(index, _) -> [ index ]
         | ClusteredScan -> []
     else
-        match table.Indexes |> List.filter (fun index -> index.Kind = BTree && isForcedIndex IndexJoin tref index.Name) with
-        | [ index ] when snapshotIndexCovers store dbName table select index.Name -> [ index.Name ]
-        | _ -> []
+        match select.Where |> Option.bind (snapshotNullSafeKey table tref) with
+        | Some key -> [ key ]
+        | None ->
+            match table.Indexes |> List.filter (fun index -> index.Kind = BTree && isForcedIndex IndexJoin tref index.Name) with
+            | [ index ] when snapshotIndexCovers store dbName table select index.Name -> [ index.Name ]
+            | _ -> []
 
 and private filterSnapshotIndexCandidates store dbName (table: Table) (tref: TableRef) select candidates =
     if table.UnavailableReadIndexes.IsEmpty || not (QueryPlanner.preferScanForSmallSecondaryRead table.RowsArray.Count) then
         candidates
     else
-        candidates |> List.filter (fun access ->
-            let covers name =
-                match access with
-                | IndexMergeAccess _ -> false
-                | _ -> snapshotIndexCovers store dbName table select name
-            physicalAccessKeyNames access
-            |> List.forall (fun name ->
-                not (Storage.readIndexUnavailable table name) || isForcedIndex IndexJoin tref name || covers name))
+        candidates |> List.filter (function
+            | EqualityAccess plan when plan.Unique -> true
+            | access ->
+                let covers name =
+                    match access with
+                    | IndexMergeAccess _ -> false
+                    | _ -> snapshotIndexCovers store dbName table select name
+                physicalAccessKeyNames access
+                |> List.forall (fun name ->
+                    not (Storage.readIndexUnavailable table name) || isForcedIndex IndexJoin tref name || covers name))
 
 and private runUnlockedSelectStmt
     output

@@ -17311,6 +17311,26 @@ let tests =
               TestSupport.Sql.expectError 1412 retry "retry checks the same snapshot"
               run reader "ROLLBACK" |> ignore
 
+          testCase "a small table still checks a new unique point key against the read view"
+          <| fun _ ->
+              for key, unique in [ "UNIQUE KEY u(owner)", true; "KEY u(owner)", false; "UNIQUE KEY u(owner,pk)", false ] do
+                  let initial =
+                      TestSupport.Sql.sessionWith
+                          [ "CREATE TABLE o(pk INT PRIMARY KEY,owner INT,flag INT,KEY v(flag))"
+                            "INSERT INTO o VALUES(1,10,100),(2,20,200)" ]
+                  let run = TestSupport.Sql.runOk
+                  let reader = run (create 2 initial.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+                  let writer = run initial "UPDATE o SET flag=101 WHERE pk=1"
+                  run writer $"ALTER TABLE o ADD {key}, ALGORITHM=INPLACE" |> ignore
+                  for predicate, expected in [ "owner=10", [ [ Some "100" ] ]; "owner=12", []; "owner<=>10", [ [ Some "100" ] ]; "owner IS NULL", [] ] do
+                      for hint in [ ""; " FORCE INDEX(u)"; " IGNORE INDEX(u)" ] do
+                          let sql = $"SELECT flag FROM o{hint} WHERE {predicate}"
+                          let result = handle reader sql |> snd
+                          if hint = " FORCE INDEX(u)" || (hint = "" && unique && predicate <> "owner IS NULL") then
+                              TestSupport.Sql.expectError 1412 result sql
+                          else Expect.equal result (ResultSet([ "flag" ], expected)) sql
+                  run reader "ROLLBACK" |> ignore
+
           testCase "locking reads cannot scan layouts created after their read view"
           <| fun _ ->
               for evolution in [ "create"; "replace"; "copy" ] do
