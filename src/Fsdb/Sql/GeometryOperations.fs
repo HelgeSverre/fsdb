@@ -750,12 +750,24 @@ let private geographicRingAreaSign referenceSystem ring =
     // Boost's counterclockwise polygon trait negates the ring strategy result.
     -area
 
-let private orientGeographicPolygonRings referenceSystem =
-    let orient hole ring =
-        let area = geographicRingAreaSign referenceSystem ring
-        if (hole && area > 0.0) || (not hole && area < 0.0) then List.rev ring else ring
+type private PolygonInteriorSide = InteriorOnLeft | InteriorOnRight
 
-    List.mapi (fun index ring -> orient (index > 0) ring)
+// Storage places the interior on the left. The turn strategy walks
+// the opposite way, including on rings with zero signed area.
+let private orientPolygonRing signedArea interior index ring =
+    let area = signedArea ring
+    let reversed = if index = 0 then area < 0.0 else area > 0.0
+    let current = if reversed then InteriorOnRight else InteriorOnLeft
+    if current = interior then ring else List.rev ring
+
+let private geographicExteriorRing referenceSystem =
+    orientPolygonRing (geographicRingAreaSign referenceSystem) InteriorOnLeft 0
+
+let private orientGeographicPolygonRings referenceSystem =
+    List.mapi (orientPolygonRing (geographicRingAreaSign referenceSystem) InteriorOnLeft)
+
+let private geographicTurnRings referenceSystem =
+    List.mapi (orientPolygonRing (geographicRingAreaSign referenceSystem) InteriorOnRight)
 
 /// The first-order Andoyer strategy integrates an ellipsoidal correction
 /// along each edge and adjusts the spherical excess for pole crossings.
@@ -957,10 +969,7 @@ let internal centroid referenceSystem shape =
 let internal normalizePolygonWinding referenceSystem geometry =
     let orient =
         if referenceSystem.SemiMajorAxis.IsSome then orientGeographicPolygonRings referenceSystem
-        else
-            List.mapi (fun index ring ->
-                let sign = planarRingAreaSign ring
-                if (index = 0 && sign < 0) || (index > 0 && sign > 0) then List.rev ring else ring)
+        else List.mapi (orientPolygonRing planarRingAreaTwice InteriorOnLeft)
 
     let rec normalize geometry =
         let shape =
@@ -1505,8 +1514,7 @@ type private ValidGeographicPolygon =
 let private tryValidateGeographicPolygon referenceSystem rings =
     match tryPrepareGeographicParts (tryValidateGeographicRing referenceSystem) rings with
     | Some(shell :: holes) ->
-        let counterclockwise ring =
-            if geographicRingAreaSign referenceSystem ring < 0.0 then List.rev ring else ring
+        let counterclockwise = geographicExteriorRing referenceSystem
         let polygon = { Shell = counterclockwise shell; Holes = List.map counterclockwise holes }
         let rings = List.toArray (polygon.Shell :: polygon.Holes)
         let ringContacts = geographicRingContacts referenceSystem (geographicSegmentsProperlyCross referenceSystem)
@@ -2043,7 +2051,7 @@ let private geographicMeridianSide referenceSystem segment edge =
 // A meridian can run past both ends of a nearby edge while point
 // winding rounds every intermediate sample onto that edge. Oriented
 // shells and holes keep the polygon interior strictly on the left.
-let private geographicMeridianPassages referenceSystem polygons edges segment =
+let private sampledMeridianPositions referenceSystem polygons edges segment =
     let (start, lon), (finish, other) = segment
     let longitude = mysqlRadians lon
     let passesEdge ((first, west), (last, east)) =
@@ -2108,7 +2116,7 @@ let private sampleGeographicLinePolygonTopology referenceSystem lines polygons =
             && geographicPointOnLineSegment referenceSystem endpoint segment)
 
     let sampleSegment ((start, endpoint) as segment) =
-        let passages = geographicMeridianPassages referenceSystem polygons boundarySegments segment
+        let passages = sampledMeridianPositions referenceSystem polygons boundarySegments segment
         let position ((latitude, _) as point) =
             match geographicPointPolygonPosition referenceSystem point polygons with
             | GeographicPointPosition.Boundary ->
@@ -2201,10 +2209,6 @@ let private geographicTurnApproach side (first, hit) (vertex, following) sourceS
 
 let private geographicTurnArrivesFromInside side first following point sourceStart =
     geographicTurnApproach side (first, point) (point, following) sourceStart
-
-// Turn directions assume the polygon interior lies to the right.
-let private geographicTurnRings referenceSystem rings =
-    orientGeographicPolygonRings referenceSystem rings |> List.map List.rev
 
 let private geographicTurnEdges referenceSystem rings =
     geographicTurnRings referenceSystem rings |> List.map List.pairwise
@@ -2515,9 +2519,9 @@ let private geographicMeridianTurns referenceSystem flattening ((first, last) as
         let startSide, endSide = edgeSide first, edgeSide last
         let before, atVertex = lineSide a, lineSide b
         let isTip point = equalGeographicCoordinates point a || equalGeographicCoordinates point b
-        let shared = if isTip first then Some first elif isTip last then Some last else None
+        let startsAtTip, endsAtTip = isTip first, isTip last
         let reaches point =
-            shared.IsSome || (fst low <= fst point && fst point <= fst high && along edge point)
+            startsAtTip || endsAtTip || (fst low <= fst point && fst point <= fst high && along edge point)
 
         let fromInside hit =
             if equalGeographicCoordinates hit b then geographicTurnApproach side (a, hit) (b, c) first
@@ -2536,22 +2540,22 @@ let private geographicMeridianTurns referenceSystem flattening ((first, last) as
         // endpoint actually coincides with the corner.
         elif startSide = 0 then
             if not (reaches first) then []
-            elif atVertex = 0 && isTip last && not (isTip first) then
+            elif atVertex = 0 && endsAtTip && not startsAtTip then
                 [ PassesCorner { Point = last; FromInside = false; After = GeographicPointPosition.Boundary } ]
             elif atVertex = 0 then [ depart FollowsEdge ]
             elif side a b last = -1 then [ DepartsInside ]
             else [ DepartsOutside ]
         elif endSide = 0 then
-            if atVertex = 0 && isTip first && not (isTip last) then [ DepartsOutside ]
+            if atVertex = 0 && startsAtTip && not endsAtTip then [ DepartsOutside ]
             elif reaches last then [ Arrives(fromInside last) ]
             else []
         else
             let contact =
-                match shared with
-                | Some point -> Some point
-                | None when atVertex <> 0 -> geographicMeridianCrossing flattening distance bearing orderedLine edge
-                | None when along orderedLine b -> Some b
-                | None -> None
+                if startsAtTip then Some first
+                elif endsAtTip then Some last
+                elif atVertex <> 0 then geographicMeridianCrossing flattening distance bearing orderedLine edge
+                elif along orderedLine b then Some b
+                else None
             match contact with
             | None -> []
             | Some point ->
@@ -3998,7 +4002,7 @@ let private geographicMbr referenceSystem shape =
                 if bounds.East - bounds.West < 2.0 * half then bounds
                 else
                     // A full-longitude exterior can also enclose a pole.
-                    let exterior = orientGeographicPolygonRings referenceSystem [ ring ] |> List.head
+                    let exterior = geographicExteriorRing referenceSystem ring
                     let sweep =
                         exterior |> List.pairwise
                         |> List.sumBy (fun ((_, first), (_, second)) -> longitudeDistance first second)
