@@ -3593,6 +3593,7 @@ let private columnIndexOf (columns: ColumnDef list) : Map<string, int list> =
     |> Map.ofList
 
 /// Name-resolution diagnostics identify the clause that owns the reference.
+[<Struct>]
 type private Clause =
     | FieldList
     | WhereClause
@@ -18396,13 +18397,18 @@ and private dependentReadAccess store registry dbName (table: Table) (tref: Tabl
         (plan.Key.Unique || plan.Covering || isForcedIndex IndexJoin tref plan.Key.Name
          || not (QueryPlanner.preferScanForSmallSecondaryRead table.RowsArray.Count))
         && not (List.exists nullBound plan.Bounds)
-    tryDependentAccess store dbName table tref select context
-    |> Option.filter (fun access ->
-        not context.ReadViewConstant
-        || (not (select.Where |> Option.exists (bind >> impossibleReadCondition store registry dbName))
-            && match access with
-               | DependentScan _ -> true
-               | DependentLookup plan -> useKey plan))
+    let impossible predicate =
+        impossibleReadCondition store registry dbName predicate
+        || (match predicate with
+            | BinOp(And, _, _) ->
+                let inner = contextFactory store registry dbName (columnIndexOf table.Columns) (singleQualifier source.Qualifier table.Columns) None
+                elidedWhereTruth (inner (probeRow table.Columns)) (Some predicate) = Some false
+            | _ -> false)
+    match tryDependentAccess store dbName table tref select context with
+    | access when not context.ReadViewConstant -> access
+    | Some _ when select.Where |> Option.exists (bind >> impossible) -> None
+    | Some(DependentLookup plan) when not (useKey plan) -> None
+    | access -> access
 
 and private snapshotIndexReadError store registry dbName (table: Table) tref (select: SelectStmt) outer names =
     let dependent =
@@ -19716,7 +19722,7 @@ and private tryInAccess
     : EqualityAccessPlan option =
     tryInAccessWith CostedRead store registry dbName tref whereExpr
 
-and private correlatedProbeSource qualifier (columns: ColumnDef list) =
+and private correlatedProbeSource qualifier (columns: ColumnDef list) : CorrelatedProbeSource =
     { Qualifier = qualifier
       ColumnNames = columns |> List.map (_.Name >> fun name -> name.ToLowerInvariant()) |> Set.ofList }
 
@@ -29080,19 +29086,18 @@ and private correlatedLookupHasEmptyInput store dbName (select: SelectStmt) (con
                         && (table.RowsArray.IsEmpty || (guards |> Map.exists (fun _ guard -> misses guard)))))
     | _ -> false
 
-and private constantReadViewRow (store: Store) registry dbName (select: SelectStmt) =
+and private hasConstantReadViewSource (store: Store) registry dbName (select: SelectStmt) =
     match select.From with
     | Some(FromTable source) when
         store.HasUnavailableReadIndexes && select.Joins.IsEmpty && not (metadataProbe.Value || planningProbe.Value)
-        && Option.exists isPlainRowPredicate select.Where && not (hasZeroRowLimit select)
-        && not (predicateCannotMatch store registry dbName select.Where) ->
-        Diagnostics.suppress (fun () -> tryEqualityAccessWith CandidateNarrowing store registry dbName source select.Where)
-        |> Option.filter (fun plan -> plan.Unique && plan.CandidateCount = 1)
-        |> Option.bind (fun plan -> plan.Rows.Value |> List.tryHead |> Option.map snd)
-    | _ -> None
+        && select.Where.IsSome && not (hasZeroRowLimit select) ->
+        let predicate = optionalConjuncts select.Where |> List.filter isPlainRowPredicate |> combineConjuncts
+        Diagnostics.suppress (fun () -> tryEqualityAccessWith CandidateNarrowing store registry dbName source predicate)
+        |> Option.exists (fun plan -> plan.Unique && plan.CandidateCount = 1)
+    | _ -> false
 
-// MySQL reads a constant inner table during optimization, before deciding
-// which projection branches to evaluate. Other probes stay lazy.
+// A constant inner table can be opened even in a skipped branch. Bind it
+// only after the parent row passes WHERE and the result columns resolve.
 and private constantSubqueryReadError (context: EvalContext) (select: SelectStmt) =
     let store, registry, dbName = context.Store, context.Registry, context.DbName
     let check (query: SelectStmt) =
@@ -29106,8 +29111,10 @@ and private constantSubqueryReadError (context: EvalContext) (select: SelectStmt
                                                   && not (predicateCannotMatch store registry dbName query.Where) ->
                     Some(readDefinitionOrBindingError store registry dbName query (Some context))
                 | _ -> None))
-    select.Projections
-    |> List.collect (fun projection -> Expression.collectSubqueries projection.Expression)
+    [ yield! select.Projections |> List.map _.Expression
+      yield! Option.toList select.Having
+      yield! select.OrderBy |> List.map fst ]
+    |> List.collect Expression.collectSubqueries
     |> List.tryPick check
 
 and private runSelect
@@ -29147,10 +29154,10 @@ and private runSelect
             | Error(InvalidDescription(Err(code, message))) -> code, message
             | _ -> error)
 
-    let constantRow = constantReadViewRow store registry dbName select
+    let constantSource = hasConstantReadViewSource store registry dbName select
     let baseCtxFor =
         let make = contextFactory store registry dbName columnIndex qualifiers outer >> joinOutputScope qualifiers select.From select.Joins
-        if constantRow.IsNone then make
+        if not constantSource then make
         else fun row -> { make row with ReadViewConstant = true }
     let windowBindings =
         match windowKeyBindings select with
@@ -29166,16 +29173,8 @@ and private runSelect
                 validateExpressionInContext context expression)
             |> Result.map ignore
 
-    let validation =
-        orderingValidation
-        |> Result.bind (fun () -> windowBindings)
-        |> Result.mapError Err
-        |> Result.bind (fun () ->
-            match constantRow |> Option.bind (fun row -> constantSubqueryReadError (baseCtxFor row) select) with
-            | Some error -> Error error
-            | None -> Ok())
-    match validation with
-    | Error error -> error, [], []
+    match orderingValidation |> Result.bind (fun () -> windowBindings) with
+    | Error(code, message) -> Err(code, message), [], []
     | Ok() ->
 
     // A source-free SELECT has no columns to expand into a result header.
@@ -29321,17 +29320,22 @@ and private runSelect
                 Some(evalExpr context expression |> Result.map (truthy >> (=) (Some true)))
             else None)
 
+    let matchesHaving row =
+        match constantHaving, havingExpression with
+        | Some result, _ -> result
+        | None, None -> Ok true
+        | None, Some(Error error) -> Error error
+        | None, Some(Ok expr) -> evalExpr { ctxFor row with Clause = HavingClause } expr |> Result.map (fun v -> truthy v = Some true)
+
     let matches (row: Value[]) : Result<bool, EvalError> =
         matchesWhere row
         |> Result.bind (fun keep ->
-            if not keep then
-                Ok false
-            else
-                match constantHaving, havingExpression with
-                | Some result, _ -> result
-                | None, None -> Ok true
-                | None, Some(Error error) -> Error error
-                | None, Some(Ok expr) -> evalExpr { ctxFor row with Clause = HavingClause } expr |> Result.map (fun v -> truthy v = Some true))
+            if not keep then Ok false
+            elif constantSource && not metadataProbe.Value && constantHaving <> Some(Ok false) then
+                match constantSubqueryReadError (ctxFor row) select with
+                | Some(Err(code, message)) -> Error(code, message)
+                | _ -> matchesHaving row
+            else matchesHaving row)
 
     let charProjection = containsCharProjection projections
 
