@@ -648,10 +648,6 @@ let private geographicCrossTrackDistance ellipsoid point start endpoint forward 
             | _ -> distance
     refine 100 Double.PositiveInfinity seed
 
-let private onMeridianSegment (latitude, longitude) ((startLat, startLon), (endLat, endLon)) =
-    longitude = startLon && longitude = endLon
-    && min startLat endLat <= latitude && latitude <= max startLat endLat
-
 let private geographicProjectedDistance ellipsoid point start endpoint =
     // Boost orders endpoints by longitude, then starts same-longitude
     // meridian segments at the latitude with smaller absolute value.
@@ -669,8 +665,11 @@ let private geographicProjectedDistance ellipsoid point start endpoint =
     let inverse = andoyerInverse ellipsoid
     let azimuths = platformAzimuths ellipsoid.Flattening
 
-    if startLatitude = 0.0 && endLatitude = 0.0 && not (boostGeoEqual (endLongitude - startLongitude) Math.PI) then
-        vertexDistance (0.0, max startLongitude (min endLongitude longitude))
+    if boostGeoEqual startLatitude 0.0 && boostGeoEqual endLatitude 0.0
+       && not (boostGeoEqual (endLongitude - startLongitude) Math.PI) then
+        if longitude <= startLongitude then vertexDistance start
+        elif longitude >= endLongitude then vertexDistance endpoint
+        else vertexDistance (startLatitude, longitude)
     elif inverse start endpoint = 0.0 then vertexDistance start
     else
         let forward, reverse = azimuths start endpoint
@@ -687,7 +686,7 @@ let private geographicProjectedDistance ellipsoid point start endpoint =
 let private geographicPointSegmentDistance referenceSystem point start endpoint =
     // An inverse calculation can round identical coordinates to a nonzero
     // distance. Resolve exact incidence before projecting onto the geodesic.
-    if point = start || point = endpoint || onMeridianSegment point (start, endpoint) then 0.0
+    if point = start || point = endpoint then 0.0
     elif start = endpoint then geographicVertexDistance referenceSystem point start
     else
         geographicProjectedDistance (geographicEllipsoid referenceSystem) (geographicPointRadians point)
@@ -1912,9 +1911,115 @@ type internal GeographicLineTopology =
       Touches: bool
       Overlaps: bool
       FirstContainsSecond: bool
-      SecondContainsFirst: bool }
+      SecondContainsFirst: bool
+      SamePath: bool }
 
-let internal geographicLineLineTopology referenceSystem firstLines secondLines =
+    member relation.Intersects =
+        relation.Crosses || relation.Touches || relation.Overlaps
+        || relation.FirstContainsSecond || relation.SecondContainsFirst
+
+let private geographicLinesApart =
+    { Crosses = false
+      Touches = false
+      Overlaps = false
+      FirstContainsSecond = false
+      SecondContainsFirst = false
+      SamePath = false }
+
+let private geographicLinesTouch = { geographicLinesApart with Touches = true }
+let private geographicLinesCross = { geographicLinesApart with Crosses = true }
+
+let private geographicArcOffset distance bearing (origin, tip) length point =
+    if equalGeographicCoordinates origin point then 0.0
+    elif equalGeographicCoordinates tip point then length
+    else
+        let magnitude = distance origin point
+        if geographicForwardBearing (bearing origin tip) (bearing origin point) then magnitude else -magnitude
+
+// Project both endpoints on the shorter arc. Using two independent
+// projections can give different positions for the same shared endpoint.
+let private geographicCollinearRelation distance bearing source target =
+    let left, right = geographicSouthFirst source, geographicSouthFirst target
+    let length (start, finish) = distance start finish
+    let swap = length right < length left
+    let axis, (a, b) = if swap then right, left else left, right
+    let limit = length axis
+    let position = geographicArcOffset distance bearing axis limit
+    let x, y = position a, position b
+    let low, high = min x y, max x y
+    let less a b = a < b && not (boostGeoEqual a b)
+    if less high 0.0 || less limit low then geographicLinesApart
+    elif boostGeoEqual high 0.0 || boostGeoEqual low limit then geographicLinesTouch
+    else
+        let contains = not (less low 0.0 || less limit high)
+        let within = not (less 0.0 low || less high limit)
+        let contains, within = if swap then within, contains else contains, within
+        // The first line supplies the shared turn. A distinct start of the
+        // second line can still be exterior when both projections tie.
+        let differentStart =
+            not (equalGeographicCoordinates (fst source) (fst target))
+            && boostGeoEqual (position (fst source)) (position (fst target))
+        { geographicLinesApart with
+            FirstContainsSecond = contains
+            SecondContainsFirst = within
+            SamePath = contains && within && not differentStart
+            Overlaps = not within && (not contains || differentStart) }
+
+let private geographicArcRelation flattening source target =
+    let distance = andoyerDistance platformMultiplyAdd false 1.0 flattening
+    let bearing = geographicTurnAzimuth flattening
+    let ((a, b) as left), ((c, d) as right) = geographicSouthFirst source, geographicSouthFirst target
+    let side = geographicOrderedSides distance bearing
+    let reaches = geographicArcReaches distance bearing
+    let atTip (x, y) p = equalGeographicCoordinates x p || equalGeographicCoordinates y p
+    let contact onArc = if onArc then geographicLinesTouch else geographicLinesApart
+    let leftPoint, rightPoint = equalGeographicCoordinates a b, equalGeographicCoordinates c d
+    let leftShort = leftPoint || boostGeoEqual (distance a b) 0.0
+    let rightShort = rightPoint || boostGeoEqual (distance c d) 0.0
+
+    if leftPoint && rightPoint then
+        if equalGeographicCoordinates a d then
+            { geographicLinesCross with FirstContainsSecond = true; SecondContainsFirst = true; SamePath = true }
+        else geographicLinesApart
+    elif leftShort && rightShort then contact (equalGeographicCoordinates a d)
+    elif leftShort || rightShort then
+        let (point, other), ((origin, tip) as arc) = if leftShort then left, right else right, left
+        let offset = geographicArcOffset distance bearing arc (distance origin tip) point
+        if side arc point <> 0 || side arc other <> 0 || offset < 0.0 || offset > distance origin tip then geographicLinesApart
+        elif atTip arc point || not (leftPoint || rightPoint) then geographicLinesTouch
+        else { geographicLinesCross with FirstContainsSecond = rightShort; SecondContainsFirst = leftShort }
+    else
+        let onRight, onLeft = side right, side left
+        let aSide, bSide = onRight a, onRight b
+        let cSide, dSide = onLeft c, onLeft d
+        if aSide * bSide > 0 || cSide * dSide > 0 then geographicLinesApart
+        elif (aSide = 0 && bSide = 0) || (cSide = 0 && dSide = 0) then
+            geographicCollinearRelation distance bearing source target
+        elif aSide * bSide < 0 && cSide * dSide < 0 then
+            if atTip right a || atTip right b || Option.isSome (tryGeographicTurnCrossing flattening distance bearing left right)
+            then geographicLinesCross else geographicLinesApart
+        elif atTip right a || atTip right b then geographicLinesTouch
+        elif aSide = 0 then contact (reaches right a)
+        elif bSide = 0 then contact (reaches right b)
+        elif cSide = 0 then contact (reaches left c)
+        else contact (reaches left d)
+
+let private geographicArcTopology referenceSystem first second =
+    let _, flattening = geographicIntersectionSpheroid referenceSystem
+    let radians (p, q) = geographicPointRadians p, geographicPointRadians q
+    let left, right = radians first, radians second
+    let reaches (start, finish) bounds =
+        let first, last = snd start, snd finish
+        let edge = geographicEdgeBoundsRadians flattening (start, finish)
+        // The section walk also compares each moving longitude with the
+        // opposite expanded box. A meridian has no longitude direction.
+        let extent = if first = last then expandGeographicBounds 1.0 edge else edge
+        geographicBoundsIntersect extent bounds
+    let bounds edge = geographicEdgeBoundsRadians flattening edge |> expandGeographicBounds 1.0
+    if reaches left (bounds right) && reaches right (bounds left) then geographicArcRelation flattening left right
+    else geographicLinesApart
+
+let private geographicPathTopology referenceSystem firstLines secondLines =
     let firstSegments = geographicLineSegments firstLines
     let secondSegments = geographicLineSegments secondLines
     let sharedEndpoints = geographicSharedSegmentEndpoints referenceSystem
@@ -1950,7 +2055,13 @@ let internal geographicLineLineTopology referenceSystem firstLines secondLines =
       Touches = hasBoundaryContact && not crosses && not commonInterval
       Overlaps = overlaps && not crosses
       FirstContainsSecond = firstContainsSecond
-      SecondContainsFirst = secondContainsFirst }
+      SecondContainsFirst = secondContainsFirst
+      SamePath = firstContainsSecond && secondContainsFirst }
+
+let internal geographicLineLineTopology referenceSystem first second =
+    match first, second with
+    | [ [ a; b ] ], [ [ c; d ] ] -> geographicArcTopology referenceSystem (a, b) (c, d)
+    | _ -> geographicPathTopology referenceSystem first second
 
 let internal geographicLineworkEquals referenceSystem first second =
     let undirectedSegments lines =
@@ -1958,26 +2069,20 @@ let internal geographicLineworkEquals referenceSystem first second =
         |> Seq.map (fun (start, finish) -> if start <= finish then start, finish else finish, start)
         |> Set.ofSeq
 
-    // Matching endpoints define the same geodesic without an approximate midpoint test.
-    undirectedSegments first = undirectedSegments second
-    || (let topology = geographicLineLineTopology referenceSystem first second
-        topology.FirstContainsSecond && topology.SecondContainsFirst)
+    match first, second with
+    | [ [ a; b ] ], [ [ c; d ] ] -> (geographicArcTopology referenceSystem (a, b) (c, d)).SamePath
+    | _ ->
+        undirectedSegments first = undirectedSegments second
+        || (geographicPathTopology referenceSystem first second).SamePath
 
 let internal geographicLineLineDistance referenceSystem firstLines secondLines =
     let firstSegments = geographicLineSegments firstLines
     let secondSegments = geographicLineSegments secondLines
 
-    let segmentDistance (firstStart, firstEnd) (secondStart, secondEnd) =
-        let first, second = (firstStart, firstEnd), (secondStart, secondEnd)
-        let endpointContact =
-            geographicSegmentsShareEndpoint first second
-            || geographicPointOnLineSegment referenceSystem firstStart second
-            || geographicPointOnLineSegment referenceSystem firstEnd second
-            || geographicPointOnLineSegment referenceSystem secondStart first
-            || geographicPointOnLineSegment referenceSystem secondEnd first
-        // Endpoint contact and overlap remain zero even when Andoyer rounds
-        // an identical-point or collinear distance above zero.
-        if endpointContact || geographicSegmentsProperlyCross referenceSystem first second then 0.0
+    let segmentDistance ((firstStart, firstEnd) as first) ((secondStart, secondEnd) as second) =
+        let _, flattening = geographicIntersectionSpheroid referenceSystem
+        let a, b = geographicLatitudeOrderedSegment first, geographicLatitudeOrderedSegment second
+        if (geographicArcRelation flattening a b).Intersects then 0.0
         else
             [ geographicPointSegmentDistance referenceSystem firstStart secondStart secondEnd
               geographicPointSegmentDistance referenceSystem firstEnd secondStart secondEnd
@@ -1991,6 +2096,11 @@ let internal geographicLineLineDistance referenceSystem firstLines secondLines =
         |> List.fold (fun minimum second ->
             let distance = segmentDistance first second
             Some(match minimum with None -> distance | Some current -> min current distance)) minimum) None
+
+let internal geographicLineLineIntersects referenceSystem first second =
+    match first, second with
+    | [ [ a; b ] ], [ [ c; d ] ] -> (geographicArcTopology referenceSystem (a, b) (c, d)).Intersects
+    | _ -> geographicLineLineDistance referenceSystem first second = Some 0.0
 
 let internal geographicLinePolygonDistance referenceSystem lines polygons =
     let endpoints = lines |> List.collect id

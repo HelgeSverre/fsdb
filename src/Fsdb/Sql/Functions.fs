@@ -7272,7 +7272,7 @@ let private geometryPredicateFn functionName predicate =
     let lineOrPolygonIntersects referenceSystem first second =
         match linework first, polygons first, linework second, polygons second with
         | Some firstLines, _, Some secondLines, _ ->
-            Some(geographicLineLineDistance referenceSystem firstLines secondLines = Some 0.0)
+            Some(geographicLineLineIntersects referenceSystem firstLines secondLines)
         | Some lines, _, _, Some areas
         | _, Some areas, Some lines, _ ->
             Some((geographicLinePolygonTopology referenceSystem lines areas).Intersects)
@@ -7349,12 +7349,15 @@ let private geometryPredicateFn functionName predicate =
                             | Some firstLines, Some secondLines, "ST_EQUALS" ->
                                 Some(geographicLineworkEquals referenceSystem firstLines secondLines)
                             | Some firstLines, Some secondLines, ("ST_CROSSES" | "ST_TOUCHES" | "ST_OVERLAPS" | "ST_CONTAINS" | "ST_WITHIN") ->
-                                let topology = geographicLineLineTopology referenceSystem firstLines secondLines
+                                // ST_Contains is ST_Within with the inputs reversed. At tied
+                                // distances the first arc determines the endpoint projection.
+                                let topology =
+                                    if functionName = "ST_CONTAINS" then geographicLineLineTopology referenceSystem secondLines firstLines
+                                    else geographicLineLineTopology referenceSystem firstLines secondLines
                                 match functionName with
                                 | "ST_CROSSES" -> Some topology.Crosses
                                 | "ST_TOUCHES" -> Some topology.Touches
                                 | "ST_OVERLAPS" -> Some topology.Overlaps
-                                | "ST_CONTAINS" -> Some topology.FirstContainsSecond
                                 | _ -> Some topology.SecondContainsFirst
                             | _ ->
                                 match functionName, shapePair linework polygons first.Shape second.Shape with

@@ -50,6 +50,22 @@ let private expectGeographicTurn store polygon start endpoint expected =
     | ResultSet(_, [ row ]) -> Expect.equal row (List.map Some values) line
     | result -> failtestf "unexpected line topology for %s, got %A" line result
 
+let private expectLineRelations store first second expected =
+    let relations = [ "Intersects"; "Disjoint"; "Touches"; "Crosses"; "Overlaps"; "Within"; "Contains"; "Equals" ]
+    let columns = relations |> List.map (fun name -> $"ST_{name}(a,b)") |> String.concat ","
+    let line points = $"ST_GeomFromText('LINESTRING({points})',4326)"
+    let sql = $"SELECT {columns},ST_Distance(a,b)=0 FROM (SELECT {line first} a,{line second} b) lines"
+    match runDefault store sql with
+    | ResultSet(_, [ row ]) ->
+        let actual =
+            List.zip (relations @ [ "Zero distance" ]) row
+            |> List.choose (function
+                | name, Some "1" -> Some name
+                | _, Some "0" -> None
+                | name, value -> failtestf "unexpected %s result %A" name value)
+        Expect.equal actual expected $"{first} and {second}"
+    | result -> failtestf "unexpected line relation for %s, got %A" sql result
+
 let tests =
     testList
         "executor"
@@ -20185,6 +20201,75 @@ let tests =
                         match runDefault store sql with
                         | ResultSet(_, [ row ]) when row = expected -> ()
                         | result -> failtestf "expected MySQL geographic line topology for %s and %s, got %A" firstText secondText result
+
+                testCase "geographic line pairs can touch at a rounded southern endpoint without overlapping"
+                <| fun _ ->
+                    let store = newStore ()
+                    let carrier = "0.5 0.5,3.5 0.5"
+                    let touch = [ "Intersects"; "Touches"; "Zero distance" ]
+                    expectLineRelations store "0.5 0.500000000000001,2 0.500000000000001" carrier touch
+                    expectLineRelations store "0.5 0.5000000000001,3.5 0.5000000000001" carrier touch
+                    expectLineRelations store "3.5 0.5,0.5 0.5" "3.5 0.5000000000001,0.5 0.5000000000001" touch
+                    expectLineRelations store "1.5 0.500000000000001,3.5 0.500000000000001" carrier [ "Disjoint" ]
+
+                testCase "geographic line pairs can be disjoint at zero distance outside the expanded bounds"
+                <| fun _ ->
+                    let store = newStore ()
+                    let carrier = "0.5 0.5,3.5 0.5"
+                    expectLineRelations store "0.5 0.5000000001,2 0.5000000001" carrier [ "Disjoint"; "Zero distance" ]
+                    expectLineRelations store "0.5 0.50000000001,2 0.50000000001" carrier [ "Intersects"; "Touches"; "Zero distance" ]
+
+                testCase "geographic line pairs compare both bearings before accepting an endpoint"
+                <| fun _ ->
+                    let store = newStore ()
+                    let carrier = "0.5 0.5,3.5 0.5"
+                    expectLineRelations store "-0.5 0.500000000000001,0.5 0.500000000000001" carrier [ "Disjoint"; "Zero distance" ]
+                    expectLineRelations store carrier "0.5 0.5000000000001,2.5 -0.5" [ "Intersects"; "Touches"; "Zero distance" ]
+
+                testCase "geographic line pairs with a shared interval compare along the shorter arc"
+                <| fun _ ->
+                    let store = newStore ()
+                    expectLineRelations store "62 3.000000000000001,63.5 3.000000000000001" "62 3,65 3"
+                        [ "Intersects"; "Within"; "Zero distance" ]
+                    expectLineRelations store "40.5 -83,43.5 -83" "43.5 -83,40.5 -83"
+                        [ "Intersects"; "Within"; "Contains"; "Equals"; "Zero distance" ]
+
+                testCase "geographic line pairs can cover each other with distinct endpoint coordinates"
+                <| fun _ ->
+                    let store = newStore ()
+                    expectLineRelations store "0.5 0.5,3.5 0.5" "0.5 0.5000000000001,3.5 0.5"
+                        [ "Intersects"; "Within"; "Contains"; "Zero distance" ]
+
+                testCase "geographic line pairs distinguish a repeated point from two endpoints at rounded zero length"
+                <| fun _ ->
+                    let store = newStore ()
+                    expectLineRelations store "0 0,2 0" "1 0,1 0" [ "Intersects"; "Crosses"; "Contains"; "Zero distance" ]
+                    expectLineRelations store "0 0,2 0" "2 0,2 0" [ "Intersects"; "Touches"; "Zero distance" ]
+                    expectLineRelations store "0 0,0.0000002 0" "0.0000001 0,0.0000003 0" [ "Disjoint" ]
+
+                testCase "geographic line pairs use the moving longitude to enter an expanded section"
+                <| fun _ ->
+                    let store = newStore ()
+                    let equator = "0 0,0 2"
+                    expectLineRelations store equator "0 2.00000000002,0 3" [ "Disjoint"; "Zero distance" ]
+                    expectLineRelations store equator "0 2.00000000001,0 3" [ "Intersects"; "Touches"; "Zero distance" ]
+                    expectLineRelations store equator "1e-15 3,1e-15 2" [ "Disjoint" ]
+
+                testCase "geographic line pairs crossing just before coincident upper tips keep their side changes"
+                <| fun _ ->
+                    let store = newStore ()
+                    expectLineRelations store "0.5 0.5,3.5 0.5" "1.5 -0.5,3.5 0.500000000000001"
+                        [ "Intersects"; "Crosses"; "Zero distance" ]
+
+                testCase "geographic line pairs retain the first coordinate when projected starts tie"
+                <| fun _ ->
+                    let store = newStore ()
+                    expectLineRelations store "0 0,2 0" "0.0000000000001 0,1 0"
+                        [ "Intersects"; "Overlaps"; "Contains"; "Zero distance" ]
+                    expectLineRelations store "3.5 0.5,0.5 0.5" "3.5 0.5,0.5 0.5000000000001"
+                        [ "Intersects"; "Within"; "Contains"; "Equals"; "Zero distance" ]
+                    expectLineRelations store "62 3,64 3" "62.0000000000001 3,64.0000000000001 3"
+                        [ "Intersects"; "Within"; "Contains"; "Zero distance" ]
 
                 testCase "geographic line containment and equality follow full paths"
                 <| fun _ ->
