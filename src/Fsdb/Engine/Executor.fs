@@ -18544,11 +18544,11 @@ and private localScanColumn (table: Table) (tref: TableRef) expression =
         rangeColumnNameFor BareOrQualifiedColumn tref expression
         |> Option.bind (fun name -> table.Columns |> List.tryFind (fun column -> equalsIgnoreCase column.Name name))
 
-and private localScanFilter table tref predicate =
+and private localScanFilter registry table tref predicate =
     (Expression.collectSubqueries predicate).IsEmpty
     && not (Expression.exists (function
         | Col _ | QualifiedCol _ as column -> (localScanColumn table tref column).IsNone
-        | _ -> false) predicate)
+        | node -> callsCustomFunction registry node) predicate)
 
 // A range that spans every row can lose to a shorter covering key. A
 // selective primary range must still win when the row store favors a scan.
@@ -18569,7 +18569,7 @@ and private spansTable = function
 and private inferredScanConditions store registry dbName (table: Table) tref where =
     let terms =
         match where with
-        | Some(BinOp(And, _, _) as predicate) when localScanFilter table tref predicate -> conjuncts predicate
+        | Some(BinOp(And, _, _) as predicate) when localScanFilter registry table tref predicate -> conjuncts predicate
         | _ -> []
     let column expression =
         localScanColumn table tref expression
@@ -18649,7 +18649,7 @@ and private snapshotScanIndexes store registry dbName (table: Table) (tref: Tabl
     match select.Where |> Option.bind (snapshotNullSafeKey table tref) with
     | Some key -> [ key ]
     | None when unordered && select.Limit.IsNone && Option.forall scalarScanFilter select.Where -> covering ()
-    | None when unordered && select.Where |> Option.exists (localScanFilter table tref) ->
+    | None when unordered && select.Where |> Option.exists (localScanFilter registry table tref) ->
         match scanSearchAccess store registry table tref select.Where with
         | Some access when not (spansTable access) ->
             physicalAccessKeyNames access
@@ -32882,7 +32882,7 @@ type private ExplainInput =
 
 // The selected covering key need not be a key that narrows the search.
 let private explainCoveringScan store registry source (table: Table) (query: SelectStmt) expressions =
-    let supported predicate = scalarScanFilter predicate || localScanFilter table source predicate
+    let supported predicate = scalarScanFilter predicate || localScanFilter registry table source predicate
     tryCoveringScanKey source table expressions
     |> Option.filter (fun _ -> Option.forall supported query.Where)
     |> Option.bind (fun (name, length) ->
@@ -33410,7 +33410,7 @@ and private explainSelectBlock
         | _, _, None -> false
         | Some(FromTable tref), [], Some predicate when not usesCte && isPlainRowPredicate predicate ->
             match physicalFastPathTable store dbName tref with
-            | Some table when localScanFilter table tref predicate ->
+            | Some table when localScanFilter registry table tref predicate ->
                 let context = lazy (contextFactory store registry dbName Map.empty Map.empty None [||])
                 simplifyScanPredicate context (localScanColumn table tref) predicate <> Lit(VInt 1L)
             | _ -> true
