@@ -8146,6 +8146,13 @@ let private selectBlockExpressions (select: SelectStmt) =
 let private indexReadExpressions (select: SelectStmt) =
     selectBlockExpressions select @ (select.Joins |> List.map _.On)
 
+let private tryEqualityBinding columnName boundValue = function
+    | BinOp((Eq | NullSafeEq as comparison), left, right) ->
+        let bind indexed bound =
+            Option.map2 (fun column value -> column, comparison, bound, value) (columnName indexed) (boundValue bound)
+        bind left right |> Option.orElseWith (fun () -> bind right left)
+    | _ -> None
+
 let private isSecondaryBtree (index: IndexDef) =
     index.Visible && index.Kind = BTree && not (Storage.isPrimaryIndex index)
 
@@ -19381,13 +19388,7 @@ and private storedEqualityBounds (table: Table) indices values =
     if values |> List.exists (function VDouble _ -> true | _ -> false) then List.map2 convert indices values
     else values
 
-and private tryStoredEqualityMatchLookupWhere
-    (allowed: string -> bool)
-    (store: Store)
-    (table: Table)
-    (equalities: (string * Value) list)
-    : (Storage.EqualityIndexMatch * Storage.EqualityIndexMatchLookup) option =
-    let columnNames, values = List.unzip equalities
+and private tryStoredEqualityMatch (table: Table) columnNames allowed accepts =
     let memo = (currentStatementMemo ()).EqualityIndexMatches
     // Index definitions and visibility belong to the immutable table snapshot;
     // only the value-dependent key checks below need repeating for each outer row.
@@ -19396,6 +19397,23 @@ and private tryStoredEqualityMatchLookupWhere
         getMemoized matchesByColumns columnNames (fun () -> Storage.equalityIndexMatchesCoveredByColumns table columnNames)
         |> List.filter (fun matched -> allowed matched.Index.Name)
 
+    columnNames
+    |> List.tryPick (fun leadingColumnName ->
+        resolveColumn table.Columns leadingColumnName
+        |> Result.toOption
+        |> Option.bind (fun leadingColumn ->
+            matches
+            |> List.tryFind (fun matched ->
+                matched.ColumnIndices.Head = leadingColumn
+                && accepts matched)))
+
+and private tryStoredEqualityMatchLookupWhere
+    (allowed: string -> bool)
+    (store: Store)
+    (table: Table)
+    (equalities: (string * Value) list)
+    : (Storage.EqualityIndexMatch * Storage.EqualityIndexMatchLookup) option =
+    let columnNames, values = List.unzip equalities
     let pinsOneOrderedKey (matched: Storage.EqualityIndexMatch) =
         matched.UsesFullKey
         || matched.ColumnIndices
@@ -19406,15 +19424,7 @@ and private tryStoredEqualityMatchLookupWhere
                |> List.tryFind (fst >> equalsIgnoreCase columnName)
                |> Option.exists (fun (_, value) -> equalityPinsOneStoredKey table columnName value))
 
-    columnNames
-    |> List.tryPick (fun leadingColumnName ->
-        resolveColumn table.Columns leadingColumnName
-        |> Result.toOption
-        |> Option.bind (fun leadingColumn ->
-            matches
-            |> List.tryFind (fun matched ->
-                matched.ColumnIndices.Head = leadingColumn
-                && pinsOneOrderedKey matched)))
+    tryStoredEqualityMatch table columnNames allowed pinsOneOrderedKey
     |> Option.bind (fun matched ->
         orderedValuesForColumns table matched.ColumnIndices columnNames values
         |> Option.map (storedEqualityBounds table matched.ColumnIndices)
@@ -19762,19 +19772,10 @@ and private canSplitProjectedFunctionalTextInequality
         | _ -> false
     compatible left right || compatible right left
 
-and private tryEqualityPredicate columnName boundValue = function
-    | BinOp((Eq | NullSafeEq as comparison), left, right) ->
-        Option.map2
-            (fun column value -> column, value)
-            (columnName left)
-            (boundValue right)
-        |> Option.orElseWith (fun () ->
-            Option.map2
-                (fun column value -> column, value)
-                (columnName right)
-                (boundValue left))
-        |> Option.filter (fun (_, value) -> comparison = Eq || value <> VNull)
-    | _ -> None
+and private tryEqualityPredicate columnName boundValue expression =
+    tryEqualityBinding columnName boundValue expression
+    |> Option.bind (fun (column, comparison, _, value) ->
+        if comparison = Eq || value <> VNull then Some(column, value) else None)
 
 and private tryCorrelatedEqualityPredicate source context =
     tryEqualityPredicate (tryCorrelatedInnerColumn source) (tryCorrelatedOuterValue source context)
@@ -22690,16 +22691,10 @@ and private tryCorrelatedCountEqualityPredicate source context =
             | LiteralValue value -> Some value
             | _ -> None)
 
-    let bind inner bound =
-        Option.map2
-            (fun column value -> column, bound, value)
-            (tryCorrelatedInnerColumn source inner)
-            (boundValue bound)
-
     function
-    | BinOp(Eq, left, right) ->
-        bind left right
-        |> Option.orElseWith (fun () -> bind right left)
+    | BinOp(Eq, _, _) as predicate ->
+        tryEqualityBinding (tryCorrelatedInnerColumn source) boundValue predicate
+        |> Option.map (fun (column, _, bound, value) -> column, bound, value)
     | _ -> None
 
 and private tryAllCorrelatedCountEqualities source whereExpr outer =
