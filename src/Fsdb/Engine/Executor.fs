@@ -6631,15 +6631,12 @@ let private requiredFullTextConstraints qualifier path =
 
     collect (Set.singleton qualifier) path []
 
-let private inferredFullTextBounds qualifier path =
-    let constraints = requiredFullTextConstraints qualifier path
+let private equivalentKeys pairs =
     let edges =
-        constraints
-        |> List.collect (function
-            | JoinKeyEquality(left, right) -> [ left, right; right, left ]
-            | JoinKeyBound _ -> [])
+        pairs
+        |> List.collect (fun (left, right) -> [ left, right; right, left ])
         |> List.groupBy fst
-        |> List.map (fun (key, edges) -> key, List.map snd edges)
+        |> List.map (fun (key, adjacent) -> key, List.map snd adjacent)
         |> Map.ofList
 
     let rec reachable seen = function
@@ -6649,11 +6646,20 @@ let private inferredFullTextBounds qualifier path =
             let adjacent = Map.tryFind next edges |> Option.defaultValue []
             reachable (Set.add next seen) (adjacent @ pending)
 
+    fun key -> reachable Set.empty [ key ]
+
+let private inferredFullTextBounds qualifier path =
+    let constraints = requiredFullTextConstraints qualifier path
+    let connected =
+        constraints
+        |> List.choose (function JoinKeyEquality(left, right) -> Some(left, right) | _ -> None)
+        |> equivalentKeys
+
     constraints
     |> List.collect (function
         | JoinKeyEquality _ -> []
         | JoinKeyBound(key, column, predicate) ->
-            reachable Set.empty [ key ]
+            connected key
             |> Set.toList
             |> List.choose (fun (owner, name) ->
                 if owner = qualifier then Some(substituteExprs [ column, QualifiedCol(owner, name) ] predicate)
@@ -31841,20 +31847,7 @@ let private isJoinPredicate isKey isLiteral columnTypes =
         | _ -> false)
 
 let private joinBounds isKey isLiteral columnTypes equalities conditions =
-    let edges = equalities |> List.choose (joinEdge isKey columnTypes)
-
-    let rec reachable seen pending =
-        match pending with
-        | [] -> seen
-        | column :: rest when Set.contains column seen -> reachable seen rest
-        | column :: rest ->
-            let neighbors =
-                edges
-                |> List.choose (fun (left, right) ->
-                    if column = left then Some right
-                    elif column = right then Some left
-                    else None)
-            reachable (Set.add column seen) (neighbors @ rest)
+    let connected = equalities |> List.choose (joinEdge isKey columnTypes) |> equivalentKeys
 
     qualifiedLiteralEqualities conditions
     |> List.collect (function
@@ -31862,7 +31855,7 @@ let private joinBounds isKey isLiteral columnTypes equalities conditions =
             let column = mutationColumnKey (owner, name)
             match Map.tryFind column columnTypes with
             | Some columnType when isKey columnType ->
-                reachable Set.empty [ column ] |> Set.toList |> List.map (fun key -> key, value)
+                connected column |> Set.toList |> List.map (fun key -> key, value)
             | _ -> []
         | _ -> [])
     |> Map.ofList
