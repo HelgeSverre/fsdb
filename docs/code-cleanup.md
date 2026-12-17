@@ -433,6 +433,7 @@ leave the transaction open.
 | State verification after D7 | `089ed921` | Single-table visibility, metadata effects, caller coverage | Reviewed the D7 delta against D3. The 13 HAVING and 10 read-view tests passed. Projection, invalid-column and clause controls all matched the oracle. |
 | Module discovery | `854e05fb` | Equality and key order, prepared stores, HAVING and snapshot consumers | The shared key-ordering map runs once per outer row. Measure it before adding another branch. Retain separate binding and evaluation steps. |
 | Module challenge | `854e05fb` plus patch `5d24c79d`, code committed in `a34f3605` | Equality semantics, dependency callers and tests, module boundaries | Preserved operand order and name normalization. Verified separate cardinality and declared uniqueness, the shared test setup and the removal of the session-only prepared store call. |
+| Module verification | `33a6a011` (code `a34f3605`) | Behavior and allocations, callers and retired paths, module boundaries | All three reviews found no outstanding changes. The allocation check passed with its existing threshold. The planner and read view share the key choice and keep row values out of the memo. |
 
 ### Module decisions
 
@@ -446,3 +447,26 @@ public F# API and serialized storage retain their existing formats.
 | Parent and clause lifetime | Binding, row eligibility and projection were separate phases without constant-source information. | Keep one per-context marker for the resolved parent. `validateUngroupedHaving` owns output visibility and `resolveHavingRef` still expands expressions. The projected-column check cannot wait for row evaluation. | P1, P3 |
 | Prepared statements | The old session-only store and independent dependency lookup could use stale definitions. | `preparedStore` needs the statement for access discovery. Validation, initial types, parameter binding and metadata all use it. Creation and execution give that same store to `preparedDependencies`. Keep the helper for already computed accesses so execution does not walk the statement twice. | P1, P3 |
 | SQL fixtures | Each late-index test opened the same snapshot and changed an owner row. | `readerBeforeOwnerIndex` owns setup. Key-specific checks and rollback stay in each test. The direct point assertions specify the expected automatic lookup for each predicate. | P3 |
+
+### Verification of D1–D7
+
+The [MySQL comparison](../torture/findings/2026-12-17-dependent-indexes.md)
+includes reproducible SQL and the limits of each check. The implementation
+and tests were unchanged after `a34f3605`. The Release CLI used the engine
+with SHA-256 prefix `57507685ac72`. The local Debug suite used
+`828ec702c498` on macOS arm64 with .NET SDK 10.0.401.
+
+| Check | Result |
+| --- | --- |
+| P1. Results and failures | Differences from MySQL fell from 1,114 to zero across 3,786 scenarios in both memory and WAL runs. These include repeated controls. The client recorded error numbers and messages. |
+| P2. Plans | All 1,806 ordinary result and warning comparisons still matched. Differences in access fields fell from 1,517 to 96. Full plan differences fell from 1,788 to 518, including 405 confined to `filtered`. |
+| P3. Regression tests | The independent filters passed for read views (10), EXPLAIN (46), correlated queries (153), prepared statements (113) and HAVING (13). These sets overlap. `just check` passed all 4,472 tests. |
+| P4. Allocations | The first call fell from 4,018,944 to 3,961,272 bytes. The next five calls each fell from 3,990,168 to 3,932,568 bytes. The isolated Expecto case passed its unchanged 4,000,000-byte limit. |
+| P5. Earlier scan behavior | Replaying 1,280 concurrency schedules and 160 schema-change cases against archived MySQL replies matched in both modes. The wait observations cover selected interleavings and depend on timing. |
+| P6. Torture and packaging | All four `suite` fixtures and the local package consumer passed. The separate `contracts` run exited 2 on both builds. The same nine name-case differences remained across 153 cases and 19,207 steps after normalizing generated database names. All cases restored session state on both systems. |
+
+P4 compares the implementation after the behavior fixes (`089ed921`) with
+the final refactor (`a34f3605`). Each run started a fresh Debug F# Interactive
+process and counted bytes allocated on the current thread for a correlated
+composite range with 100 parents and 4,000 children. Each query returned
+300. This check isolates the cost of the last refactor.
