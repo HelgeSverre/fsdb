@@ -7603,8 +7603,15 @@ let tests =
                         Expect.equal plan.AccessType (Some "range") "a selective LIKE prefix uses the ordered key"
                         Expect.equal plan.Key (Some "ix_v") "EXPLAIN names the prefix key"
 
-                    let leadingWildcard = runDefault store "EXPLAIN SELECT id FROM like_indexed WHERE v LIKE '%ab'" |> explainRow
-                    Expect.equal leadingWildcard.Key None "a leading wildcard cannot bound the index"
+                    for table, access, key, extra in
+                        [ "like_indexed", "index", Some "ix_v", "Using where; Using index"
+                          "like_prefix_indexed", "ALL", None, "Using where"
+                          "like_scanned", "ALL", None, "Using where" ] do
+                        let sql = $"SELECT id FROM {table} WHERE v LIKE '%%ab'"
+                        Expect.equal (runDefault store sql) (ResultSet([ "id" ], [ [ Some "1" ] ])) sql
+                        let scan = runDefault store ("EXPLAIN " + sql) |> explainRow
+                        Expect.isNone scan.PossibleKeys "a leading wildcard cannot bound a range"
+                        Expect.equal (scan.AccessType, scan.Key, scan.Extra) (Some access, key, Some extra) sql
 
                     for predicate, expected in
                         [ "v LIKE 'ab\\\\_%'", [ 6; 7 ]
