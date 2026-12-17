@@ -1975,6 +1975,33 @@ let tests =
                   let sql = $"SELECT {number} AS x FROM t p{group} HAVING {count}"
                   TestSupport.Sql.expectError 3594 (run sql) sql
 
+          testCase "An aggregate owned by HAVING forms a group before window evaluation"
+          <| fun _ ->
+              let run = queryFixture [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)" ]
+              let scalar = "(SELECT MAX(p.k))>0"
+              let rows sql expected =
+                  match run sql with
+                  | ResultSet(_, actual) -> Expect.equal actual expected sql
+                  | other -> failtestf "%s returned %A" sql other
+              let checkEmptyOrPopulated expected =
+                  for predicate in [ "COUNT(*)>0"; "MAX(p.k)>0"; scalar ] do
+                      rows $"SELECT ROW_NUMBER() OVER() AS w FROM t p HAVING {predicate}" expected
+                  for window, suffix, name in
+                      [ "(ORDER BY p.id)", "", "<unnamed window>"
+                        "win", " WINDOW win AS (ORDER BY p.id)", "win" ] do
+                      let sql = $"SELECT ROW_NUMBER() OVER {window} AS w FROM t p HAVING {scalar}{suffix}"
+                      let message =
+                          $"In aggregated query without GROUP BY, expression #1 of PARTITION BY or ORDER BY clause of window '{name}' contains nonaggregated column 'fsdb.p.id'; this is incompatible with sql_mode=only_full_group_by"
+                      Expect.equal (run sql) (Err(1140, message)) sql
+              checkEmptyOrPopulated []
+              run "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)" |> ignore
+              checkEmptyOrPopulated [ [ Some "1" ] ]
+              run "SET SESSION sql_mode=''" |> ignore
+              rows $"SELECT COUNT(*) AS x,ROW_NUMBER() OVER(ORDER BY p.id) AS w FROM t p HAVING {scalar}"
+                  [ [ Some "4"; Some "1" ] ]
+              rows $"SELECT ROW_NUMBER() OVER win AS w FROM t p HAVING {scalar} WINDOW win AS (ORDER BY p.id)"
+                  [ [ Some "1" ] ]
+
           testCase "EXPLAIN reports projected and grouped HAVING references in index order"
           <| fun _ ->
               let run =

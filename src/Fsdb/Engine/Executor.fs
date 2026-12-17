@@ -3763,12 +3763,15 @@ let private collectWindowFuncs (expr: Expr) : Expr list =
         expr
     |> List.rev
 
-let private windowKeyBindings (select: SelectStmt) =
+let private windowSpecifications (select: SelectStmt) =
     let inlineSpecs =
         (select.Projections |> List.map _.Expression) @ (select.OrderBy |> List.map fst)
         |> List.collect collectWindowFuncs
-        |> List.choose (function WindowOver(_, OverSpec spec) -> Some spec | _ -> None)
-    inlineSpecs @ (select.Windows |> List.map snd)
+        |> List.choose (function WindowOver(_, OverSpec spec) -> Some("<unnamed window>", spec) | _ -> None)
+    inlineSpecs @ select.Windows
+
+let private windowKeyBindings select =
+    windowSpecifications select |> List.map snd
     |> List.collect (fun spec ->
         (spec.PartitionBy |> List.map (fun expression -> WindowPartitionClause, expression))
         @ (spec.OrderBy |> List.map (fun (expression, _) -> WindowOrderClause, expression)))
@@ -26053,7 +26056,7 @@ and private validateGroupedQuery
             sourceColumns |> List.tryItem local |> Option.map (fun column -> sprintf "%s.%s.%s" dbName qualifier column.Name))
         |> Option.defaultValue columns.[position].Name
 
-    let invalidColumn groupExprs determined expr =
+    let rec invalidColumn groupExprs determined expr =
         if groupExprs |> List.contains expr then None
         else
             Expression.fold
@@ -26064,6 +26067,11 @@ and private validateGroupedQuery
                     | None ->
                         match node with
                         | node when ignoresGroupingColumns node -> Expression.Prune None
+                        | WindowOver(fn, _) ->
+                            // Window keys are checked in their own clauses after the select list.
+                            Expression.windowExpressions fn
+                            |> List.tryPick (invalidColumn groupExprs determined)
+                            |> Expression.Prune
                         | Star None ->
                             [ 0 .. columns.Length - 1 ]
                             |> List.tryFind (fun position -> not (Set.contains position determined))
@@ -26091,12 +26099,13 @@ and private validateGroupedQuery
     let groupingError clause index groupExprs determined expr =
         match invalidColumn groupExprs determined expr with
         | None -> Ok()
-        | Some position when groupExprs.IsEmpty && clause = "SELECT list" ->
+        | Some position when groupExprs.IsEmpty && clause <> "HAVING clause" ->
             Error(
                 1140,
                 sprintf
-                    "In aggregated query without GROUP BY, expression #%d of SELECT list contains nonaggregated column '%s'; this is incompatible with sql_mode=only_full_group_by"
+                    "In aggregated query without GROUP BY, expression #%d of %s contains nonaggregated column '%s'; this is incompatible with sql_mode=only_full_group_by"
                     index
+                    clause
                     (columnLabel position)
             )
         | Some position ->
@@ -26281,7 +26290,16 @@ and private validateGroupedQuery
                     select.OrderBy
                     |> List.mapi (fun index (expr, _) -> groupingError "ORDER BY clause" (index + 1) groupExprs determined (resolveOrderExpr expr))
                     |> traverse id
-                    |> Result.map ignore))
+                    |> Result.map ignore)
+            |> Result.bind (fun () ->
+                windowSpecifications select
+                |> traverse (fun (name, spec) ->
+                    let clause = $"PARTITION BY or ORDER BY clause of window '{name}'"
+                    let check keys =
+                        keys |> List.indexed
+                        |> traverse (fun (index, key) -> groupingError clause (index + 1) groupExprs determined key)
+                    check spec.PartitionBy |> Result.bind (fun _ -> check (List.map fst spec.OrderBy)))
+                |> Result.map ignore))
 
 and private isIndexOwnedGroupingShape predicateCovered (select: SelectStmt) =
     predicateCovered
@@ -27010,7 +27028,6 @@ and private runGroupedSelect
 
 /// MySQL evaluates windows after grouping.
 and private runGroupedWindowSelect
-    sortInput
     (store: Store)
     (registry: Registry)
     (dbName: string)
@@ -27031,17 +27048,23 @@ and private runGroupedWindowSelect
     | Error(code, message) -> Err(code, message), [], []
     | Ok groupExprs ->
 
-    let expressions = (select.Projections |> List.map _.Expression) @ (select.OrderBy |> List.map fst)
+    let expressions =
+        (select.Projections |> List.map _.Expression) @ (select.OrderBy |> List.map fst)
+        @ (select.Windows |> List.collect (fun (_, spec) -> spec.PartitionBy @ List.map fst spec.OrderBy))
     let nestedAggregates =
         expressions |> List.collect (fun expression ->
             (bindNestedAggregates store registry dbName columnIndex qualifiers expression).Aggregates)
-    let aggregates = (expressions |> List.collect (collectAggregateCalls registry)) @ nestedAggregates
-
-    let leaves = (groupExprs @ aggregates) |> List.distinct
-
-    if leaves.IsEmpty then
-        runWindowedSelect sortInput store registry dbName columns qualifiers rows select outer
-    else
+    // Carry values needed by the window pass, including columns determined
+    // by the group key. An aggregate used only in HAVING still forms a group
+    // even if no grouped value needs to cross the window boundary.
+    let collectInput inputs node =
+        match node with
+        | _ when List.contains node groupExprs -> Expression.Prune inputs
+        | Col _ | QualifiedCol _ -> Expression.Prune(node :: inputs)
+        | _ when isAggregateCall registry node -> Expression.Prune(node :: inputs)
+        | _ -> Expression.Descend inputs
+    let inputs = expressions |> List.collect (Expression.fold collectInput [])
+    let leaves = (groupExprs @ inputs @ nestedAggregates) |> List.distinct
 
     let leafNames = leaves |> List.mapi (fun i _ -> sprintf "__fsdb_group_%d__" i)
     let replacements = List.map2 (fun leaf name -> leaf, Col name) leaves leafNames
@@ -27079,16 +27102,23 @@ and private runGroupedWindowSelect
             { Projection.withExpression (rewriteGroupedExpression projection.Expression) projection with
                 Alias = Some(projectionLabel projection) }
 
+        let rewriteOrder (expression, direction) = rewriteGroupedExpression expression, direction
+        let rewriteWindow (name, spec: WindowSpec) =
+            name, { spec with
+                        PartitionBy = List.map rewriteGroupedExpression spec.PartitionBy
+                        OrderBy = List.map rewriteOrder spec.OrderBy }
+
         let outerSelect =
             { select with
                 Projections = select.Projections |> List.map rewrite
+                Windows = select.Windows |> List.map rewriteWindow
                 From = None
                 Joins = []
                 Where = None
                 GroupBy = []
                 Rollup = false
                 Having = None
-                OrderBy = select.OrderBy |> List.map (fun (e, d) -> rewriteGroupedExpression e, d) }
+                OrderBy = select.OrderBy |> List.map rewriteOrder }
 
         runWindowedSelect
             IntermediateRows
@@ -29452,7 +29482,7 @@ and private runSelect
             || orderBy |> List.exists (fst >> hasOwnedAggregate)
 
         if grouping then
-            runGroupedWindowSelect sortInput store registry dbName columns qualifiers (List.ofSeq rows) groupInputOrder select outer
+            runGroupedWindowSelect store registry dbName columns qualifiers (List.ofSeq rows) groupInputOrder select outer
         else
             runWindowedSelect sortInput store registry dbName columns qualifiers (List.ofSeq rows) select outer
     elif
