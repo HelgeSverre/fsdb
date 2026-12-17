@@ -222,11 +222,20 @@ intersect their candidate rows before residual evaluation.
 [Dependent equality plans](torture/findings/2026-12-17-dependent-indexes.md)
 report outer and literal references in key order for direct scalar subqueries.
 A complete unique equality can use `eq_ref`. A leading prefix or a nullable
-key that can match several NULLs uses `ref`. Estimates, some HAVING
-references and competing access paths still differ. On a single table,
-ungrouped HAVING can use output aliases and directly projected columns.
-Mentioning a column only inside a projected expression does not expose it
-as a separate output.
+key that can match several NULLs uses `ref`. The [HAVING and filtered scan
+checks](torture/findings/2026-12-17-having-and-filtered-scans.md) now match all five access
+fields in the earlier 1,806-query sample. Estimates, residual filters and
+competing access paths still differ. For example, [a leading wildcard
+with a prefix index](torture/findings/2026-12-17-having-and-filtered-scans.md#a-covering-key-can-scan-every-entry)
+can produce a different plan. With `LIKE '_b%'` on the audited binary
+collation and a two-character key prefix, MySQL reports a covering scan
+and Fsdb reports `ALL`. Both return the same rows.
+
+On a single table, `HAVING` can name output aliases, directly selected
+columns and group keys. A subquery inside `HAVING` checks source columns
+before falling back to output aliases. In a grouped query it cannot read
+an unexposed outer column just because the group key determines its value.
+Window functions run on the rows or groups that survive `HAVING`.
 
 [Routine-variable shadowing](torture/findings/2026-10-17-routine-variable-index-probes.md)
 now keeps bare names out of physical index pins and pass-through derived
@@ -1121,9 +1130,12 @@ limits. For [dependent subqueries](torture/findings/2026-12-17-dependent-indexes
 a constant parent can make an inner unique lookup eligible before deciding
 which projection branch to evaluate. Prepared hints can name a new key.
 Execution still checks whether the snapshot permits the chosen access.
-Single-table locking reads also check the selected key before
-acquiring row locks while keeping current row versions for clustered
-reads. Direct UPDATE and DELETE bind current index hints and reject
+Single-table locking reads check the selected key before acquiring row
+locks. The [filtered covering scan checks](torture/findings/2026-12-17-having-and-filtered-scans.md)
+include self-comparisons, forced integer bounds and primary ranges.
+A rejected scan leaves the reader's transaction active without locking
+the primary rows it would have visited. Clustered locking reads still use
+current row versions. Direct UPDATE and DELETE bind current index hints and reject
 unavailable access paths before taking row locks. Values-based inserts
 bind current target definitions. Upsert and REPLACE check the duplicate
 key they use to open an existing row. Audited INSERT and REPLACE SELECT

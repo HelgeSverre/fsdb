@@ -470,3 +470,40 @@ the final refactor (`a34f3605`). Each run started a fresh Debug F# Interactive
 process and counted bytes allocated on the current thread for a correlated
 composite range with 100 parents and 4,000 children. Each query returned
 300. This check isolates the cost of the last refactor.
+
+## HAVING and filtered scans
+
+The [SQL comparisons](../torture/findings/2026-12-17-having-and-filtered-scans.md) cover
+`04712595` through `f5190c09`. The changes are private to the executor
+and its tests. They leave the embedding API and disk format unchanged.
+
+### Binding and execution
+
+- `equivalentKeys` follows equality chains for both full-text join bounds
+  and integer scan bounds. The callers decide which comparisons can
+  establish equality. The original predicate still decides which rows pass.
+- `snapshotScanIndexes` checks the access path before a locking read can
+  acquire primary row locks. A full primary range can use a covering
+  secondary key. A selective range can use the existing primary key.
+- `correlatedProjectionBindings` resolves output names for both HAVING and
+  ORDER BY. A deferred alias belongs to one row. An already projected
+  value can be reused. Grouped and ungrouped queries share the calculation
+  of visible column positions with EXPLAIN.
+- `prepareRowHaving` shares predicate evaluation across ordinary and
+  windowed queries. The grouped pass keeps the original output names when
+  it produces intermediate columns for a window. The window consumes the
+  surviving groups even if the only aggregate appears in HAVING.
+
+### What caught regressions
+
+| Check | Outcome |
+| --- | --- |
+| Clause traversal refactor at `211d9c7b` | The saved rows, errors and plans for 788 grouping and visibility cases were byte-identical before and after. |
+| Window and fixture cleanup at `0ca4964f` | The same comparison held across 2,850 cases. The broader test suite then caught two cases outside that sample. |
+| Grouped expression validation | MySQL accepts `HAVING n>0` and `ORDER BY n+1` when `n` names a grouped expression. Repeating that expression inside a larger SELECT or ORDER BY expression can raise 1055. The corrected binder distinguishes a reference to the original projection. All 63 expression checks matched. |
+| Duplicate aliases | Projecting a bare ORDER BY alias into the intermediate window input caused 1054. The normal and prepared tests caught it. The corrected input collector leaves that alias to the final output. |
+| Host callbacks | An overridden scalar function made EXPLAIN report a covering key. The local predicate check now shares `callsCustomFunction` with write planning. The override tests assert scan access and zero host calls during planning. |
+| Leading wildcards | MySQL scans the full covering key for `LIKE '%ab'`. The old assertion expected no key. The replacement checks the access type, possible keys, chosen key, Extra and result with a full, truncated and absent index. |
+| Allocations | The existing renamed composite range test kept its 4,000,000-byte limit. In a fresh Debug F# Interactive process the first call allocated 3,960,416 bytes, followed by five calls at 3,932,248 bytes. Each returned 300. |
+| Local regression suite | `just check` passed all 4,482 tests with no skips or build warnings. The final engine replayed the earlier result and concurrency fixtures in memory and with a fresh WAL directory. |
+| Packages and contracts | The local package consumer returned 42. All four torture scenarios passed. The contracts command exited 2 on both builds with the same nine identifier-case differences in 19,207 steps after generated schema names were normalized. |

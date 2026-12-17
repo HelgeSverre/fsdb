@@ -100,6 +100,23 @@ selected column. For example, `SELECT id, v+1 AS x FROM t HAVING x>5`
 can filter on `x`. Filtering on `v` there raises 1054 unless the projection
 also exposes `v`.
 
+A [subquery in `HAVING`](../torture/findings/2026-12-17-having-and-filtered-scans.md) can
+refer to a projected alias. For example, `x` in the inner predicate below
+comes from the outer projection if neither table has a column named `x`.
+
+```sql
+SELECT p.id + 1 AS x
+FROM parents AS p
+GROUP BY p.id
+HAVING EXISTS (SELECT 1 FROM children AS c WHERE c.parent_id = x);
+```
+
+A grouped query exposes group keys and directly selected columns to that
+subquery. A hidden outer column raises 1054 even on an empty table.
+Referring to an aggregate alias from the subquery raises 1247. A window
+alias in `HAVING` raises 3594. Window functions such as `ROW_NUMBER()`
+number the rows left after filtering.
+
 Planner regressions pair each accelerated predicate with a scan-only twin and
 check the selected access through `EXPLAIN`. Literal values and the supported
 row-independent numeric expressions are exercised across equality, `IN`,
@@ -255,6 +272,13 @@ when they appear only in `WHERE`, `HAVING` or `ORDER BY`. The same check
 applies to the selected inner key of a dependent lookup. A prepared query
 can bind a hint naming a new index and then fail at execution if it uses
 that index. Preparing the query alone does not establish a read view.
+
+A [filtered covering scan](../torture/findings/2026-12-17-having-and-filtered-scans.md)
+can also hit 1412. For example, a primary key condition that matches the
+entire table can still let MySQL choose the new secondary index for
+`COUNT(*)`. Fsdb checks that choice before acquiring primary row locks.
+An error leaves the transaction open. A selective primary range can still
+succeed and hold locks within its range.
 
 Ordinary transactions retain metadata locks on opened permanent tables.
 Conflicting DDL waits for release, and eligible locks acquired after a
