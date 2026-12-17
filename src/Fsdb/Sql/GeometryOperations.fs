@@ -2157,6 +2157,10 @@ let private geographicTurnMeasurements referenceSystem =
     let azimuth first last = platformAzimuths flattening first last |> fst
     distance, azimuth
 
+let private geographicStraddlesBearing azimuth baseline origin first last =
+    let side point = geographicAzimuthSide (azimuth origin point) baseline
+    side first * side last < 0
+
 let private geographicTurnRejectsRoundedEndpoint (distance, azimuth) source boundary =
     let a, b = geographicLatitudeOrderedSegment source
     let c, d = geographicLatitudeOrderedSegment boundary
@@ -2171,9 +2175,7 @@ let private geographicTurnRejectsRoundedEndpoint (distance, azimuth) source boun
         elif boostGeoEqual (distance a d) 0.0 then behind a b d
         else false
     let straddles first last p q =
-        let baseline = azimuth first last
-        geographicAzimuthSide (azimuth first p) baseline
-        * geographicAzimuthSide (azimuth first q) baseline < 0
+        geographicStraddlesBearing azimuth (azimuth first last) first p q
 
     rejected && straddles a b c d && straddles c d a b
 
@@ -2200,6 +2202,13 @@ let private geographicTurnApproach side (first, hit) (vertex, following) sourceS
 let private geographicTurnArrivesFromInside side first following point sourceStart =
     geographicTurnApproach side (first, point) (point, following) sourceStart
 
+// Turn directions assume the polygon interior lies to the right.
+let private geographicTurnRings referenceSystem rings =
+    orientGeographicPolygonRings referenceSystem rings |> List.map List.rev
+
+let private geographicTurnEdges referenceSystem rings =
+    geographicTurnRings referenceSystem rings |> List.map List.pairwise
+
 let private tryGeographicPairedTurns referenceSystem ((start, endpoint) as segment) rings =
     let distance, azimuth = geographicTurnMeasurements referenceSystem
     let a, b = geographicLatitudeOrderedSegment segment
@@ -2210,11 +2219,8 @@ let private tryGeographicPairedTurns referenceSystem ((start, endpoint) as segme
     let contact edge =
         let c, d = geographicLatitudeOrderedSegment edge
         let edgeAzimuth = azimuth c d
-        let along baseline from vertex =
-            abs (normalizedLongitudeRadians (azimuth from vertex - baseline)) <= Math.PI / 2.0
-        let straddles baseline from first last =
-            geographicAzimuthSide (azimuth from first) baseline
-            * geographicAzimuthSide (azimuth from last) baseline < 0
+        let along baseline origin vertex = geographicForwardBearing baseline (azimuth origin vertex)
+        let straddles = geographicStraddlesBearing azimuth
 
         if boostGeoEqual (distance c a) 0.0 then None
         elif coincides c b then
@@ -2230,9 +2236,7 @@ let private tryGeographicPairedTurns referenceSystem ((start, endpoint) as segme
             |> Option.filter (fun point -> along sourceAzimuth a point && straddles edgeAzimuth c a b)
             |> Option.map PolygonVertex
 
-    let boundary =
-        orientGeographicPolygonRings referenceSystem rings
-        |> List.map (List.rev >> List.pairwise)
+    let boundary = geographicTurnEdges referenceSystem rings
     let side = geographicTurnSide referenceSystem
     let sourceStart, sourceEnd = geographicPointRadians start, geographicPointRadians endpoint
 
@@ -2290,9 +2294,7 @@ type private GeographicAreaTurnDirection = Entry | Exit
 let private tryGeographicLineAreaTurns referenceSystem ((start, endpoint) as segment) rings sampled =
     let side = geographicTurnSide referenceSystem
 
-    let boundary =
-        orientGeographicPolygonRings referenceSystem rings
-        |> List.map (List.rev >> List.pairwise)
+    let boundary = geographicTurnEdges referenceSystem rings
     let edges = List.concat boundary
     let (distance, _) as measurements = geographicTurnMeasurements referenceSystem
     let rejectsRoundedTurn = geographicTurnRejectsRoundedEndpoint measurements segment
@@ -2563,8 +2565,8 @@ let private tryGeographicMeridianTurns referenceSystem (start, endpoint) rings =
         let nearby corner = geographicBoundsIntersect lineBounds (bounds (corner.Previous, corner.Vertex))
         let adjacent corner = snd corner.Previous = meridian || snd corner.Vertex = meridian
         let candidates =
-            orientGeographicPolygonRings referenceSystem rings
-            |> List.collect (List.rev >> geographicRingCorners >> Array.filter nearby >> Array.toList)
+            geographicTurnRings referenceSystem rings
+            |> List.collect (geographicRingCorners >> Array.filter nearby >> Array.toList)
 
         // A nearby meridian can span the line while an unrelated hole
         // or notch crosses it. Leave those polygons to the general test.
