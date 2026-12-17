@@ -3878,6 +3878,14 @@ let private consistentReadTransaction session statement =
     |> Option.filter (fun transaction ->
         transaction.Isolation = RepeatableRead && retainsTransactionAfterStatement session && isConsistentRead statement)
 
+let private consistentAccessSnapshot (session: Session) (transaction: Transaction) store (accesses: TableLocks.Access list) =
+    let tables = accesses |> List.map (fun access -> access.Database, access.Table)
+    Storage.consistentReadSnapshot store transaction.BaseCatalog session.Store tables
+
+let private consistentStatementSnapshot (session: Session) transaction store dbName statement =
+    TableLocks.accessesForStatement session.Store session.TemporaryCatalog dbName statement
+    |> consistentAccessSnapshot session transaction store
+
 let private restoreCatalogShadows keys original catalog =
     keys
     |> Set.fold (fun catalog (database, table) -> CatalogOverlay.restoreTable original catalog database table) catalog
@@ -4132,8 +4140,7 @@ let private executeParsedStatement readOverlay accesses (session: Session) (stmt
                     match consistentReadTransaction session stmt with
                     | Some transaction ->
                         Storage.recordConsistentReadView session.Store store
-                        let tables = accesses |> List.map (fun access -> access.Database, access.Table)
-                        Storage.consistentReadSnapshot store transaction.BaseCatalog session.Store tables
+                        consistentAccessSnapshot session transaction store accesses
                     | None -> store
 
         let consumeSelectDestination (select: SelectStmt) result types rows =
@@ -4846,10 +4853,7 @@ let private executeWithTemporaryCatalog (action: TemporaryAction option) (sessio
         consistentReadTransaction session stmt
         |> Option.map (fun transaction statementStore ->
             Storage.recordConsistentReadView session.Store baseStore
-            let tables =
-                TableLocks.accessesForStatement session.Store session.TemporaryCatalog dbName stmt
-                |> List.map (fun access -> access.Database, access.Table)
-            let permanent = Storage.consistentReadSnapshot baseStore transaction.BaseCatalog session.Store tables
+            let permanent = consistentStatementSnapshot session transaction baseStore dbName stmt
             let visible = CatalogOverlay.merge permanent.Catalog session.TemporaryCatalog
             { Storage.beginTransactionSnapshotFromCatalog statementStore visible with
                 ExecutionSettings = statementStore.ExecutionSettings
@@ -6656,8 +6660,16 @@ let private bindParameterExpressions retainBinaryMarker (stmt: Statement) (value
 let bindPlaceholders statement values =
     bindParameterExpressions false statement (List.map Lit values)
 
-let private preparedStore (session: Session) =
-    let store = Session.currentStore session
+let private preparedStore (session: Session) statement =
+    let current = Session.currentStore session
+    // PREPARE resolves current table definitions without opening a read
+    // view. An existing snapshot still governs the rows at EXECUTE.
+    let store =
+        match consistentReadTransaction session statement with
+        | Some transaction when Storage.hasConsistentReadView current ->
+            let schema = session.Database |> Option.defaultValue defaultDatabase
+            consistentStatementSnapshot session transaction current schema statement
+        | _ -> current
     if session.TemporaryCatalog.IsEmpty then
         store
     else
@@ -6670,8 +6682,7 @@ let private preparedStore (session: Session) =
                 |> Map.ofSeq }
 
 /// Keeps only dependency definitions, never table rows or catalog snapshots.
-let private preparedDependencies (session: Session) statement =
-    let store = Session.currentStore session
+let private preparedDependencies (session: Session) store statement =
     let schema = session.Database |> Option.defaultValue defaultDatabase
     let views = lazy (
         match Storage.scanList store "mysql" "views" with
@@ -6700,11 +6711,11 @@ let private bindPreparedPlaceholders source (session: Session) (prepared: Prepar
     if values.Length <> prepared.ParamCount then
         Error(1210, "Incorrect arguments to EXECUTE")
     else
-        let store = preparedStore session
+        let store = preparedStore session statement
         let registry = preparedRegistryFor session
         let schema = session.Database |> Option.defaultValue defaultDatabase
 
-        let dependencies = preparedDependencies session statement
+        let dependencies = preparedDependencies session store statement
         let schemaChanged = dependencies <> prepared.SchemaDependencies
         let refreshVariables = PreparedVariables.capture session.UserVariables
         PreparedMetadata.bindParameters source store registry schema schemaChanged refreshVariables statement prepared.ParameterTypes values
@@ -6803,7 +6814,7 @@ let private prepareStatementForSessionWith purpose (session: Session) (sql: stri
         | None -> Ok(statement, count)
         | Some ast ->
             emitParseWarnings ast
-            let store = preparedStore session
+            let store = preparedStore session ast
             let schema = session.Database |> Option.defaultValue defaultDatabase
             checkSessionAccess session store (Auth.requiredPrivilegesInStore store schema ast)
             |> Result.bind (fun () ->
@@ -6843,21 +6854,21 @@ let internal prepareExecutionWithDiagnostics session sql =
 
 let createPreparedStatement (session: Session) sql ast count : PreparedStmt =
     let ast = ast |> Option.map (PreparedVariables.capture session.UserVariables)
-    let types =
-        ast |> Option.map (fun statement ->
-            PreparedMetadata.initialTypes
-                (preparedStore session)
-                (preparedRegistryFor session)
-                (session.Database |> Option.defaultValue defaultDatabase)
-                statement
-                count)
+    let types, dependencies =
+        match ast with
+        | None -> None, Map.empty
+        | Some statement ->
+            let store = preparedStore session statement
+            let schema = session.Database |> Option.defaultValue defaultDatabase
+            let types = PreparedMetadata.initialTypes store (preparedRegistryFor session) schema statement count
+            Some types, preparedDependencies session store statement
 
     { Ast = ast
       Sql = sql
       ParamCount = count
       LastParamTypes = None
       ParameterTypes = types
-      SchemaDependencies = ast |> Option.map (preparedDependencies session) |> Option.defaultValue Map.empty
+      SchemaDependencies = dependencies
       PreparationDatabase = session.Database
       DivisionPrecisionIncrement = sessionDivisionPrecision session }
 
@@ -6880,7 +6891,7 @@ let private preparedMetadataCore
     match statement with
     | None -> List.replicate parameterCount generic, []
     | Some statement ->
-        let store = preparedStore session
+        let store = preparedStore session statement
         let schema = session.Database |> Option.defaultValue defaultDatabase
         let registry = preparedRegistryFor session
 

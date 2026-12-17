@@ -17282,6 +17282,35 @@ let tests =
                       rejected "SELECT (SELECT o.flag FROM o FORCE INDEX(u) WHERE o.owner=t.k) FROM t WHERE id=1"
                   TestSupport.Sql.runOk reader "ROLLBACK" |> ignore
 
+          testCase "prepared index hints bind the current definition and check the read view on each execution"
+          <| fun _ ->
+              let initial =
+                  TestSupport.Sql.sessionWith
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
+                        "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,99)"
+                        "CREATE TABLE o(pk INT PRIMARY KEY,owner INT,flag INT)"
+                        "INSERT INTO o VALUES(1,10,100),(2,20,200),(3,NULL,300)" ]
+              let run = TestSupport.Sql.runOk
+              let reader = run (create 2 initial.Store) "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+              let writer = run initial "UPDATE o SET flag=109 WHERE pk=1"
+              run writer "ALTER TABLE o ADD UNIQUE KEY u(owner), ALGORITHM=INPLACE" |> ignore
+              let prepare session name hint =
+                  run session $"PREPARE {name} FROM 'SELECT (SELECT o.flag FROM o {hint} INDEX(u) WHERE o.owner=t.k AND o.pk=1) AS flag FROM t WHERE id=?'"
+              let reader = prepare reader "seek" "FORCE"
+              let reader = prepare reader "scan_old" "IGNORE"
+              let execute session id name =
+                  let session = run session $"SET @id={id}"
+                  handle session $"EXECUTE {name} USING @id"
+              let reader, blocked = execute reader 1 "seek"
+              TestSupport.Sql.expectError 1412 blocked "forced key"
+              let reader, missing = execute reader 8 "seek"
+              Expect.equal missing (ResultSet([ "flag" ], [])) "absent parent"
+              let reader, old = execute reader 1 "scan_old"
+              Expect.equal old (ResultSet([ "flag" ], [ [ Some "100" ] ])) "snapshot row"
+              let reader, retry = execute reader 1 "seek"
+              TestSupport.Sql.expectError 1412 retry "retry checks the same snapshot"
+              run reader "ROLLBACK" |> ignore
+
           testCase "locking reads cannot scan layouts created after their read view"
           <| fun _ ->
               for evolution in [ "create"; "replace"; "copy" ] do
