@@ -26060,7 +26060,7 @@ and private validateGroupedQuery
                 (fun invalid node ->
                     match invalid with
                     | Some _ -> Expression.Prune invalid
-                    | None when isAggregateCall registry node -> Expression.Prune None
+                    | None when isAggregateCall registry node || List.contains node groupExprs -> Expression.Prune None
                     | None ->
                         match node with
                         | node when ignoresGroupingColumns node -> Expression.Prune None
@@ -26109,22 +26109,34 @@ and private validateGroupedQuery
                     (columnLabel position)
             )
 
-    // A HAVING subquery reads the group's output even when functional
-    // dependencies (or relaxed SQL mode) permit other columns in the query.
+    // HAVING reads group keys and selected columns. Functional dependency
+    // and relaxed SQL mode do not expose other columns. Aggregate arguments
+    // still refer to input rows.
     let hiddenHavingReference () =
         select.Having
         |> Option.bind (fun predicate ->
-            match (bindNestedAggregates store registry dbName columnIndex qualifiers predicate).UngroupedColumns with
-            | [] -> None
-            | references ->
-                let projections = expandOrderProjections columns qualifiers select.Projections
-                let groups = select.GroupBy |> List.choose (resolveGroupByRef columnIndex projections >> Result.toOption)
-                let visible = havingOutputPositions tryColumnPosition projections groups
-                references
+            let projections = expandOrderProjections columns qualifiers select.Projections
+            let groups = select.GroupBy |> List.choose (resolveGroupByRef columnIndex projections >> Result.toOption)
+            let visible = havingOutputPositions tryColumnPosition projections groups
+            let hiddenPosition reference =
+                tryColumnPosition reference |> Option.filter (fun position -> not (visible.Contains position))
+            let directReference found node =
+                match found, node with
+                | Some _, _ -> Expression.Prune found
+                | None, Col name when (tryProjectionExpressionNamed projections name).IsSome -> Expression.Prune None
+                | None, _ when isAggregateCall registry node || ignoresGroupingColumns node -> Expression.Prune None
+                | None, (Col name | QualifiedCol(_, name)) ->
+                    hiddenPosition node
+                    |> Option.map (fun _ ->
+                        let label = match node with QualifiedCol(owner, _) -> owner + "." + name | _ -> name
+                        unknownColumnIn HavingClause label)
+                    |> Expression.Prune
+                | _ -> Expression.Descend None
+            Expression.fold directReference None predicate
+            |> Option.orElseWith (fun () ->
+                (bindNestedAggregates store registry dbName columnIndex qualifiers predicate).UngroupedColumns
                 |> List.tryPick (fun (clause, reference) ->
-                    tryColumnPosition reference
-                    |> Option.filter (fun position -> not (visible.Contains position))
-                    |> Option.map (columnLabel >> unknownColumnIn clause)))
+                    hiddenPosition reference |> Option.map (columnLabel >> unknownColumnIn clause))))
 
     match hiddenHavingReference () with
     | Some error -> Error error

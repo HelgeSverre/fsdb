@@ -1931,6 +1931,29 @@ let tests =
               checkHidden ()
 
 
+          testCase "Grouped HAVING resolves an output alias without exposing the columns inside it"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE TABLE t(id INT PRIMARY KEY,k INT)"
+                        "INSERT INTO t VALUES(1,10),(2,20),(3,NULL),(4,20)" ]
+              for mode in [ "ONLY_FULL_GROUP_BY"; "" ] do
+                  run $"SET SESSION sql_mode='{mode}'" |> ignore
+                  for sql, name in
+                      [ "SELECT COUNT(*) FROM t p HAVING p.id>1", "p.id"
+                        "SELECT p.id FROM t p GROUP BY p.id HAVING k>1 OR COUNT(*)>0", "k"
+                        "SELECT p.id AS k FROM t p GROUP BY p.id HAVING p.k>1", "p.k"
+                        "SELECT p.k+1 AS x FROM t p GROUP BY p.id HAVING p.k+1>1", "p.k"
+                        "SELECT p.id+1 AS x FROM t p GROUP BY x HAVING id>1", "id" ] do
+                      Expect.equal (run sql) (Err(1054, $"Unknown column '{name}' in 'having clause'")) sql
+                  for sql, expected in
+                      [ "SELECT p.id+1 AS x FROM t p GROUP BY x HAVING x>1", [ "2"; "3"; "4"; "5" ]
+                        "SELECT p.id AS k FROM t p GROUP BY p.id HAVING k>1", [ "2"; "3"; "4" ]
+                        "SELECT p.id FROM t p GROUP BY p.id HAVING COUNT(p.k)>0", [ "1"; "2"; "4" ] ] do
+                      match run sql with
+                      | ResultSet(_, rows) -> Expect.equal (List.sort rows) (expected |> List.map (Some >> List.singleton)) sql
+                      | other -> failtestf "%s returned %A" sql other
+
           testCase "HAVING filters the rows before assigning window numbers"
           <| fun _ ->
               let run =
