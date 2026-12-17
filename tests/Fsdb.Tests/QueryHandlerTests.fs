@@ -17272,6 +17272,8 @@ let tests =
                       let probe = "(SELECT o.flag FROM o WHERE o.owner=t.k)"
                       visible $"SELECT {probe} FROM t WHERE id=1 AND payload=2" []
                       visible $"SELECT {probe} FROM t WHERE id=1 HAVING FALSE" []
+                      visible $"SELECT t.id,t.k,t.payload,{probe} FROM t WHERE id=1 HAVING t.id=999" []
+                      rejected $"SELECT t.id FROM t WHERE id=1 HAVING IF(FALSE,{probe},0)"
                       visible $"SELECT t.id FROM t WHERE id=3 AND {probe}" []
                       visible "SELECT (SELECT o.flag FROM o WHERE o.owner=t.k AND o.owner=t.payload) FROM t WHERE id=1" [ [ None ] ]
                       let unknown = $"SELECT t.missing,{probe} FROM t WHERE id=1"

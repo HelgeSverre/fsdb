@@ -29124,7 +29124,7 @@ and private hasConstantReadViewSource (store: Store) registry dbName (select: Se
 
 // A constant inner table can be opened even in a skipped branch. Bind it
 // only after the parent row passes WHERE and the result columns resolve.
-and private constantSubqueryReadError (context: EvalContext) (select: SelectStmt) =
+and private checkConstantSubqueries (context: EvalContext) expressions =
     let store, registry, dbName = context.Store, context.Registry, context.DbName
     let check (query: SelectStmt) =
         expressionReadSource query
@@ -29137,11 +29137,9 @@ and private constantSubqueryReadError (context: EvalContext) (select: SelectStmt
                                                   && not (predicateCannotMatch store registry dbName query.Where) ->
                     Some(readDefinitionOrBindingError store registry dbName query (Some context))
                 | _ -> None))
-    [ yield! select.Projections |> List.map _.Expression
-      yield! Option.toList select.Having
-      yield! select.OrderBy |> List.map fst ]
-    |> List.collect Expression.collectSubqueries
-    |> List.tryPick check
+    match expressions |> List.collect Expression.collectSubqueries |> List.tryPick check with
+    | Some(Err(code, message)) -> Error(code, message)
+    | _ -> Ok()
 
 and private runSelect
     output
@@ -29354,14 +29352,18 @@ and private runSelect
         | None, Some(Ok expr) -> evalExpr { ctxFor row with Clause = HavingClause } expr |> Result.map (fun v -> truthy v = Some true)
 
     let matches (row: Value[]) : Result<bool, EvalError> =
-        matchesWhere row
-        |> Result.bind (fun keep ->
-            if not keep then Ok false
-            elif constantSource && not metadataProbe.Value && constantHaving <> Some(Ok false) then
-                match constantSubqueryReadError (ctxFor row) select with
-                | Some(Err(code, message)) -> Error(code, message)
-                | _ -> matchesHaving row
-            else matchesHaving row)
+        match matchesWhere row with
+        | Ok true when constantSource && not metadataProbe.Value ->
+            let check = checkConstantSubqueries (ctxFor row)
+            check (Option.toList select.Having)
+            |> Result.bind (fun () -> matchesHaving row)
+            |> Result.bind (fun keep ->
+                if not keep then Ok false
+                else
+                    check ((projections |> List.map _.Expression) @ (orderBy |> List.map fst))
+                    |> Result.map (fun () -> true))
+        | Ok true -> matchesHaving row
+        | outcome -> outcome
 
     let charProjection = containsCharProjection projections
 
