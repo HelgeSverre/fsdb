@@ -5900,13 +5900,26 @@ let private ignoresGroupingColumns = function
     | FuncCall(name, _) -> equalsIgnoreCase name "ANY_VALUE" || equalsIgnoreCase name "GROUPING"
     | _ -> false
 
+// JOIN conditions belong to their respective sources and are handled separately.
+let private mapSelectClauses map (select: SelectStmt) =
+    [ for expression in Option.toList select.Where do yield map WhereClause expression
+      for expression in Option.toList select.Having do yield map HavingClause expression
+      for expression in select.GroupBy do yield map GroupStatement expression
+      for expression, _ in select.OrderBy do yield map OrderClause expression ]
+
+let private mapSelectBlock map (select: SelectStmt) =
+    (select.Projections |> List.map (fun projection -> map FieldList projection.Expression))
+    @ mapSelectClauses map select
+
+let private selectBlockExpressions select = mapSelectBlock (fun _ expression -> expression) select
+
 type private ColumnScopeBinding =
     | UnresolvedColumnScope
     | ColumnScope of depth: int
 
 type private NestedQueryBindings =
     { Aggregates: Expr list
-      UngroupedColumns: Expr list }
+      UngroupedColumns: (Clause * Expr) list }
 
 /// Aggregates with only enclosing references belong to the nearest referenced scope.
 let private bindNestedAggregates store registry dbName columnIndex qualifiers expression =
@@ -5953,11 +5966,10 @@ let private bindNestedAggregates store registry dbName columnIndex qualifiers ex
                     )
                 | _ -> None)
             |> Map.ofList
-        let expressions (select: SelectStmt) =
-            (select.Projections |> List.map _.Expression)
-            @ Option.toList select.Where @ Option.toList select.Having
-            @ select.GroupBy @ (select.OrderBy |> List.map fst)
-            @ (select.Joins |> List.collect (Join.conditions))
+        let expressions map (select: SelectStmt) =
+            mapSelectBlock map select
+            @ (select.Joins |> List.collect Join.conditions |> List.map (map OnClause))
+        let nodes = expressions (fun _ expression -> expression)
         let root =
             qualifiers |> Map.map (fun _ (columns: ColumnDef list, _) -> columns |> List.map (fun column -> column.Name.ToLowerInvariant()) |> Set.ofList)
         let rootNames = columnIndex |> Map.keys |> Set.ofSeq
@@ -5980,7 +5992,7 @@ let private bindNestedAggregates store registry dbName columnIndex qualifiers ex
             own
             @ (Expression.children node |> List.collect (references depth scopes))
             @ (Expression.subqueries node |> List.collect (fun select ->
-                expressions select |> List.collect (references (depth + 1) (nested depth scopes select))))
+                nodes select |> List.collect (references (depth + 1) (nested depth scopes select))))
         let rec collect depth scopes node =
             let owned =
                 if depth > 0 && isAggregateCall registry node then
@@ -5990,20 +6002,20 @@ let private bindNestedAggregates store registry dbName columnIndex qualifiers ex
             owned
             @ (Expression.children node |> List.collect (collect depth scopes))
             @ (Expression.subqueries node |> List.collect (fun select ->
-                expressions select |> List.collect (collect (depth + 1) (nested depth scopes select))))
+                nodes select |> List.collect (collect (depth + 1) (nested depth scopes select))))
         let aggregates = collect 0 [ 0, root ] expression
-        let rec ungrouped depth scopes node =
+        let rec ungrouped depth scopes clause node =
             if ignoresGroupingColumns node || (depth = 0 && isAggregateCall registry node)
                || (aggregates |> List.exists (fun aggregate -> obj.ReferenceEquals(aggregate, node))) then []
             else
                 let own =
-                    if depth > 0 && resolve scopes node = Some(ColumnScope 0) then [ node ] else []
+                    if depth > 0 && resolve scopes node = Some(ColumnScope 0) then [ clause, node ] else []
                 own
-                @ (Expression.children node |> List.collect (ungrouped depth scopes))
+                @ (Expression.children node |> List.collect (ungrouped depth scopes clause))
                 @ (Expression.subqueries node |> List.collect (fun select ->
-                    expressions select |> List.collect (ungrouped (depth + 1) (nested depth scopes select))))
+                    expressions (ungrouped (depth + 1) (nested depth scopes select)) select |> List.concat))
         { Aggregates = aggregates
-          UngroupedColumns = ungrouped 0 [ 0, root ] expression }
+          UngroupedColumns = ungrouped 0 [ 0, root ] FieldList expression }
 
 let private hasOwnedAggregate store registry dbName columnIndex qualifiers expression =
     not (collectAggregateCalls registry expression).IsEmpty
@@ -8160,16 +8172,6 @@ let private tryStoredInterval store (table: Table) allowed forced predicate (col
             Some { SourceColumns = table.Columns
                    SourceRows = if useIndex then intervalRows table slices else List.ofSeq table.RowsArray
                    RangeAccesses = if hasWarnings then [ NumericIntervalProbe(pushed, report) ] else [] })
-
-// JOIN conditions belong to their respective sources and are handled separately.
-let private mapSelectClauses map (select: SelectStmt) =
-    [ for expression in Option.toList select.Where do yield map WhereClause expression
-      for expression in Option.toList select.Having do yield map HavingClause expression
-      for expression in select.GroupBy do yield map GroupStatement expression
-      for expression, _ in select.OrderBy do yield map OrderClause expression ]
-
-let private selectBlockExpressions (select: SelectStmt) =
-    (select.Projections |> List.map _.Expression) @ mapSelectClauses (fun _ expression -> expression) select
 
 let private indexReadExpressions (select: SelectStmt) =
     selectBlockExpressions select @ (select.Joins |> List.map _.On)
@@ -25943,24 +25945,12 @@ and private validateOnlyFullGroupBy
     : Result<unit, EvalError> =
     let columnIndex = columnIndexOf columns
 
-    let tryQualifiedPosition (qualifier: string) (name: string) =
-        qualifiers
-        |> Map.tryFind (qualifier.ToLowerInvariant())
-        |> Option.bind (fun (sourceColumns, offset) ->
-            sourceColumns
-            |> List.tryFindIndex (fun column -> equalsIgnoreCase column.Name name)
-            |> Option.map ((+) offset))
-
-    let tryColumnPosition =
-        function
-        | QualifiedCol(qualifier, name) -> tryQualifiedPosition qualifier name
+    let tryColumnPosition = function
+        | QualifiedCol(qualifier, name) -> tryQualifiedColumnPosition qualifiers qualifier name |> Option.map fst
         | Col name ->
-            columns
-            |> List.indexed
-            |> List.filter (fun (_, column) -> equalsIgnoreCase column.Name name)
-            |> function
-                | [ (position, _) ] -> Some position
-                | _ -> None
+            match Map.tryFind (name.ToLowerInvariant()) columnIndex with
+            | Some [ position ] -> Some position
+            | _ -> None
         | _ -> None
 
     let expressionColumns expr =
@@ -26103,8 +26093,8 @@ and private validateOnlyFullGroupBy
                 None
                 expr
             |> Option.orElseWith (fun () ->
-                (bindNestedAggregates store registry dbName (columnIndexOf columns) qualifiers expr).UngroupedColumns
-                |> List.tryPick (fun reference ->
+                (bindNestedAggregates store registry dbName columnIndex qualifiers expr).UngroupedColumns
+                |> List.tryPick (fun (_, reference) ->
                     tryColumnPosition reference |> Option.filter (fun position -> not (Set.contains position determined))))
 
     let groupingError clause index groupExprs determined expr =
