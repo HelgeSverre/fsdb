@@ -5300,6 +5300,25 @@ let tests =
               | Ok(_, rows) -> Expect.equal (List.length rows) 1 "the WAL subscriber persisted the same insert"
               | Error e -> failtestf "expected table 't' to reload from the WAL, got %A" e
 
+          testCase "rows of one INSERT enter the same indexes as rows added one at a time"
+          <| fun _ ->
+              let indexesAfter statements =
+                  let db = Fsdb.Db.create ()
+                  let conn = Fsdb.Db.connect db
+                  conn.Query "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, s VARCHAR(9), KEY(s), KEY d (s DESC, u), KEY p (s(1)))" |> ignore
+                  for sql in statements do
+                      match conn.Query sql with
+                      | Err(code, message) -> failtestf "%s failed (%d): %s" sql code message
+                      | _ -> ()
+                  let table = db.Store.Catalog.[defaultDatabase].["t"]
+                  table.UniqueIndex, table.SecondaryIndex, table.SecondaryOrder |> Map.map (fun _ entries -> List.ofSeq entries)
+
+              let rows = [ "(3,1,'b')"; "(1,2,'B')"; "(2,NULL,NULL)"; "(3,9,'dup')"; "(4,1,'dup')"; "(5,3,'a')"; "(6,NULL,'b')" ]
+              Expect.equal
+                  (indexesAfter [ "INSERT IGNORE INTO t VALUES " + String.concat "," rows ])
+                  (indexesAfter (rows |> List.map (sprintf "INSERT IGNORE INTO t VALUES %s")))
+                  "unique, secondary and ordered entries"
+
           testCase "recovery builds the same indexes that live writes maintain"
           <| fun _ ->
               let dir = tempDataDir ()

@@ -1671,6 +1671,17 @@ type private StoredTrigger =
 
 type private StoredCheck = SystemCatalog.Check.Entry
 
+type private ParsedTriggerBody = Result<StoredProgram.Statement list, string>
+
+// A BEFORE trigger runs once per row. Its catalog row owns the body string,
+// so the parsed form lives exactly as long as that definition.
+let private triggerBodies = ConditionalWeakTable<string, ConcurrentDictionary<string, ParsedTriggerBody>>()
+
+let private parsedTriggerBody (trigger: StoredTrigger) : ParsedTriggerBody =
+    triggerBodies
+        .GetValue(trigger.Body, fun _ -> ConcurrentDictionary())
+        .GetOrAdd(trigger.SqlMode, fun mode -> StoredProgram.parseTrigger (SqlMode.parserOptionsFor mode) trigger.Body)
+
 type private ViewColumnDescriptor =
     { Column: ColumnDef
       NumericParts: (int * int) option
@@ -35905,7 +35916,7 @@ let triggerWriteDatabases (store: Store) (dbName: string) (tableName: string) : 
             afterInsertTriggers store db table
             |> List.fold
                 (fun (seen, databases) trigger ->
-                    match StoredProgram.parseTrigger (SqlMode.parserOptionsFor trigger.SqlMode) trigger.Body with
+                    match parsedTriggerBody trigger with
                     | Ok statements ->
                         statements
                         |> List.collect (bodyTargets db)
@@ -36566,7 +36577,7 @@ let rec private executeAsWithViewSources
             // MySQL rejects every trigger before firing any row when its body
             // writes a table targeted by the invoking statement.
             let checkBody trigger =
-                match StoredProgram.parseTrigger (SqlMode.parserOptionsFor trigger.SqlMode) trigger.Body with
+                match parsedTriggerBody trigger with
                 | Result.Error msg -> Result.Error(Err(1064, sprintf "Trigger '%s' body has a syntax error: %s" trigger.Name msg))
                 | Result.Ok bodyStatements ->
                     let dmlStatements = bodyStatements |> List.collect StoredProgram.sqlStatements
@@ -40803,7 +40814,7 @@ let rec private executeAsWithViewSources
                                 let database = reference.Database |> Option.defaultValue dbName
                                 triggersFor snapshot database reference.Table "BEFORE" "UPDATE"
                                 |> List.collect (fun trigger ->
-                                    StoredProgram.parseTrigger (SqlMode.parserOptionsFor trigger.SqlMode) trigger.Body
+                                    parsedTriggerBody trigger
                                     |> Result.defaultValue []
                                     |> List.collect StoredProgram.sqlStatements
                                     |> List.choose (function SetTriggerNew(column, _) -> Some column | _ -> None))
@@ -44416,7 +44427,7 @@ let private isolatedWrite store database name events =
 let private lockedUpdateExpressions store registry database name update =
     let tracked expression = not (Expression.exists (untrackedRead registry) expression)
     let simpleTrigger (trigger: StoredTrigger) =
-        match StoredProgram.parseTrigger (SqlMode.parserOptionsFor trigger.SqlMode) trigger.Body with
+        match parsedTriggerBody trigger with
         | Ok [ StoredProgram.Sql(SetTriggerNew(_, expression)) ] -> tracked expression
         | _ -> false
 

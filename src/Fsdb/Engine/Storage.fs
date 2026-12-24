@@ -4017,6 +4017,51 @@ let private reindexRow
 
     uniqueIndex, secondaryIndex, secondaryOrder
 
+/// Adds the rows of one statement to the secondary indexes together. Buckets
+/// are rewritten once per key and ordered nodes are copied once per batch.
+let private indexAddedRows
+    (columns: ColumnDef list)
+    (uniqueGroups: IndexKeyGroup list)
+    (secondaryGroups: IndexKeyGroup list)
+    (added: (RowId * Value[]) list)
+    (secondaryIndex: Map<string, Map<string, Set<RowId>>>)
+    (secondaryOrder: SecondaryOrder)
+    : Map<string, Map<string, Set<RowId>>> * SecondaryOrder =
+    let addToBuckets (group: IndexKeyGroup) buckets =
+        let changed = Dictionary<string, Set<RowId>>(StringComparer.Ordinal)
+
+        for rowId, row in added do
+            let key = encodeIndexKey columns group row
+            let rows =
+                match changed.TryGetValue key with
+                | true, rows -> rows
+                | _ -> Map.tryFind key buckets |> Option.defaultValue Set.empty
+            changed.[key] <- Set.add rowId rows
+
+        changed |> Seq.fold (fun buckets (KeyValue(key, rows)) -> Map.add key rows buckets) buckets
+
+    let addToOrder (group: IndexKeyGroup) (entries: ImmutableSortedSet<SecondaryOrderEntry>) =
+        let collations = group.Indices |> List.map (fun index -> columns.[index].Collation)
+        let builder = entries.ToBuilder()
+
+        for rowId, row in added do
+            builder.Add
+                { CollationNames = collations
+                  Directions = group.Directions
+                  Values = indexValues columns group row
+                  RowId = rowId }
+            |> ignore
+
+        builder.ToImmutable()
+
+    let update change indexes (group: IndexKeyGroup) = updateNamedGroup group.Name (change group) indexes
+
+    secondaryGroups |> List.fold (update addToBuckets) secondaryIndex,
+    uniqueGroups @ secondaryGroups
+    |> maintainedOrderGroups columns
+    |> List.filter usesSecondaryOrder
+    |> List.fold (update addToOrder) secondaryOrder
+
 let private publishRowsWithDocumentRules rulesFor (before: Table) (after: Table) : Table =
     let compactedRows = after.RowsArray.CompactIfNeeded()
 
@@ -12991,6 +13036,14 @@ let private insertCore
             && not (foreignKeyLookups |> Map.containsKey foreignKey.Name))
 
     let rows = table.RowsArray.ToBuilder()
+
+    // Only unique keys are read while the batch runs. An index expression
+    // reports its diagnostics against the row being inserted, so it cannot wait.
+    let indexesTogether =
+        rowsIn |> List.truncate 2 |> List.length > 1
+        && uniqueGroups @ secondaryGroups |> List.forall (fun group -> group.Transforms |> List.forall Option.isNone)
+
+    let acceptedIds = ResizeArray<RowId * Value[]>()
     let step rowNumber stateResult (rowValues: Value list) =
         stateResult
         |> Result.bind (fun state ->
@@ -13077,15 +13130,22 @@ let private insertCore
 
                     let rowId = rows.Add candidate
                     let uniqueIndex, secondaryIndex, secondaryOrder =
-                        reindexRow
-                            table.Columns
-                            uniqueGroups
-                            secondaryGroups
-                            None
-                            (Some(rowId, candidate))
-                            state.UniqueIndex
-                            state.SecondaryIndex
+                        if indexesTogether then
+                            reindexUniqueRow table.Columns uniqueGroups None (Some(rowId, candidate)) state.UniqueIndex,
+                            state.SecondaryIndex,
                             state.SecondaryOrder
+                        else
+                            reindexRow
+                                table.Columns
+                                uniqueGroups
+                                secondaryGroups
+                                None
+                                (Some(rowId, candidate))
+                                state.UniqueIndex
+                                state.SecondaryIndex
+                                state.SecondaryOrder
+
+                    if indexesTogether then acceptedIds.Add(rowId, candidate)
 
                     Ok
                         { state with
@@ -13120,6 +13180,12 @@ let private insertCore
         let nextAutoId = max state.NextAutoId reservedAutoNext
         let ignoredErrors = List.rev state.IgnoredErrorsRev
 
+        let secondaryIndex, secondaryOrder =
+            if indexesTogether then
+                indexAddedRows table.Columns uniqueGroups secondaryGroups (List.ofSeq acceptedIds) state.SecondaryIndex state.SecondaryOrder
+            else
+                state.SecondaryIndex, state.SecondaryOrder
+
         advanceAutoIncrementCounter store dbName table.OriginalName nextAutoId
         let table' =
             publishRows table
@@ -13127,8 +13193,8 @@ let private insertCore
                     RowsArray = rows.DrainToImmutable()
                     NextAutoId = nextAutoId
                     UniqueIndex = state.UniqueIndex
-                    SecondaryIndex = state.SecondaryIndex
-                    SecondaryOrder = state.SecondaryOrder }
+                    SecondaryIndex = secondaryIndex
+                    SecondaryOrder = secondaryOrder }
 
         Map.add tableKey table' db,
         { LastInsertId = Option.defaultValue 0L firstAssigned
