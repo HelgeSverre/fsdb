@@ -19274,6 +19274,22 @@ let tests =
               | Err(1235, _) -> ()
               | other -> failtestf "expected 1235, got %A" other
 
+          testCase "referential actions find children by index, by scan and by collation"
+          <| fun _ ->
+              expectMySqlResults
+                  [ "CREATE TABLE fp(k VARCHAR(10) PRIMARY KEY, u INT UNIQUE)", Affected 0UL
+                    "CREATE TABLE fc(id INT PRIMARY KEY, k VARCHAR(20), u INT, FOREIGN KEY(k) REFERENCES fp(k) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY(u) REFERENCES fp(u) ON DELETE SET NULL ON UPDATE SET NULL)", Affected 0UL
+                    "CREATE TABLE fg(a INT, b INT, PRIMARY KEY(a,b), FOREIGN KEY(a) REFERENCES fc(id) ON DELETE CASCADE)", Affected 0UL
+                    "INSERT INTO fp VALUES('a',1),('b',2),('c',3),('d',4)", Affected 4UL
+                    "INSERT INTO fc VALUES(1,'A',2),(2,'B',1),(3,'c',1),(4,NULL,3)", Affected 4UL
+                    "INSERT INTO fg VALUES(1,1),(1,2),(2,1),(4,1)", Affected 4UL
+                    "UPDATE fp SET k='z' WHERE k='b'", Affected 1UL
+                    "UPDATE fp SET u=13 WHERE k='c'", Affected 1UL
+                    "DELETE FROM fp WHERE k IN('a','z')", Affected 2UL
+                    "SELECT id,k,COALESCE(u,'-') FROM fc WHERE id=3", rows [ [ "3"; "c"; "-" ] ]
+                    "SELECT COUNT(*) FROM fc", rows [ [ "2" ] ]
+                    "SELECT * FROM fg", rows [ [ "4"; "1" ] ] ]
+
           testCase "SHOW filters evaluate WHERE over the displayed columns"
           <| fun _ ->
               let run =

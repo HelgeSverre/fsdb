@@ -52,8 +52,8 @@ cases are unverified and may or may not differ.
 
 Ranked by expected disruption, not by effort:
 
-1. Performance that degrades with table size: deletes ([#208](https://github.com/HelgeSverre/fsdb/issues/208)), outer-join
-   filters ([#209](https://github.com/HelgeSverre/fsdb/issues/209)), WAL rotation ([#210](https://github.com/HelgeSverre/fsdb/issues/210)) and recovery ([#211](https://github.com/HelgeSverre/fsdb/issues/211)).
+1. Performance that degrades with table size: outer-join filters ([#209](https://github.com/HelgeSverre/fsdb/issues/209)),
+   WAL rotation ([#210](https://github.com/HelgeSverre/fsdb/issues/210)) and recovery ([#211](https://github.com/HelgeSverre/fsdb/issues/211)).
 2. Durable write throughput with concurrent writers.
 3. Memory-bound datasets ([#216](https://github.com/HelgeSverre/fsdb/issues/216)).
 4. Replication ([#227](https://github.com/HelgeSverre/fsdb/issues/227)).
@@ -240,7 +240,6 @@ here instead of copying a history of runs.
 
 | Area | Current state |
 |---|---|
-| Deletes | Cost grows with table size, even by primary key ([#208](https://github.com/HelgeSverre/fsdb/issues/208)) |
 | Outer joins | Filters on the preserved table do not narrow the join ([#209](https://github.com/HelgeSverre/fsdb/issues/209)) |
 | WAL rotation | Blocks all writes while indexes are rebuilt ([#210](https://github.com/HelgeSverre/fsdb/issues/210)) |
 | Recovery | Builds secondary indexes three times ([#211](https://github.com/HelgeSverre/fsdb/issues/211)) |

@@ -37136,7 +37136,7 @@ let rec private executeAsWithViewSources
             |> Result.bind (fun () ->
                 // Only the attempted deletion can be ignored; BEFORE effects survive a rejected row.
                 let deletion =
-                    match initialRestriction row with
+                    match initialRestriction (rowId, row) with
                     | Some error -> Error error
                     | None -> deleteRowsCandidates runStore db table [ rowId, row ] (fun _ -> Ok true)
                 match deletion with

@@ -13413,6 +13413,91 @@ let private referencingForeignKeysInDatabase (db: Database) (parentKey: string) 
         |> List.filter (fun fk -> fk.RefDatabase.IsNone && normalizeTableName fk.RefTable = parentKey)
         |> List.map (fun fk -> childKey, fk))
 
+/// Finds the child rows that reference any of `parentRows`, in row-store
+/// order. Columns stored alike share one key encoding, so the child's index
+/// or one hashed scan answers; other pairs compare each row by type.
+let private referencingChildRows
+    (child: Table)
+    (parentColumns: ColumnDef list)
+    (columnPairs: (int * int) list)
+    (parentRows: Value[] list)
+    : (RowId * Value[]) list =
+    let childIndices = columnPairs |> List.map fst
+
+    let storedAlike (childIndex, parentIndex) =
+        let childColumn, parentColumn = child.Columns.[childIndex], parentColumns.[parentIndex]
+        let collationName (column: ColumnDef) = (Collation.findOrDefault column.Collation).Name
+
+        match childColumn.Type, parentColumn.Type with
+        | TVarchar _, TVarchar _ -> collationName childColumn = collationName parentColumn
+        | childType, parentType ->
+            childType = parentType
+            && (isIntegerKeyType childType || collationName childColumn = collationName parentColumn)
+            && not (foreignKeyNeedsRowComparison childColumn parentColumn)
+
+    if columnPairs |> List.forall storedAlike then
+        let keys =
+            parentRows
+            |> List.choose (fun parentRow ->
+                let probe = Array.create child.Columns.Length VNull
+                columnPairs |> List.iter (fun (childIndex, parentIndex) -> probe.[childIndex] <- parentRow.[parentIndex])
+                encodeConstraintKey child.Columns childIndices probe)
+            |> List.distinct
+
+        let covers (group: IndexKeyGroup) = group.Indices = childIndices && indexesWholeColumns group
+        let find (group: IndexKeyGroup) (indexes: Map<string, Map<string, _>>) =
+            Map.tryFind group.Name indexes |> Option.map (fun index -> keys |> List.choose (fun key -> Map.tryFind key index))
+
+        let indexed =
+            secondaryKeyGroups child
+            |> List.tryFind covers
+            |> Option.bind (fun group -> find group child.SecondaryIndex |> Option.map (Seq.concat >> Seq.sort))
+            |> Option.orElseWith (fun () ->
+                uniqueKeyGroups child
+                |> List.tryFind covers
+                |> Option.bind (fun group -> find group child.UniqueIndex |> Option.map Seq.sort))
+
+        match indexed with
+        | Some rowIds -> rowIds |> Seq.choose (fun rowId -> child.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row)) |> List.ofSeq
+        | None ->
+            let keys = HashSet<string>(keys, StringComparer.Ordinal)
+            child.RowsArray.Indexed
+            |> Seq.filter (fun (_, row) -> encodeConstraintKey child.Columns childIndices row |> Option.exists keys.Contains)
+            |> List.ofSeq
+    else
+        child.RowsArray.Indexed
+        |> Seq.filter (fun (_, row) ->
+            childIndices |> List.forall (fun index -> row.[index] <> VNull)
+            && parentRows |> List.exists (foreignKeyRowsMatch child.Columns parentColumns columnPairs row))
+        |> List.ofSeq
+
+/// Applies one referential action to `rows`, keeping row identities so that
+/// indexes and WAL replay address the changed rows without a rebuild.
+let private rewriteChildRows (child: Table) (rewrite: Value[] -> unit) (rows: (RowId * Value[]) list) : Table * RowUpdate list =
+    let uniqueGroups = uniqueKeyGroups child
+    let secondaryGroups = secondaryKeyGroups child
+    let builder = child.RowsArray.ToBuilder()
+
+    let changes, (index, secondaryIndex, secondaryOrder) =
+        rows
+        |> List.mapFold
+            (fun (index, secondaryIndex, secondaryOrder) (rowId, before) ->
+                let after = Array.copy before
+                rewrite after
+                builder.[rowId] <- after
+                { RowId = rowId; Before = before; After = after },
+                reindexRow child.Columns uniqueGroups secondaryGroups (Some(rowId, before)) (Some(rowId, after)) index secondaryIndex secondaryOrder)
+            (child.UniqueIndex, child.SecondaryIndex, child.SecondaryOrder)
+
+    publishRows
+        child
+        { child with
+            RowsArray = builder.DrainToImmutable()
+            UniqueIndex = index
+            SecondaryIndex = secondaryIndex
+            SecondaryOrder = secondaryOrder },
+    changes
+
 /// Whether rewriting `tableKey`'s `oldRow` into `newRow` would orphan a
 /// child row elsewhere in `db`, applying every referencing foreign key's
 /// `ON UPDATE` action first — `updateRows`/`upsertRows`'s parent-side
@@ -13483,14 +13568,9 @@ and private cascadeUpdateVisitedFrom
                                 let columnPairs = List.zip childIdxs refIdxs
                                 let alreadyVisited = visited |> Map.tryFind childAddress |> Option.defaultValue []
 
-                                let isChild (row: Value[]) =
-                                    let key = childIdxs |> List.map (fun i -> row.[i])
-
-                                    key |> List.forall ((<>) VNull)
-                                    && foreignKeyRowsMatch childTbl.Columns parentColumns columnPairs row oldRow
-                                    && not (alreadyVisited |> List.exists ((=) row))
-
-                                let matching = childTbl.RowsArray |> Seq.filter isChild |> List.ofSeq
+                                let matching =
+                                    referencingChildRows childTbl parentColumns columnPairs [ oldRow ]
+                                    |> List.filter (fun (_, row) -> not (alreadyVisited |> List.exists ((=) row)))
 
                                 if matching.IsEmpty then
                                     Ok(currentCatalog, visited, changes)
@@ -13504,42 +13584,22 @@ and private cascadeUpdateVisitedFrom
                                 else
                                     match fk.OnUpdate |> Option.map (fun s -> s.Trim().ToUpperInvariant()) with
                                     | Some "CASCADE" ->
-                                        let visited' = visited |> Map.add childAddress (alreadyVisited @ matching)
-                                        let childGroups = uniqueKeyGroups childTbl
-                                        let secondaryGroups = secondaryKeyGroups childTbl
-                                        let rows = childTbl.RowsArray.ToBuilder()
+                                        let visited' = visited |> Map.add childAddress (alreadyVisited @ List.map snd matching)
 
-                                        let rowChanges, index, secondaryIndex, secondaryOrder =
-                                            childTbl.RowsArray.Indexed
-                                            |> Seq.fold
-                                                (fun (changes, index, secondaryIndex, secondaryOrder) (rowId, row) ->
-                                                    if isChild row then
-                                                        let row' = Array.copy row
-                                                        columnPairs
-                                                        |> List.iter (fun (childIndex, parentIndex) ->
-                                                            row'.[childIndex] <-
-                                                                foreignKeyCascadeValue
-                                                                    childTbl.Columns.[childIndex]
-                                                                    parentColumns.[parentIndex]
-                                                                    newRow.[parentIndex])
-                                                        rows.[rowId] <- row'
-                                                        let index, secondaryIndex, secondaryOrder = reindexRow childTbl.Columns childGroups secondaryGroups (Some(rowId, row)) (Some(rowId, row')) index secondaryIndex secondaryOrder
-                                                        { RowId = rowId
-                                                          Before = row
-                                                          After = row' }
-                                                        :: changes,
-                                                        index,
-                                                        secondaryIndex,
-                                                        secondaryOrder
-                                                    else
-                                                        changes, index, secondaryIndex, secondaryOrder)
-                                                ([], childTbl.UniqueIndex, childTbl.SecondaryIndex, childTbl.SecondaryOrder)
+                                        let updatedChild, rowChanges =
+                                            matching
+                                            |> rewriteChildRows childTbl (fun row ->
+                                                for childIndex, parentIndex in columnPairs do
+                                                    row.[childIndex] <-
+                                                        foreignKeyCascadeValue
+                                                            childTbl.Columns.[childIndex]
+                                                            parentColumns.[parentIndex]
+                                                            newRow.[parentIndex])
 
-                                        let updatedChild = publishRows childTbl { childTbl with RowsArray = rows.DrainToImmutable(); UniqueIndex = index; SecondaryIndex = secondaryIndex; SecondaryOrder = secondaryOrder }
                                         let updatedCatalog = setCatalogTable childAddress updatedChild currentCatalog
-                                        let changes' = changes |> Map.add childAddress ((changes |> Map.tryFind childAddress |> Option.defaultValue []) @ List.rev rowChanges)
+                                        let changes' = changes |> Map.add childAddress ((changes |> Map.tryFind childAddress |> Option.defaultValue []) @ rowChanges)
 
-                                        List.rev rowChanges
+                                        rowChanges
                                         |> List.fold
                                             (fun acc change ->
                                                 acc
@@ -13559,35 +13619,14 @@ and private cascadeUpdateVisitedFrom
                                         match childIdxs |> List.tryFind (fun i -> not childTbl.Columns.[i].Nullable) with
                                         | Some i -> Error(NotNullViolation childTbl.Columns.[i].Name)
                                         | None ->
-                                            let childGroups = uniqueKeyGroups childTbl
-                                            let secondaryGroups = secondaryKeyGroups childTbl
-                                            let rows = childTbl.RowsArray.ToBuilder()
+                                            let updatedChild, rowChanges =
+                                                matching
+                                                |> rewriteChildRows childTbl (fun row -> childIdxs |> List.iter (fun index -> row.[index] <- VNull))
 
-                                            let rowChanges, index, secondaryIndex, secondaryOrder =
-                                                childTbl.RowsArray.Indexed
-                                                |> Seq.fold
-                                                    (fun (changes, index, secondaryIndex, secondaryOrder) (rowId, row) ->
-                                                        if isChild row then
-                                                            let row' = Array.copy row
-                                                            childIdxs |> List.iter (fun i -> row'.[i] <- VNull)
-                                                            rows.[rowId] <- row'
-                                                            let index, secondaryIndex, secondaryOrder = reindexRow childTbl.Columns childGroups secondaryGroups (Some(rowId, row)) (Some(rowId, row')) index secondaryIndex secondaryOrder
-                                                            { RowId = rowId
-                                                              Before = row
-                                                              After = row' }
-                                                            :: changes,
-                                                            index,
-                                                            secondaryIndex,
-                                                            secondaryOrder
-                                                        else
-                                                            changes, index, secondaryIndex, secondaryOrder)
-                                                    ([], childTbl.UniqueIndex, childTbl.SecondaryIndex, childTbl.SecondaryOrder)
-
-                                            let updatedChild = publishRows childTbl { childTbl with RowsArray = rows.DrainToImmutable(); UniqueIndex = index; SecondaryIndex = secondaryIndex; SecondaryOrder = secondaryOrder }
                                             let updatedCatalog = setCatalogTable childAddress updatedChild currentCatalog
-                                            let changes' = changes |> Map.add childAddress ((changes |> Map.tryFind childAddress |> Option.defaultValue []) @ List.rev rowChanges)
+                                            let changes' = changes |> Map.add childAddress ((changes |> Map.tryFind childAddress |> Option.defaultValue []) @ rowChanges)
 
-                                            Ok(updatedCatalog, visited |> Map.add childAddress (alreadyVisited @ matching), changes')
+                                            Ok(updatedCatalog, visited |> Map.add childAddress (alreadyVisited @ List.map snd matching), changes')
                                     | _ -> Error(foreignKeyRestrict currentCatalog childAddress fk))
 
         referencingForeignKeys catalog parent |> List.fold checkOne (Ok(catalog, visited, changes))
@@ -13938,28 +13977,18 @@ let rec private cascadeDeleteVisited
     (visited: Map<TableAddress, RowRemoval list>)
     (blanked: Map<TableAddress, RowUpdate list>)
     (address: TableAddress)
-    (toDelete: Value[] list)
+    (toDelete: (RowId * Value[]) list)
     : Result<Catalog * Map<TableAddress, RowRemoval list> * Map<TableAddress, RowUpdate list>, StorageError> =
     let alreadyVisited = visited |> Map.tryFind address |> Option.defaultValue []
 
     let table = tryCatalogTable address catalog |> Option.get
 
-    let removals, _ =
-        table.RowsArray.Indexed
-        |> Seq.fold
-            (fun (removed, pending) (rowId, row) ->
-                if alreadyVisited |> List.exists (fun prior -> prior.RowId = rowId) then
-                    removed, pending
-                else
-                    match pending |> List.tryFindIndex ((=) row) with
-                    | Some pendingIndex ->
-                        { RowId = rowId; Row = row } :: removed,
-                        List.removeAt pendingIndex pending
-                    | None -> removed, pending)
-            ([], toDelete)
+    let removals =
+        let visitedIds = HashSet<RowId>(alreadyVisited |> Seq.map _.RowId)
 
-    let removals = List.rev removals
-    let toDelete = removals |> List.map _.Row
+        toDelete
+        |> List.choose (fun (rowId, row) ->
+            if visitedIds.Contains rowId then None else Some { RowId = rowId; Row = row })
 
     let removeFrom currentCatalog =
         let t = tryCatalogTable address currentCatalog |> Option.get
@@ -14005,13 +14034,10 @@ let rec private cascadeDeleteVisited
                     | _, Error _ -> Ok(currentCatalog, visited, blanked) // stale FK metadata — see `checkFkParents`'s note.
                     | Ok childIdxs, Ok refIdxs ->
                         let columnPairs = List.zip childIdxs refIdxs
-                        let isChild (row: Value[]) =
-                            let key = childIdxs |> List.map (fun i -> row.[i])
-
-                            key |> List.forall ((<>) VNull)
-                            && (toDelete |> List.exists (foreignKeyRowsMatch childTbl.Columns table.Columns columnPairs row))
-
-                        let matching = childTbl.RowsArray |> Seq.filter isChild |> List.ofSeq
+                        let matching =
+                            removals
+                            |> List.map _.Row
+                            |> referencingChildRows childTbl table.Columns columnPairs
 
                         if matching.IsEmpty then
                             Ok(currentCatalog, visited, blanked)
@@ -14022,38 +14048,14 @@ let rec private cascadeDeleteVisited
                                 match childIdxs |> List.tryFind (fun i -> not childTbl.Columns.[i].Nullable) with
                                 | Some i -> Error(NotNullViolation childTbl.Columns.[i].Name)
                                 | None ->
-                                    let childGroups = uniqueKeyGroups childTbl
-                                    let secondaryGroups = secondaryKeyGroups childTbl
-
-                                    // Blanking retains row identities, so indexes and WAL
-                                    // replay can address the changed rows without a rebuild.
-                                    let rows = childTbl.RowsArray.ToBuilder()
-
-                                    let changes, index, secondaryIndex, secondaryOrder =
-                                        childTbl.RowsArray.Indexed
-                                        |> Seq.fold
-                                            (fun (changes, index, secondaryIndex, secondaryOrder) (rowId, row) ->
-                                                if isChild row then
-                                                    let row' = Array.copy row
-                                                    childIdxs |> List.iter (fun i -> row'.[i] <- VNull)
-                                                    rows.[rowId] <- row'
-                                                    let index, secondaryIndex, secondaryOrder = reindexRow childTbl.Columns childGroups secondaryGroups (Some(rowId, row)) (Some(rowId, row')) index secondaryIndex secondaryOrder
-                                                    { RowId = rowId
-                                                      Before = row
-                                                      After = row' }
-                                                    :: changes,
-                                                    index,
-                                                    secondaryIndex,
-                                                    secondaryOrder
-                                                else
-                                                    changes, index, secondaryIndex, secondaryOrder)
-                                            ([], childTbl.UniqueIndex, childTbl.SecondaryIndex, childTbl.SecondaryOrder)
+                                    let child, changes =
+                                        matching
+                                        |> rewriteChildRows childTbl (fun row -> childIdxs |> List.iter (fun index -> row.[index] <- VNull))
 
                                     let blanked =
                                         blanked
-                                        |> Map.add childAddress ((blanked |> Map.tryFind childAddress |> Option.defaultValue []) @ List.rev changes)
+                                        |> Map.add childAddress ((blanked |> Map.tryFind childAddress |> Option.defaultValue []) @ changes)
 
-                                    let child = publishRows childTbl { childTbl with RowsArray = rows.DrainToImmutable(); UniqueIndex = index; SecondaryIndex = secondaryIndex; SecondaryOrder = secondaryOrder }
                                     Ok(setCatalogTable childAddress child currentCatalog, visited, blanked)
                             | _ -> Error(foreignKeyRestrict currentCatalog childAddress fk))
 
@@ -14069,7 +14071,7 @@ let private cascadeDelete
     (checkFks: bool)
     (catalog: Catalog)
     (address: TableAddress)
-    (toDelete: Value[] list)
+    (toDelete: (RowId * Value[]) list)
     : Result<Catalog * Map<TableAddress, RowRemoval list> * Map<TableAddress, RowUpdate list>, StorageError> =
     if List.isEmpty toDelete then
         Ok(catalog, Map.empty, Map.empty)
@@ -14078,7 +14080,7 @@ let private cascadeDelete
 
 /// A multi-target ignored delete checks restrictions against the statement's
 /// original row set, even when another target deletes the child first.
-let foreignKeyDeleteRestriction (catalog: Catalog) dbName tableName : Value[] -> StorageError option =
+let foreignKeyDeleteRestriction (catalog: Catalog) dbName tableName : RowId * Value[] -> StorageError option =
     let address = tableAddress dbName tableName
     if referencingForeignKeys catalog address |> List.isEmpty then
         fun _ -> None
@@ -14185,15 +14187,13 @@ let private replaceRowsCore
                                                         Some(rowId, existing), []
                                                     | DisplaceRows conflicts -> None, conflicts
 
-                                                let deletedConflicts = deletedMatches |> List.map snd
-
-                                                cascadeDelete store.ForeignKeyChecks catalog address deletedConflicts
+                                                cascadeDelete store.ForeignKeyChecks catalog address deletedMatches
                                                 |> Result.bind (fun (deletedCatalog, removed, blanked) ->
                                                     let target = tryCatalogTable address deletedCatalog |> Option.get
                                                     let candidateTable, writeEvent =
                                                         writeInsertCandidate dbName tableName target nextAutoId' optimizedConflict candidate
                                                     let target' = publishRows target candidateTable
-                                                    let weight = deletedConflicts.Length + insertWeight writeEvent
+                                                    let weight = deletedMatches.Length + insertWeight writeEvent
 
                                                     let updatedCatalog = setCatalogTable address target' deletedCatalog
 
@@ -15289,7 +15289,7 @@ let private deleteRowsCore
                     |> Option.defaultWith (fun () -> table.RowsArray.Indexed |> List.ofSeq)
 
                 rows
-                |> traverse (fun (rowId, row) -> predicate rowId row |> Result.map (fun keep -> keep, row))
+                |> traverse (fun (rowId, row) -> predicate rowId row |> Result.map (fun keep -> keep, (rowId, row)))
                 |> Result.bind (fun flagged ->
                     let toDelete = flagged |> List.filter fst |> List.map snd
 
