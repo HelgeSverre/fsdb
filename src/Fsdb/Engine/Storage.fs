@@ -3909,16 +3909,22 @@ let private updateNamedGroup name update groups =
     let group = groups |> Map.find name |> update
     Map.add name group groups
 
-let private rowKeyUnchanged removed added keyOf =
+let private rowKeyUnchanged (group: IndexKeyGroup) removed added keyOf =
+    // Rewritten rows keep the stored value of every column they do not assign.
+    let sharesKeyValues (before: Value[]) (after: Value[]) =
+        group.Transforms |> List.forall Option.isNone
+        && group.Indices |> List.forall (fun index -> obj.ReferenceEquals(before.[index], after.[index]))
+
     match removed, added with
-    | Some(removedId, before), Some(addedId, after) ->
+    | Some(removedId: RowId, before), Some(addedId, after) ->
         removedId = addedId
-        && withoutIndexExpressionDiagnostics (fun () -> keyOf before) = keyOf after
+        && (sharesKeyValues before after
+            || withoutIndexExpressionDiagnostics (fun () -> keyOf before) = keyOf after)
     | _ -> false
 
 let private reindexUniqueRow columns (uniqueGroups: IndexKeyGroup list) removed added uniqueIndex =
     let updateUniqueGroup (keyGroup: IndexKeyGroup) group =
-        if rowKeyUnchanged removed added (encodeUniqueKey columns keyGroup) then
+        if rowKeyUnchanged keyGroup removed added (encodeUniqueKey columns keyGroup) then
             group
         else
             let group =
@@ -3969,7 +3975,7 @@ let private reindexRow
         Map.add key (Set.add rowId rows) buckets
 
     let updateSecondaryGroup (keyGroup: IndexKeyGroup) buckets =
-        if rowKeyUnchanged removed added (encodeIndexKey columns keyGroup) then
+        if rowKeyUnchanged keyGroup removed added (encodeIndexKey columns keyGroup) then
             buckets
         else
             let buckets = removed |> Option.fold (removeSecondaryRow keyGroup) buckets
@@ -3986,7 +3992,7 @@ let private reindexRow
           RowId = rowId }
 
     let updateOrderedGroup (keyGroup: IndexKeyGroup) entries =
-        if rowKeyUnchanged removed added (indexValues columns keyGroup) then
+        if rowKeyUnchanged keyGroup removed added (indexValues columns keyGroup) then
             entries
         else
             let entries =

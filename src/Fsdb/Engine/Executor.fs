@@ -1,7 +1,9 @@
 /// Executes SQL statements against Storage and returns typed result rows.
 module Fsdb.Executor
 
+open System.Collections.Concurrent
 open System.Collections.Generic
+open System.Runtime.CompilerServices
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.RegularExpressions
@@ -3438,15 +3440,38 @@ let private updatableViewOfSelectWith mutation allowHeuristicMerge forceRootMerg
 let private updatableViewOfSelect store view select =
     updatableViewOfSelectWith ColumnWrite true false store view select
 
+let private checksOf (dbName: string) (tableName: string) (rows: Value[] seq) : StoredCheck list =
+    rows
+    |> Seq.choose SystemCatalog.Check.tryRead
+    |> Seq.filter (fun check -> equalsIgnoreCase check.Schema dbName && equalsIgnoreCase check.Table tableName)
+    |> Seq.sortBy _.Ordinal
+    |> List.ofSeq
+
 let private storedChecks (store: Store) (dbName: string) (tableName: string) : StoredCheck list =
     match scan store "mysql" "check_constraints" with
     | Error _ -> []
-    | Ok(_, rows) ->
-        rows
-        |> Seq.choose SystemCatalog.Check.tryRead
-        |> Seq.filter (fun check -> equalsIgnoreCase check.Schema dbName && equalsIgnoreCase check.Table tableName)
-        |> Seq.sortBy _.Ordinal
-        |> List.ofSeq
+    | Ok(_, rows) -> checksOf dbName tableName rows
+
+type private ParsedChecks = ConcurrentDictionary<struct (string * string), (StoredCheck * Result<Expr, string>) list>
+
+// Every written row consults its table's checks. The rows of the check catalog
+// are immutable, so they identify the parsed clauses.
+let private parsedChecks = ConditionalWeakTable<RowStore<Value[]>, ParsedChecks>()
+
+let private enforcedChecks (store: Store) (dbName: string) (tableName: string) =
+    match tableSnapshot store "mysql" "check_constraints" with
+    | Error _ -> []
+    | Ok catalog ->
+        parsedChecks
+            .GetValue(catalog.RowsArray, fun _ -> ParsedChecks())
+            .GetOrAdd(
+                struct (dbName.ToLowerInvariant(), tableName.ToLowerInvariant()),
+                fun _ ->
+                    catalog.RowsArray
+                    |> checksOf dbName tableName
+                    |> List.filter _.Enforced
+                    |> List.map (fun check -> check, Parser.parseExpression check.Clause)
+            )
 
 let withCteRecursionDepth (limit: int64) (body: unit -> 'a) : 'a =
     DynamicScope.withThreadValue cteRecursionDepth (Some limit) body
@@ -8024,9 +8049,7 @@ and private isStatementStableSelect
 
         expressions |> List.forall (isStatementStableExpr store registry dbName scope)
 
-/// Prevents indirect evaluation of extension functions registered as
-/// direct-only, including definitions loaded from older persisted catalogs.
-let private shadowDirectOnly (what: string) (registry: Registry) : Registry =
+let private buildDirectOnlyShadow (what: string) (registry: Registry) : Registry =
     let shadowed =
         registry.Extensions
         |> Map.fold
@@ -8053,6 +8076,16 @@ let private shadowDirectOnly (what: string) (registry: Registry) : Registry =
             shadowed.Scalars
             |> Map.map (fun _ scalar arguments ->
                 DynamicScope.withValue directOnlyRestriction (Some what) (fun () -> scalar arguments)) }
+
+let private directOnlyShadows = ConditionalWeakTable<Registry, ConcurrentDictionary<string, Registry>>()
+
+/// Prevents indirect evaluation of extension functions registered as
+/// direct-only, including definitions loaded from older persisted catalogs.
+/// Written rows ask for this one at a time, so each registry is wrapped once.
+let private shadowDirectOnly (what: string) (registry: Registry) : Registry =
+    directOnlyShadows
+        .GetValue(registry, fun _ -> ConcurrentDictionary())
+        .GetOrAdd(what, fun what -> buildDirectOnlyShadow what registry)
 
 let private informationSchemaRequiresProcess (tableName: string) =
     tableName.StartsWith("INNODB_", System.StringComparison.OrdinalIgnoreCase)
@@ -30473,7 +30506,7 @@ let private validateCheckRow
     (columns: ColumnDef list)
     (row: Value[])
     : Result<Value[], StorageError> =
-    let checks = storedChecks store dbName table |> List.filter _.Enforced
+    let checks = enforcedChecks store dbName table
 
     if checks.IsEmpty then
         Ok row
@@ -30482,8 +30515,8 @@ let private validateCheckRow
         let ctx = contextFactory store registry dbName (columnIndexOf columns) (singleQualifier table columns) None row
 
         checks
-        |> traverse (fun check ->
-            match Parser.parseExpression check.Clause with
+        |> traverse (fun (check: StoredCheck, clause) ->
+            match clause with
             | Result.Error _ -> Error(ExpressionError(3812, sprintf "Check constraint '%s' is invalid." check.Name))
             | Result.Ok expression ->
                 withoutCteScope (fun () -> evalExpr ctx expression)
@@ -36524,6 +36557,7 @@ let rec private executeAsWithViewSources
         let chain = triggerChain.Value
 
         match scan runStore db table with
+        | _ when triggers.IsEmpty -> None
         | Error _ -> None
         | Ok(columns, _) ->
             let self = db, normalizeTableName table
