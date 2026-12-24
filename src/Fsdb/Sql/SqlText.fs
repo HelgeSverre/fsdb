@@ -5,7 +5,7 @@ open Fsdb.Ast
 open Fsdb.Value
 
 let columnType =
-    let quotedList values = values |> List.map (sprintf "'%s'") |> String.concat ","
+    let quotedList values = values |> List.map (fun (value: string) -> "'" + value.Replace("'", "''") + "'") |> String.concat ","
     let unsigned enabled = if enabled then " unsigned" else ""
 
     function
@@ -38,7 +38,7 @@ let columnType =
     | TDateTime precision -> if precision > 0 then sprintf "datetime(%d)" precision else "datetime"
     | TTimestamp precision -> if precision > 0 then sprintf "timestamp(%d)" precision else "timestamp"
     | TTime precision -> if precision > 0 then sprintf "time(%d)" precision else "time"
-    | TYear -> "year(4)"
+    | TYear -> "year"
     | TJson -> "json"
     | TGeometry GeometryCollection -> "geomcollection"
     | TGeometry kind -> geometryTypeName kind |> _.ToLowerInvariant()

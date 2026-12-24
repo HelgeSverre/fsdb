@@ -26,11 +26,9 @@ regularly with a copy of production data before relying on the backup.
 The original directory should remain untouched until the restored copy has
 been checked.
 
-The audited TablePlus Backup workflow uses native `mysqldump`, which can
-stop on a session timeout setting. Restoring a native SQL dump can stop
-on an explicit trigger definer after writing earlier statements. The
-[TablePlus findings](../torture/findings/2026-11-26-tableplus-compatibility.md#backup-and-restore-follow-up)
-record the tested workflow.
+For a logical backup of a running server, use MySQL 8.4's `mysqldump
+--single-transaction --routines --triggers --events`. The dump restores into
+fsdb or MySQL. It does not include accounts and grants.
 
 ## Upgrade a durable directory
 

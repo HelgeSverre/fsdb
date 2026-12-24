@@ -58,6 +58,19 @@ let trySemanticError (detail: string) =
         Some(1427, message)
     | "Display width out of range for column 'cast as char' (max = 4294967295)" as message ->
         Some(1439, message)
+    | message when message.StartsWith("Column '", StringComparison.Ordinal)
+                   && message.EndsWith("' in field list is ambiguous", StringComparison.Ordinal) ->
+        Some(1052, message)
+    | message when message.StartsWith("Unknown column '", StringComparison.Ordinal)
+                   && message.EndsWith("' in 'field list'", StringComparison.Ordinal) ->
+        Some(1054, message)
+    | message when message.StartsWith("Duplicate column name '", StringComparison.Ordinal) -> Some(1060, message)
+    | message when message.StartsWith("Not unique table/alias: '", StringComparison.Ordinal) -> Some(1066, message)
+    | message when message.StartsWith("In definition of view, derived table or common table expression, ", StringComparison.Ordinal) ->
+        Some(1353, message)
+    | message when message.StartsWith("Incorrect argument (should be Y or N) value: '", StringComparison.Ordinal) ->
+        Some(1525, message)
+    | "This version of fsdb doesn't yet support 'ENCRYPTION=Y'" as message -> Some(1235, message)
     | "Incorrect arguments to NAME_CONST" as message -> Some(1210, message)
     | "Incorrect parameter count in the call to native function 'NAME_CONST'" as message -> Some(1582, message)
     | message when message.StartsWith("Illegal double '", StringComparison.Ordinal)
@@ -2930,7 +2943,12 @@ let private indexOptions (kind: IndexKind) =
         else
             preturn None
 
-    parser .>>. indexVisibility
+    // InnoDB ignores the block size, and index comments are not retained.
+    let discarded =
+        (keyword "COMMENT" >>. stringLit >>% ())
+        <|> (keyword "KEY_BLOCK_SIZE" >>. optional (sym "=") >>. pint64 .>> ws >>% ())
+
+    parser .>> many discarded .>>. indexVisibility .>> many discarded
     |>> fun (parser, visible) ->
         (if kind.IsFullText then FullTextIndex parser else kind), visible
 
@@ -3166,8 +3184,17 @@ let private ignoredTableOption names =
     |> List.map keyword
     |> choice
     >>. opt (sym "=")
-    >>. identOrString
+    >>. ((pint64 .>> ws >>% ()) <|> (identOrString >>% ()))
     >>% IgnoredTableOption
+
+/// `ENCRYPTION [=] 'N'`. Data at rest is never encrypted, so 'Y' is refused.
+let private disabledEncryption: Parser<unit, unit> =
+    keyword "ENCRYPTION" >>. opt (sym "=") >>. stringLit
+    |>> fun value ->
+        match Value.toText value |> Option.defaultValue "" with
+        | "N" | "n" -> ()
+        | "Y" | "y" -> raise (SemanticParseError "This version of fsdb doesn't yet support 'ENCRYPTION=Y'")
+        | written -> raise (SemanticParseError $"Incorrect argument (should be Y or N) value: '{written}'")
 
 let private tableOptionString =
     stringLit |>> (toText >> Option.defaultValue "")
@@ -3181,7 +3208,8 @@ let private tableOption: Parser<TableOption, unit> =
           |>> TableDataDirectory
           attempt (keyword "INDEX" >>. keyword "DIRECTORY") >>. opt (sym "=") >>. tableOptionString
           |>> TableIndexDirectory
-          ignoredTableOption [ "ROW_FORMAT"; "CHECKSUM"; "DELAY_KEY_WRITE"; "PACK_KEYS" ]
+          disabledEncryption >>% IgnoredTableOption
+          ignoredTableOption [ "ROW_FORMAT"; "COMPRESSION"; "CHECKSUM"; "DELAY_KEY_WRITE"; "PACK_KEYS" ]
           ignoredTableOption
               [ "KEY_BLOCK_SIZE"
                 "STATS_PERSISTENT"
@@ -3393,8 +3421,8 @@ let private checksumTableStmt: Parser<Statement, unit> =
     .>>. opt ((keyword "QUICK" >>% true) <|> (keyword "EXTENDED" >>% false))
     |>> fun (tables, quick) -> ChecksumTables(tables, quick |> Option.defaultValue false)
 
-/// `[DEFAULT] CHARACTER SET [=] x` / `[DEFAULT] COLLATE [=] y`, in either
-/// order. Retain original spellings for diagnostics and resolve defaults at execution.
+/// `[DEFAULT] CHARACTER SET [=] x`, `[DEFAULT] COLLATE [=] y` and
+/// `[DEFAULT] ENCRYPTION [=] 'N'`, in any order. Retain original spellings for diagnostics and resolve defaults at execution.
 let private databaseOption: Parser<DatabaseCharacterOptions * SyntaxDeprecation list, unit> =
     choice
         [ attempt (
@@ -3404,6 +3432,7 @@ let private databaseOption: Parser<DatabaseCharacterOptions * SyntaxDeprecation 
           >>. opt (sym "=")
           >>. identOrString
           |>> fun charset -> { DatabaseCharacterOptions.Empty with Charset = Some charset }, charsetDeprecations charset
+          attempt (optional (keyword "DEFAULT") >>. disabledEncryption) >>% (DatabaseCharacterOptions.Empty, [])
           optional (keyword "DEFAULT") >>. keyword "COLLATE" >>. opt (sym "=") >>. identOrString
           |>> fun collation -> { DatabaseCharacterOptions.Empty with Collation = Some collation }, [] ]
 
@@ -3455,6 +3484,7 @@ let private alterDatabaseStmt: Parser<Statement, unit> =
             [ attempt (keyword "CHARACTER" >>. keyword "SET")
               keyword "CHARSET"
               keyword "COLLATE"
+              keyword "ENCRYPTION"
               keyword "DEFAULT" ]
 
     (keyword "ALTER"
@@ -3704,9 +3734,73 @@ let private insertValue: Parser<Expr, unit> =
           attempt (pchar '-' >>. ws >>. numberExpr .>> cellEnd |>> negateExpr)
           expr ]
 
+/// `VALUES (...) AS alias [(column, ...)]`.
+let private insertRowAlias: Parser<(string * string list option) option, unit> =
+    opt (keyword "AS" >>. identifier .>>. opt (between (sym "(") (sym ")") (sepBy1 identifier (sym ","))))
+
+/// Rewrites references through a row alias to proposed-row references. The
+/// alias exposes only the inserted columns, optionally under new names.
+let private bindInsertRowAlias (table: string) (columns: string list) (width: int) alias (assignments: (string * Expr) list) =
+    let equals (left: string) right = left.Equals(right, StringComparison.OrdinalIgnoreCase)
+    let semanticError message = raise (SemanticParseError message)
+
+    match alias with
+    | None -> assignments
+    | Some(alias, names: string list option) ->
+        let tableName = table.Substring(table.LastIndexOf '\000' + 1)
+        if equals alias tableName then semanticError (sprintf "Not unique table/alias: '%s'" alias)
+
+        // Without a column list, positions identify the table's columns.
+        let proposed index column =
+            if columns.IsEmpty then Lit(VInt(int64 index)) else Col column
+            |> fun reference -> FuncCall(insertRowAliasFunction, [ reference ])
+
+        let exposed =
+            match names with
+            | None -> columns |> List.mapi (fun index column -> column, proposed index column)
+            | Some names ->
+                names
+                |> List.countBy _.ToLowerInvariant()
+                |> List.iter (fun (name, count) ->
+                    if count > 1 then semanticError (sprintf "Duplicate column name '%s'" name))
+
+                if names.Length <> width then
+                    semanticError
+                        "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"
+
+                names |> List.mapi (fun index name -> name, proposed index (columns |> List.tryItem index |> Option.defaultValue name))
+
+        // The table's columns are unknown here when neither list is present.
+        let exposesTable = names.IsNone && columns.IsEmpty
+        let find name = exposed |> List.tryFind (fst >> equals name) |> Option.map snd
+        let ownColumns = if names.IsNone then Some columns else None
+
+        let bindQualified =
+            Expression.rewriteTree (function
+                | QualifiedCol(owner, name) when equals owner alias ->
+                    match find name with
+                    | Some reference -> Some reference
+                    | None when exposesTable -> Some(FuncCall(insertRowAliasFunction, [ QualifiedCol(owner, name) ]))
+                    | None -> semanticError (sprintf "Unknown column '%s.%s' in 'field list'" owner name)
+                | _ -> None)
+
+        let bindUnqualified =
+            Expression.rewrite (function
+                // Proposed-row references name the inserted columns directly.
+                | FuncCall(name, _) as reference when name = insertRowAliasFunction || equals name "VALUES" -> Some reference
+                | Col name when exposesTable || (ownColumns.IsSome && (find name).IsSome) ->
+                    semanticError (sprintf "Column '%s' in field list is ambiguous" name)
+                | Col name when (find name).IsSome && columns |> List.exists (equals name) ->
+                    semanticError (sprintf "Column '%s' in field list is ambiguous" name)
+                | Col name -> find name
+                | _ -> None)
+
+        assignments |> List.map (fun (column, expression) -> column, expression |> bindQualified |> bindUnqualified)
+
 let private insertStmt: Parser<Statement, unit> =
     let assignments = sepBy1 ((identifier .>> sym "=") .>>. expr) (sym ",")
-    let row = optional (keyword "ROW") >>. between (sym "(") (sym ")") (sepBy1 insertValue (sym ","))
+    // An empty row takes every column's default.
+    let row = optional (keyword "ROW") >>. between (sym "(") (sym ")") (sepBy insertValue (sym ","))
 
     let parenthesizedSelect =
         attempt (between (sym "(") (sym ")") selectWithCtes)
@@ -3714,33 +3808,38 @@ let private insertStmt: Parser<Statement, unit> =
         |>> fun source -> None, Choice2Of3 source
 
     let ordinarySource =
-        opt (between (sym "(") (sym ")") (sepBy1 identifier (sym ",")))
+        opt (between (sym "(") (sym ")") (sepBy identifier (sym ",")))
         .>>. choice
                  [ ((keyword "VALUES" <|> keyword "VALUE") >>. sepBy1 row (sym ",")
+                    .>>. insertRowAlias
                     .>>. opt onDuplicateKeyUpdate)
                    |>> Choice1Of3
                    (selectWithCtes .>>. opt onDuplicateKeyUpdate) |>> Choice2Of3
-                   (keyword "SET" >>. assignments .>>. opt onDuplicateKeyUpdate) |>> Choice3Of3 ]
+                   (keyword "SET" >>. assignments .>>. insertRowAlias .>>. opt onDuplicateKeyUpdate) |>> Choice3Of3 ]
 
     (keyword "INSERT" >>. (opt (keyword "IGNORE") |>> Option.isSome)
-     .>> keyword "INTO"
+     .>> optional (keyword "INTO")
      .>>. qualifiedTableName
      .>>. (parenthesizedSelect <|> ordinarySource))
     |>> fun ((ignoreDuplicates, table), (cols, branch)) ->
         let cols = cols |> Option.defaultValue []
 
         match branch with
-        | Choice1Of3(rows, onDup) -> Insert(table, cols, rows, onDup |> Option.defaultValue [], ignoreDuplicates)
+        | Choice1Of3((rows, alias), onDup) ->
+            let onDuplicate = onDup |> Option.defaultValue [] |> bindInsertRowAlias table cols rows.Head.Length alias
+            Insert(table, cols, rows, onDuplicate, ignoreDuplicates)
         | Choice2Of3(select, onDup) ->
             InsertSelect(table, cols, select, onDup |> Option.defaultValue [], ignoreDuplicates)
-        | Choice3Of3(assignments, onDup) ->
+        | Choice3Of3((assignments, alias), onDup) ->
             let columns, values = List.unzip assignments
-            Insert(table, columns, [ values ], onDup |> Option.defaultValue [], ignoreDuplicates)
+            let onDuplicate = onDup |> Option.defaultValue [] |> bindInsertRowAlias table columns columns.Length alias
+            Insert(table, columns, [ values ], onDuplicate, ignoreDuplicates)
 
 let private replaceStmt: Parser<Statement, unit> =
-    let row = optional (keyword "ROW") >>. between (sym "(") (sym ")") (sepBy1 insertValue (sym ","))
+    // An empty row takes every column's default.
+    let row = optional (keyword "ROW") >>. between (sym "(") (sym ")") (sepBy insertValue (sym ","))
     let assignments = sepBy1 ((identifier .>> sym "=") .>>. expr) (sym ",")
-    let columns = opt (between (sym "(") (sym ")") (sepBy1 identifier (sym ",")))
+    let columns = opt (between (sym "(") (sym ")") (sepBy identifier (sym ",")))
 
     let rows =
         columns
@@ -5160,6 +5259,16 @@ let private dropRoleStmt: Parser<Statement, unit> =
 // CREATE TRIGGER / DROP TRIGGER.
 // ---------------------------------------------------------------------------
 
+let private storedDefiner =
+    let currentUser =
+        keyword "CURRENT_USER"
+        .>> opt (between (sym "(") (sym ")") (preturn ()))
+        >>% CurrentDefiner
+
+    keyword "DEFINER"
+    >>. sym "="
+    >>. (attempt currentUser <|> (userRef |>> ExplicitDefiner))
+
 /// A trailing semicolon terminates CREATE TRIGGER rather than its stored body.
 let private createTriggerStmt: Parser<Statement, unit> =
     let timing = (keyword "BEFORE" >>% Before) <|> (keyword "AFTER" >>% After)
@@ -5174,8 +5283,8 @@ let private createTriggerStmt: Parser<Statement, unit> =
             <|> (keyword "PRECEDES" >>. identifier |>> Precedes)
         )
 
-    (keyword "CREATE" >>. keyword "TRIGGER"
-     >>. (opt (attempt (keyword "IF" >>. keyword "NOT" >>. keyword "EXISTS")) |>> Option.isSome)
+    (keyword "CREATE" >>. opt storedDefiner .>> keyword "TRIGGER"
+     .>>. (opt (attempt (keyword "IF" >>. keyword "NOT" >>. keyword "EXISTS")) |>> Option.isSome)
      .>>. identifier
      .>>. timing
      .>>. event
@@ -5186,9 +5295,10 @@ let private createTriggerStmt: Parser<Statement, unit> =
      .>> keyword "ROW"
      .>>. order
      .>>. manyChars anyChar)
-    |>> fun ((((((ifNotExists, name), timing), event), table), order), body) ->
+    |>> fun (((((((definer, ifNotExists), name), timing), event), table), order), body) ->
         CreateTrigger
             { Name = name
+              Definer = definer
               IfNotExists = ifNotExists
               Timing = timing
               Event = event
@@ -5223,22 +5333,12 @@ let private viewAlgorithm =
               keyword "MERGE" >>% ViewAlgorithmMerge
               keyword "TEMPTABLE" >>% ViewAlgorithmTemptable ]
 
-let private viewDefiner =
-    let currentUser =
-        keyword "CURRENT_USER"
-        .>> opt (between (sym "(") (sym ")") (preturn ()))
-        >>% CurrentViewDefiner
-
-    keyword "DEFINER"
-    >>. sym "="
-    >>. (attempt currentUser <|> (userRef |>> ExplicitViewDefiner))
-
 let private createViewStmt: Parser<Statement, unit> =
     (((keyword "CREATE"
        >>. (opt (attempt (keyword "OR" >>. keyword "REPLACE")) |>> (Option.isSome >> CreateViewDdl)))
       <|> (keyword "ALTER" >>% AlterViewDdl))
      .>>. opt (attempt viewAlgorithm)
-     .>>. opt (attempt viewDefiner)
+     .>>. opt (attempt storedDefiner)
      .>>. opt (attempt viewSecurity)
      .>> keyword "VIEW"
      .>>. qualifiedTableName

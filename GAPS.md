@@ -52,26 +52,23 @@ cases are unverified and may or may not differ.
 
 Ranked by expected disruption, not by effort:
 
-1. Silent wrong results: mixed-type `GREATEST`, `LEAST` and `BETWEEN` ([#217](https://github.com/HelgeSverre/fsdb/issues/217)),
-   and unnormalized JSON columns ([#218](https://github.com/HelgeSverre/fsdb/issues/218)).
-2. Moving data in and out: `mysqldump` ([#219](https://github.com/HelgeSverre/fsdb/issues/219)) and trigger definers ([#220](https://github.com/HelgeSverre/fsdb/issues/220)).
-3. Performance that degrades with table size: deletes ([#208](https://github.com/HelgeSverre/fsdb/issues/208)), outer-join
+1. Performance that degrades with table size: deletes ([#208](https://github.com/HelgeSverre/fsdb/issues/208)), outer-join
    filters ([#209](https://github.com/HelgeSverre/fsdb/issues/209)), WAL rotation ([#210](https://github.com/HelgeSverre/fsdb/issues/210)) and recovery ([#211](https://github.com/HelgeSverre/fsdb/issues/211)).
-4. Client compatibility: upsert row aliases ([#221](https://github.com/HelgeSverre/fsdb/issues/221)), `KILL QUERY` ([#222](https://github.com/HelgeSverre/fsdb/issues/222)) and
-   system variables ([#226](https://github.com/HelgeSverre/fsdb/issues/226)).
-5. Durable write throughput with concurrent writers.
-6. Memory-bound datasets ([#216](https://github.com/HelgeSverre/fsdb/issues/216)).
-7. Replication ([#227](https://github.com/HelgeSverre/fsdb/issues/227)).
+2. Durable write throughput with concurrent writers.
+3. Memory-bound datasets ([#216](https://github.com/HelgeSverre/fsdb/issues/216)).
+4. Replication ([#227](https://github.com/HelgeSverre/fsdb/issues/227)).
 
 ## 1. SQL statements and parser
 
 | Gap | Difference from MySQL 8.4 | Impact | Class |
 |---|---|---|---|
-| Upsert row alias | `INSERT ... AS new ON DUPLICATE KEY UPDATE` returns 1064 ([#221](https://github.com/HelgeSverre/fsdb/issues/221)) | high | refusal |
 | Partitioning | `RANGE`, `LIST` and `KEY` partitions return 1064 ([#223](https://github.com/HelgeSverre/fsdb/issues/223)). `HASH` and `LINEAR HASH` definitions work, without physical placement or pruning ([oracle](torture/findings/2026-10-07-hash-partition-reorganization.md)) | medium | refusal |
 | `FLUSH` | `FLUSH` forms act on fsdb state, not InnoDB internals | low | divergence |
 | `CHECKSUM TABLE` | Returns fsdb's own row checksum, so values differ from MySQL's | low | divergence |
 | `ALTER TABLE` execution | Changes publish one new table root. InnoDB's physical algorithms and lock durations do not exist | low | divergence |
+| Invisible columns | `INVISIBLE` columns return 1064 | low | refusal |
+| `NATIONAL` types | `NATIONAL CHAR` and `NATIONAL VARCHAR` return 1064 | low | refusal |
+| Storage options | `ROW_FORMAT`, `KEY_BLOCK_SIZE`, `STATS_*`, `COMPRESSION` and similar options, and index comments, are accepted but not kept, so `SHOW CREATE TABLE` omits them | low | divergence |
 | Storage engines | Known engine names are accepted, but every table uses the InnoDB-shaped row store and reports `InnoDB`. `DATA DIRECTORY` and `INDEX DIRECTORY` are rejected unless `NO_DIR_IN_CREATE` discards them | low | divergence |
 | Identifier case | Fixed at `lower_case_table_names=2` behavior. Modes 0 and 1 cannot be selected, and Linux MySQL defaults to 0 ([mode-matched full wire run](torture/findings/2026-10-09-identifier-case-policy.md)) | low | partial |
 | Administrative statements | `IMPORT TABLE`, `INSTALL PLUGIN`, `INSTALL COMPONENT`, `ALTER INSTANCE`, `CACHE INDEX`, `LOAD INDEX INTO CACHE`, resource groups and tablespace statements return 1064 | low | refusal |
@@ -98,7 +95,6 @@ Ranked by expected disruption, not by effort:
 
 | Gap | Difference from MySQL 8.4 | Impact | Class |
 |---|---|---|---|
-| Mixed-type comparison | `GREATEST`, `LEAST` and `BETWEEN` return wrong values or rows when strings and numbers are mixed ([#217](https://github.com/HelgeSverre/fsdb/issues/217)) | high | divergence |
 | `DECIMAL` scale | Aggregates over some mixed expressions lose scale: `SUM(COALESCE(CAST(NULL AS DECIMAL(8,2)),0))` prints `0` instead of `0.00` | low | divergence |
 | `WEIGHT_STRING()` | Returns host ICU sort keys for most collations, not MySQL's weights | low | divergence |
 | `CHAR()` diagnostics | JSON values from broader view shapes and user-defined functions, and some expression overflows, are unverified. Warnings from joins count output rows, while MySQL's row counter can restart per probe ([`CHAR()`](torture/findings/2026-10-12-char-byte-assembly.md)) | low | divergence |
@@ -124,7 +120,7 @@ Ranked by expected disruption, not by effort:
 
 | Gap | Difference from MySQL 8.4 | Impact | Class |
 |---|---|---|---|
-| JSON storage | Columns keep the input text. Duplicate keys then make functions fail with 1105, and key order, spacing and number format differ ([#218](https://github.com/HelgeSverre/fsdb/issues/218)) | high | divergence |
+| JSON `DECIMAL` | A stored JSON `DECIMAL` keeps its digits, but functions read it as `DOUBLE` | low | divergence |
 | Wide `DECIMAL` | Values beyond .NET `decimal` precision (about 28 digits) are rejected with 1264, although `DECIMAL(65)` can be declared | medium | refusal |
 | Constant negation | Some constant functions do not promote integers to `DECIMAL` as MySQL does ([oracle](torture/findings/2026-10-06-prepared-parameter-repreparation.md#constant-negation-and-mixed-integer-results)) | low | divergence |
 | Bit and hex literals | Numeric interpretation is incomplete for broader constant functions | low | divergence |
@@ -168,7 +164,7 @@ Ranked by expected disruption, not by effort:
 |---|---|---|---|
 | Durability default | Data is in memory unless `--data-dir` is set | medium (deployment) | divergence |
 | Dataset size | All rows and indexes must fit in memory ([#216](https://github.com/HelgeSverre/fsdb/issues/216)) | high (scale) | divergence |
-| Online backup | None. The server must be stopped to copy the data directory, and `mysqldump` does not work ([#219](https://github.com/HelgeSverre/fsdb/issues/219)) | high | refusal |
+| Physical backup | The server must be stopped to copy the data directory | medium | refusal |
 | Space reclamation | Deleted rows are compacted in the foreground and can scan one table root. MySQL purges in the background | low | divergence |
 | Old WAL files | Records written before `ALLOW_INVALID_DATES` was stored can replay invalid-date DDL differently. Take a snapshot before upgrading | low | divergence |
 
@@ -176,7 +172,6 @@ Ranked by expected disruption, not by effort:
 
 | Gap | Difference from MySQL 8.4 | Impact | Class |
 |---|---|---|---|
-| Trigger definer | `CREATE DEFINER=... TRIGGER` returns 1064, which stops MySQL dumps from restoring ([#220](https://github.com/HelgeSverre/fsdb/issues/220)) | high | refusal |
 | Updatable views | Direct, nested and many joined views are writable. Other source orders, CTE and set-operation compositions, expression shapes and layered security contexts are unverified ([checked layers](torture/findings/2026-10-17-checked-layered-join-view.md), [joined sources](torture/findings/2026-10-17-nested-joined-view-source.md), [outer joins](torture/findings/2026-12-15-joined-outer-view-keys.md)) | medium | partial |
 | Joined updates through views | Wider outer-join trees, nested groups and multi-target shapes are unverified | low | partial |
 | View algorithms | General read-time `MERGE` or `TEMPTABLE` choice, and hints on repeated view references, can differ | low | divergence |
@@ -205,8 +200,7 @@ Ranking also differs from MySQL's stale row estimates by design. See
 
 | Gap | Difference from MySQL 8.4 | Impact | Class |
 |---|---|---|---|
-| `KILL QUERY` | Closes the connection and rolls back its transaction. MySQL interrupts only the statement ([#222](https://github.com/HelgeSverre/fsdb/issues/222)) | high | divergence |
-| System variables | Many documented variables return 1193, including `hostname`, `server_id`, `sort_buffer_size` and `optimizer_switch`. `SET PERSIST` returns 1064 ([#226](https://github.com/HelgeSverre/fsdb/issues/226)) | high | refusal |
+| System variables | `SET PERSIST` and `RESET PERSIST` return 1064. Variables that only tune MySQL internals can be read and set but have no effect ([#226](https://github.com/HelgeSverre/fsdb/issues/226)) | medium | divergence |
 | `sql_safe_updates` | Optimizer-dependent join forms are unverified | low | partial |
 | `max_execution_time` | Broader hint contexts and very long durations are unverified ([native timeout contract](torture/findings/2026-10-08-select-timeout.md)) | low | partial |
 | Prepared variable types | Some mutation shapes and expression families do not keep the user-variable type from preparation ([evidence](torture/findings/2026-10-06-prepared-parameter-repreparation.md#direct-user-variable-references)) | medium | divergence |
@@ -230,8 +224,6 @@ Ranking also differs from MySQL's stale row estimates by design. See
 
 | Gap | Difference from MySQL 8.4 | Impact | Class |
 |---|---|---|---|
-| `mysqldump` | Stops before writing any table ([#219](https://github.com/HelgeSverre/fsdb/issues/219)) | high | refusal |
-| Routine status filters | `SHOW FUNCTION STATUS` and `SHOW PROCEDURE STATUS` ignore `LIKE` and `WHERE` ([#219](https://github.com/HelgeSverre/fsdb/issues/219)) | medium | divergence |
 | `performance_schema` and `sys` | Neither schema exists ([#225](https://github.com/HelgeSverre/fsdb/issues/225)) | medium | refusal |
 | Replication | No binlog, GTID, or source and replica channels. The WAL is not a binlog ([#227](https://github.com/HelgeSverre/fsdb/issues/227)) | architectural | refusal |
 | `INFORMATION_SCHEMA` | InnoDB memory, tablespace, compression and metrics fields are zero, NULL or empty. Spatial systems list only the supported subset | low | divergence |

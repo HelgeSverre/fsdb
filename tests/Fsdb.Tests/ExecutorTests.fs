@@ -17887,7 +17887,7 @@ let tests =
                     | other -> failtestf "expected the matching JSON row, got %A" other
 
                     match runDefault store "SELECT * FROM t JOIN JSON_TABLE(t.j, '$[*]' COLUMNS (x INT PATH '$')) jt USING (x)" with
-                    | ResultSet([ "x"; "j" ], [ [ Some "2"; Some "[1,2,3]" ] ]) -> ()
+                    | ResultSet([ "x"; "j" ], [ [ Some "2"; Some "[1, 2, 3]" ] ]) -> ()
                     | other -> failtestf "expected one coalesced x column, got %A" other
 
                 testCase "LEFT JOIN against JSON_TABLE null-pads empty and rejected expansions"

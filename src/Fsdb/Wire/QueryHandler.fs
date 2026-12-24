@@ -318,7 +318,21 @@ let private globalScopeOnlyVariables =
           "ngram_token_size"
           "mandatory_roles"
           "protocol_compression_algorithms"
-          "secure_file_priv" ]
+          "secure_file_priv"
+          "port"
+          "socket"
+          "hostname"
+          "datadir"
+          "tmpdir"
+          "server_uuid"
+          "version_compile_machine"
+          "require_secure_transport" ]
+    |> Set.union (
+        InertVariables.all
+        |> Map.filter (fun _ (scope, _) -> scope <> InertVariables.SessionAndGlobal)
+        |> Map.keys
+        |> Set.ofSeq
+    )
 
 let private readOnlySystemVariables =
     Set.ofList
@@ -329,6 +343,23 @@ let private readOnlySystemVariables =
           "innodb_ft_min_token_size"
           "ngram_token_size"
           "secure_file_priv" ]
+
+let private serverIdentityVariables =
+    Set.ofList
+        [ "port"
+          "socket"
+          "hostname"
+          "datadir"
+          "tmpdir"
+          "server_uuid"
+          "version_compile_machine"
+          "require_secure_transport" ]
+
+let private isReadOnlyVariable name =
+    serverIdentityVariables.Contains name
+    || (match Map.tryFind name InertVariables.all with
+        | Some(InertVariables.ReadOnly, _) -> true
+        | _ -> false)
 
 let private globalOnlyVariables =
     Set.union
@@ -342,8 +373,7 @@ let private globalOnlyVariables =
               "local_infile"
               "max_allowed_packet"
               "max_connections"
-              "max_prepared_stmt_count"
-              "net_write_timeout" ])
+              "max_prepared_stmt_count" ])
 
 let private conditionCount errorsOnly (session: Session) =
     if errorsOnly then session.DiagnosticsErrorCount else session.DiagnosticsCount
@@ -443,7 +473,7 @@ let private systemVariableValue (name: string) =
         match tryParseLongQueryTime value with
         | Some seconds -> Some(VDecimal seconds)
         | None -> Some(VString value)
-    | Some(value: string) when Set.contains (name.ToLowerInvariant()) numericSystemVariables ->
+    | Some(value: string) when Set.contains name numericSystemVariables || InertVariables.isNumeric name ->
         match value.ToUpperInvariant(), UInt64.TryParse value with
         | "ON", _ -> Some(VUInt 1UL)
         | "OFF", _ -> Some(VUInt 0UL)
@@ -1052,23 +1082,11 @@ let private likeSuffix (sql: string) : string option =
     let m = Regex.Match(sql, @"LIKE\s+'([^']*)'\s*$", RegexOptions.IgnoreCase)
     if m.Success then Some m.Groups.[1].Value else None
 
-/// `WHERE Variable_name = '...'` — SHOW STATUS/VARIABLES' other filter form,
-/// folded into the same name-pattern the LIKE path uses (an exact name is a
-/// wildcard-free pattern).
-let private whereVariableName (sql: string) : string option =
-    let m =
-        Regex.Match(sql, @"WHERE\s+`?Variable_name`?\s*=\s*'([^']*)'\s*$", RegexOptions.IgnoreCase)
-
-    if m.Success then Some m.Groups.[1].Value else None
-
-let private statusFilter (sql: string) : string option =
-    likeSuffix sql |> Option.orElse (whereVariableName sql)
-
 /// `SHOW [SESSION|GLOBAL] VARIABLES [LIKE 'pattern']` — the GLOBAL form
 /// reads the store-wide space (defaults + `SET GLOBAL` overrides) instead of
 /// this session's values.
 let private handleShowVariables (session: Session) (isGlobal: bool) (sql: string) : QueryResult =
-    let pattern = statusFilter sql
+    let pattern = likeSuffix sql
 
     let matches (name: string) =
         match pattern with
@@ -1089,7 +1107,11 @@ let private handleShowVariables (session: Session) (isGlobal: bool) (sql: string
         |> List.filter (fst >> matches)
         |> List.sortBy fst
         |> List.map (fun (k, v) ->
-            let value = if fullTextStopwordTableVariables.Contains k then Some(Option.defaultValue "" v) else v
+            let value =
+                match v with
+                | None when fullTextStopwordTableVariables.Contains k -> Some ""
+                | _ when Session.isBooleanVariable k -> Some(Session.booleanVariableText v)
+                | _ -> v
             [ Some k; value ])
 
     ResultSet([ "Variable_name"; "Value" ], rows)
@@ -1115,7 +1137,7 @@ let private partitionMaintenanceRe =
     Regex(@"^ALTER\s+TABLE\s+.+?\s+(?:ANALYZE|CHECK|OPTIMIZE|REPAIR)\s+PARTITION(?:\s|$)", RegexOptions.IgnoreCase)
 let private showOpenTablesRe = Regex(@"^SHOW\s+OPEN\s+TABLES(?:\s+(?:FROM|IN)\s+(\S+))?(?:\s+LIKE\s+'([^']*)')?\s*$", RegexOptions.IgnoreCase)
 let private showCreateDatabaseRe =
-    Regex(@"^SHOW\s+CREATE\s+(?:DATABASE|SCHEMA)(?:\s+IF\s+NOT\s+EXISTS)?\s+(\S+)\s*$", RegexOptions.IgnoreCase)
+    Regex(@"^SHOW\s+CREATE\s+(?:DATABASE|SCHEMA)(\s+IF\s+NOT\s+EXISTS)?\s+(\S+)\s*$", RegexOptions.IgnoreCase)
 let private showCharsetRe = Regex(@"^SHOW\s+(?:CHARACTER\s+SET|CHARSET)(\s|$)", RegexOptions.IgnoreCase)
 let private showPrivilegesRe = Regex(@"^SHOW\s+PRIVILEGES\s*$", RegexOptions.IgnoreCase)
 let private showProcesslistRe = Regex(@"^SHOW\s+(FULL\s+)?PROCESSLIST\s*$", RegexOptions.IgnoreCase)
@@ -1137,26 +1159,41 @@ let private showRoutineStatusRe =
 
 let private killRe = Regex(@"^KILL\s+(?:(QUERY|CONNECTION)\s+)?(\d+)\s*$", RegexOptions.IgnoreCase)
 
+/// Splits a SHOW statement before its WHERE clause, ignoring quoted text.
+let private splitShowWhere (sql: string) : (string * string) option =
+    let isWord index = index >= 0 && index < sql.Length && (Char.IsLetterOrDigit sql.[index] || sql.[index] = '_')
+
+    let rec find index quote =
+        if index >= sql.Length then None
+        else
+            match quote, sql.[index] with
+            | Some delimiter, '\\' when delimiter <> '`' -> find (index + 2) quote
+            | Some delimiter, current when current = delimiter -> find (index + 1) None
+            | Some _, _ -> find (index + 1) quote
+            | None, ('\'' | '"' | '`' as current) -> find (index + 1) (Some current)
+            | None, _ when String.Compare(sql, index, "WHERE", 0, 5, StringComparison.OrdinalIgnoreCase) = 0
+                           && not (isWord (index - 1)) && not (isWord (index + 5)) ->
+                Some(sql.Substring(0, index).TrimEnd(), sql.Substring(index + 5).Trim().TrimEnd(';'))
+            | None, _ -> find (index + 1) None
+
+    if sql.TrimStart().StartsWith("SHOW", StringComparison.OrdinalIgnoreCase) then find 0 None else None
+
+/// Evaluates a SHOW filter over the command's displayed columns.
+let private filterShowRows parserOptions registry (condition: string) (names: string list) (rows: string option list list) =
+    let columns = names |> List.map (fun name -> Functions.VirtualTable.text name)
+    let values () = rows |> List.map (List.map (Option.map VString >> Option.defaultValue VNull) >> Array.ofList)
+    let store = Storage.create ()
+    store.VirtualTables <- Map.ofList [ "show_rows", Functions.VirtualTable.create "show_rows" columns values ]
+
+    match Parser.parseWithOptions parserOptions ("SELECT * FROM show_rows WHERE " + condition) with
+    | Error _ -> Err(1064, "You have an error in your SQL syntax; check the manual that corresponds to your fsdb version for the right syntax to use near 'WHERE " + condition + "'")
+    | Ok statement -> Executor.execute store registry Storage.defaultDatabase (0L, 0L) false statement |> snd
+
 /// `ALTER TABLE t DISABLE|ENABLE KEYS` — a MyISAM index-maintenance toggle
 /// InnoDB itself treats as a no-op; mysqldump wraps every table's data with
 /// it (`/*!40000 ... */`), so restores need the OK.
 let private alterKeysRe =
     Regex(@"^ALTER\s+TABLE\s+(\S+)\s+(?:DISABLE|ENABLE)\s+KEYS\s*$", RegexOptions.IgnoreCase)
-
-/// `SHOW [FULL] TABLES ... WHERE ...` filters — phpMyAdmin's DisableIS
-/// listing sends `Table_type IN (...)`, mysqldump-era tooling sends
-/// `Tables_in_<db> = '...'`. Any other filter column is a real 1054, the
-/// same error MySQL gives for an unknown column in a SHOW filter.
-let private showTablesWhereTypeRe =
-    Regex(
-        @"WHERE\s+`?Table_type`?\s+(?:IN\s*\(([^)]*)\)|=\s*'([^']*)')\s*$",
-        RegexOptions.IgnoreCase
-    )
-
-let private showTablesWhereNameRe =
-    Regex(@"WHERE\s+`?Tables_in_\w+`?\s*=\s*'([^']*)'\s*$", RegexOptions.IgnoreCase)
-
-let private showTablesWhereColumnRe = Regex(@"WHERE\s+`?(\w+)`?", RegexOptions.IgnoreCase)
 
 
 /// Lifts an `InformationSchema.ShowResult` into `QueryResult` — the one spot
@@ -1201,7 +1238,7 @@ let private showCountWarningsRe = Regex(@"^SHOW\s+COUNT\(\*\)\s+WARNINGS$", Rege
 let private showCountErrorsRe = Regex(@"^SHOW\s+COUNT\(\*\)\s+ERRORS$", RegexOptions.IgnoreCase)
 
 let private showTablesRe =
-    Regex(@"^SHOW\s+(FULL\s+)?TABLES(\s+FROM\s+(\S+))?", RegexOptions.IgnoreCase)
+    Regex(@"^SHOW\s+(FULL\s+)?TABLES(\s+(?:FROM|IN)\s+(\S+))?", RegexOptions.IgnoreCase)
 
 let private handleShowTables (session: Session) (sql: string) : QueryResult =
     let m = showTablesRe.Match sql
@@ -1217,49 +1254,7 @@ let private handleShowTables (session: Session) (sql: string) : QueryResult =
         InformationSchema.showTables store.Catalog fsdbTables dbName full (likeSuffix sql)
         |> Result.map (fun (columns, rows) -> columns, visibleTableRows session dbName rows)
 
-    let typeMatch = showTablesWhereTypeRe.Match sql
-    let nameMatch = showTablesWhereNameRe.Match sql
-
-    if typeMatch.Success then
-        // Every table in a real database is a BASE TABLE and every
-        // information_schema one a SYSTEM VIEW, so the filter reduces to
-        // "does the allowed set contain this database's one type".
-        let allowed =
-            if typeMatch.Groups.[1].Success then
-                typeMatch.Groups.[1].Value.Split(',')
-                |> Array.map (fun t -> t.Trim().Trim('\''))
-                |> Array.toList
-            else
-                [ typeMatch.Groups.[2].Value ]
-            |> List.map (fun t -> t.ToUpperInvariant())
-
-        let thisDbType =
-            if dbName.ToLowerInvariant() = "information_schema" then "SYSTEM VIEW" else "BASE TABLE"
-
-        // A FULL row carries its own Table_type (the `fsdb` schema mixes
-        // SYSTEM VIEW overlay tables with BASE TABLE real ones), so filter
-        // per row when it's there and fall back to the per-database type
-        // for the bare name-only shape.
-        result
-        |> Result.map (fun (cols, rows) ->
-            cols,
-            rows
-            |> List.filter (fun row ->
-                match row with
-                | [ _; Some t ] -> List.contains (t.ToUpperInvariant()) allowed
-                | _ -> List.contains thisDbType allowed))
-        |> showResult
-    elif nameMatch.Success then
-        let wanted = nameMatch.Groups.[1].Value
-
-        result
-        |> Result.map (fun (cols, rows) -> cols, rows |> List.filter (fun row -> List.tryHead row = Some(Some wanted)))
-        |> showResult
-    elif showTablesWhereColumnRe.IsMatch sql then
-        let column = (showTablesWhereColumnRe.Match sql).Groups.[1].Value
-        Err(1054, sprintf "Unknown column '%s' in 'where clause'" column)
-    else
-        result |> showResult
+    showResult result
 
 let private handleShowDatabases (session: Session) (sql: string) : QueryResult =
     let store = Session.currentStore session
@@ -1289,24 +1284,7 @@ let private catalogWithOverlay (session: Session) (dbName: string) (table: strin
         catalog
 
 let private showColumnsRe =
-    Regex(@"^SHOW\s+(FULL\s+)?COLUMNS\s+FROM\s+(\S+)(\s+FROM\s+(\S+))?", RegexOptions.IgnoreCase)
-
-let private showColumnsFieldFilterRe =
-    Regex(
-        @"\s+WHERE\s+`?Field`?\s*=\s*(?<value>'(?:\\.|''|[^'])*')\s*$",
-        RegexOptions.IgnoreCase ||| RegexOptions.NonBacktracking,
-        Limits.regexpMatchTimeout
-    )
-
-let private showColumnsFieldFilter (sql: string) =
-    let matched = showColumnsFieldFilterRe.Match sql
-
-    if not matched.Success then
-        None
-    else
-        match Parser.parseExpression matched.Groups.["value"].Value with
-        | Ok(LiteralValue(VString field)) -> Some field
-        | _ -> None
+    Regex(@"^SHOW\s+(FULL\s+)?(?:COLUMNS|FIELDS)\s+(?:FROM|IN)\s+(\S+)(\s+(?:FROM|IN)\s+(\S+))?", RegexOptions.IgnoreCase)
 
 let private describeRe = Regex(@"^(?:DESCRIBE|DESC)\s+(\S+)\s*$", RegexOptions.IgnoreCase)
 
@@ -1316,22 +1294,7 @@ let private showCreateViewRe = Regex(@"^SHOW\s+CREATE\s+VIEW\s+(\S+)\s*$", Regex
 let private showIndexRe =
     Regex(@"^SHOW\s+(?:INDEX|INDEXES|KEYS)\s+(?:FROM|IN)\s+(\S+)(\s+(?:FROM|IN)\s+(\S+))?", RegexOptions.IgnoreCase)
 
-let private showIndexTextFilter (column: string) (sql: string) =
-    let matched =
-        Regex.Match(
-            sql,
-            sprintf @"(?:\s+WHERE|\s+AND)\s+`?%s`?\s*=\s*(?<value>'(?:\\.|''|[^'])*')" (Regex.Escape column),
-            RegexOptions.IgnoreCase
-        )
-
-    if not matched.Success then
-        None
-    else
-        match Parser.parseExpression matched.Groups.["value"].Value with
-        | Ok(LiteralValue(VString value)) -> Some value
-        | _ -> None
-
-let private showTableStatusRe = Regex(@"^SHOW\s+TABLE\s+STATUS(\s+FROM\s+(\S+))?", RegexOptions.IgnoreCase)
+let private showTableStatusRe = Regex(@"^SHOW\s+TABLE\s+STATUS(\s+(?:FROM|IN)\s+(\S+))?", RegexOptions.IgnoreCase)
 
 let private handleShowTableStatus (session: Session) (sql: string) : QueryResult =
     let m = showTableStatusRe.Match sql
@@ -1794,6 +1757,31 @@ let private systemSetAction
 
     match resolved with
     | Error result -> Error result
+    | Ok _ when isReadOnlyVariable name -> Error(Err(1238, sprintf "Variable '%s' is a read only variable" name))
+    | Ok(VNull, _) when not usesDefault && InertVariables.all.ContainsKey name ->
+        Error(Err(1231, sprintf "Variable '%s' can't be set to the value of 'NULL'" name))
+    | Ok(value, sideEffects) when InertVariables.all.ContainsKey name ->
+        let _, variable = InertVariables.all.[name]
+        let globalValue = Session.tryGlobalVariable session.Store name |> Option.flatten |> Option.defaultValue variable.Default
+
+        if usesDefault then
+            Ok(SetVarAction(name, Some(if isGlobal then variable.Default else globalValue), isGlobal), sideEffects)
+        else
+            let current =
+                if isGlobal then globalValue
+                else sessionValue session name |> Option.defaultValue globalValue
+            let supplied = toText value |> Option.defaultValue ""
+
+            match InertVariables.normalize name current supplied with
+            | Ok(stored, clamped) ->
+                if clamped then Diagnostics.warning 1292 (sprintf "Truncated incorrect %s value: '%s'" name supplied)
+                Ok(SetVarAction(name, Some stored, isGlobal), sideEffects)
+            | Error(code, message) -> Error(Err(code, message))
+    | Ok(value, sideEffects) when name = "sql_quote_show_create" ->
+        match normalizeOnOff name value with
+        | Ok "ON" -> Ok(SetVarAction(name, Some "ON", isGlobal), sideEffects)
+        | Ok _ -> Error(Err(1235, "This version of fsdb doesn't yet support 'sql_quote_show_create = OFF'"))
+        | Error error -> Error error
     | Ok(value, sideEffects) when readOnlySystemVariables.Contains name ->
         Ok(SetVarAction(name, toText value, isGlobal), sideEffects)
     | Ok(_, sideEffects) when usesDefault && Map.containsKey name boundedIntegerVariables ->
@@ -5304,7 +5292,7 @@ type private Probe =
     | MaintainTables of operation: string * tables: string list
     | MaintainPartitions of operation: string * table: string * partitions: string list option
     | ShowOpenTables of db: string option * pattern: string option
-    | ShowCreateDatabase of name: string
+    | ShowCreateDatabase of name: string * ifNotExists: bool
     | ShowCharset
     | ShowProcesslist of full: bool
     | ShowTriggers of db: string option
@@ -5650,7 +5638,8 @@ let private tryProbe (parserOptions: Parser.ParserOptions) (sql: string) : Probe
                 tryCapture 2 matched
             )
         )
-    | RegexMatch showCreateDatabaseRe matched, _ -> Some(ShowCreateDatabase(stripIdentifierQuotes (capture 1 matched)))
+    | RegexMatch showCreateDatabaseRe matched, _ -> 
+        Some(ShowCreateDatabase(stripIdentifierQuotes (capture 2 matched), hasCapture 1 matched))
     | RegexMatch showCharsetRe _, _ -> Some ShowCharset
     | RegexMatch showPrivilegesRe _, _ -> Some ShowPrivileges
     | RegexMatch showCreateUserRe matched, _ -> Some(ShowCreateUser(capture 1 matched))
@@ -5840,7 +5829,13 @@ let private routineCharacteristics sqlMode dataAccess deterministic security com
     |> List.map (fun clause -> "\n    " + clause)
     |> String.concat ""
 
+let private probeAcceptsFilter = function
+    | ShowTables | ShowTableStatus | ShowDatabases | ShowColumns _ | ShowIndex _ | ShowCollation | ShowCharset
+    | ShowVariables _ | ShowStatus _ | ShowTriggers _ | ShowEvents _ | ShowRoutineStatus _ | ShowOpenTables _ -> true
+    | _ -> false
+
 let private runProbe (session: Session) (sql: string) (probe: Probe) : Session * QueryResult =
+    Functions.withIntervalTimeZone (sessionTimeZone session) <| fun () ->
     probe
     |> probeStatusCommand
     |> Option.iter (InformationSchema.recordCommand session.StatusCounters)
@@ -5983,7 +5978,7 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
             session.StatusCounters
             (Session.eventSchedulerEnabled session.Store)
             connectionStatus
-            (statusFilter sql)
+            (likeSuffix sql)
         |> showResult
     | ShowEngines -> session, InformationSchema.showEngines () |> showResult
     | ShowEngineInnodbStatus ->
@@ -6165,7 +6160,7 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
             |> List.map (fun table -> [ Some dbName; Some table; Some "0"; Some "0" ])
 
         session, ResultSet([ "Database"; "Table"; "In_use"; "Name_locked" ], rows)
-    | ShowCreateDatabase name ->
+    | ShowCreateDatabase(name, ifNotExists) ->
         let store = Session.currentStore session
 
         if not (Storage.databaseExists store name) then
@@ -6173,6 +6168,7 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
         elif not (canSessionSeeDatabase session store name) then
             session, Err(1044, sprintf "Access denied for user '%s'@'%s' to database '%s'" session.User session.AccountHost name)
         else
+            let guard = if ifNotExists then "/*!32312 IF NOT EXISTS*/ " else ""
             let quotedName = SqlText.quoteIdentifier name
             let collation = (Storage.databaseCollation store.Catalog name).Name
             let charset = Collation.charsetOfCollation collation
@@ -6187,7 +6183,7 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
             ResultSet(
                 [ "Database"; "Create Database" ],
                 [ [ Some name
-                    Some(sprintf "CREATE DATABASE %s /*!40100 DEFAULT CHARACTER SET %s%s */ /*!80016 DEFAULT ENCRYPTION='N' */" quotedName charset collationClause) ] ]
+                    Some(sprintf "CREATE DATABASE %s%s /*!40100 DEFAULT CHARACTER SET %s%s */ /*!80016 DEFAULT ENCRYPTION='N' */" guard quotedName charset collationClause) ] ]
             )
     | ShowCharset -> session, InformationSchema.showCharacterSet (likeSuffix sql) |> showResult
     | ShowPrivileges -> session, InformationSchema.showPrivileges () |> showResult
@@ -6211,7 +6207,7 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
         else
             session,
             InformationSchema.withViewer store (accountOf session) session.ActiveRoles (fun () ->
-                InformationSchema.showTriggers store.Catalog dbName)
+                InformationSchema.showTriggers store.Catalog dbName (likeSuffix sql))
             |> showResult
     | ShowEvents db ->
         let dbName = db |> Option.defaultValue (session.Database |> Option.defaultValue defaultDatabase)
@@ -6222,12 +6218,12 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
         | Ok() ->
             session,
             InformationSchema.withViewer store (accountOf session) session.ActiveRoles (fun () ->
-                InformationSchema.showEvents store.Catalog (Some dbName))
+                InformationSchema.showEvents store.Catalog (Some dbName) (likeSuffix sql))
             |> showResult
     | ShowRoutineStatus kind ->
         session,
         InformationSchema.withViewer (Session.currentStore session) (accountOf session) session.ActiveRoles (fun () ->
-            InformationSchema.showRoutineStatus (Session.currentStore session).Catalog kind)
+            InformationSchema.showRoutineStatus (Session.currentStore session).Catalog kind (likeSuffix sql))
         |> showResult
     | Kill(queryOnly, id) ->
         let canSeeAll = hasSessionGlobalPrivilege session "PROCESS"
@@ -6306,7 +6302,12 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
                 InformationSchema.showCreateTable
 
         session,
-        showCreate (catalogWithOverlay session dbName table) dbName table
+        (match showCreate (catalogWithOverlay session dbName table) dbName table with
+         | Error(1146, _) as missing ->
+             match InformationSchema.showCreateView (Session.currentStore session).Catalog dbName table with
+             | Ok view -> Ok view
+             | Error _ -> missing
+         | result -> result)
         |> showTableResult session dbName table
     | ShowCreateView name ->
         let sessionDb = session.Database |> Option.defaultValue defaultDatabase
@@ -6342,15 +6343,6 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
                 dbName
                 table
                 (likeSuffix sql))
-        |> Result.map (fun (columns, rows) ->
-            match showColumnsFieldFilter sql with
-            | None -> columns, rows
-            | Some field ->
-                columns,
-                rows
-                |> List.filter (function
-                    | Some name :: _ -> String.Equals(name, field, StringComparison.OrdinalIgnoreCase)
-                    | _ -> false))
         |> showTableResult session dbName table
     | Describe name ->
         let sessionDb = session.Database |> Option.defaultValue defaultDatabase
@@ -6380,18 +6372,6 @@ let private runProbe (session: Session) (sql: string) (probe: Probe) : Session *
         Storage.ensureTableStatistics (Session.currentStore session) expiry
         session,
         InformationSchema.showIndex (catalogWithOverlay session dbName table) dbName table
-        |> Result.map (fun (columns, rows) ->
-            let matches index wanted row =
-                wanted
-                |> Option.forall (fun value ->
-                    row
-                    |> List.tryItem index
-                    |> Option.flatten
-                    |> Option.exists (fun actual -> String.Equals(actual, value, StringComparison.OrdinalIgnoreCase)))
-
-            let keyName = showIndexTextFilter "Key_name" sql
-            let columnName = showIndexTextFilter "Column_name" sql
-            columns, rows |> List.filter (fun row -> matches 2 keyName row && matches 4 columnName row))
         |> showTableResult session dbName table
     | ShowGrants(userOpt, usingRoles) ->
         // No FOR clause or CURRENT_USER selects the authenticated account.
@@ -8415,6 +8395,22 @@ let private withSessionStatementHints (session: Session) options (sql: string) (
 /// path. This walk is the one place that must touch every expression position
 /// in the AST, so a placeholder in any legal spot gets bound; DDL is left as
 /// the `_` pass-through since MySQL never accepts a `?` there.
+let private runFilteredShow session command probe condition =
+    let run command =
+        let current, result = runProbe session command probe
+        match result with
+        | ResultSet(names, rows) ->
+            current, filterShowRows (parserOptionsForSession session) (registryFor session) condition names rows
+        | _ -> current, result
+
+    match probe, showTablesRe.Match command with
+    | ShowTables, matched when not matched.Groups.[1].Success ->
+        // Table_type can be filtered even when the command does not display it.
+        match run (Regex(@"^SHOW\s+", RegexOptions.IgnoreCase).Replace(command, "SHOW FULL ", 1)) with
+        | current, ResultSet(names, rows) -> current, ResultSet(List.truncate 1 names, rows |> List.map (List.truncate 1))
+        | failed -> failed
+    | _ -> run command
+
 let rec private dispatch (session: Session) (rawSql: string) : Session * QueryResult =
     let parserOptions = parserOptionsForSession session
     let sql = normalizeDispatchedSql parserOptions rawSql
@@ -9196,7 +9192,18 @@ and private dispatchNormalized session rawSql parserOptions sql =
                         // unreachable placeholders out of persisted expressions.
                         session, syntaxError sql
                     | Ok None ->
-                        match tryProbe parserOptions sql with
+                        let showFilter =
+                            splitShowWhere sql
+                            |> Option.bind (fun (command, condition) ->
+                                tryProbe parserOptions command
+                                |> Option.filter probeAcceptsFilter
+                                |> Option.map (fun probe -> command, probe, condition))
+                        let sql, probe =
+                            match showFilter with
+                            | Some(command, probe, _) -> command, Some probe
+                            | None -> sql, tryProbe parserOptions sql
+
+                        match probe with
                         | Some probe when insideFunctionOrTrigger session && probeForbiddenInFunctionOrTrigger probe ->
                             session, Err(1422, "Explicit or implicit commit is not allowed in stored function or trigger.")
                         | Some probe when probeCausesImplicitCommit probe && xaAssociation session |> Option.isSome ->
@@ -9204,7 +9211,10 @@ and private dispatchNormalized session rawSql parserOptions sql =
                         | Some probe ->
                             // Text probes bypass the typed executor, so their
                             // protocol-specific descriptors are supplied here.
-                            let session, result = runProbe (beginProbeExecution session probe) sql probe
+                            let session, result =
+                                match showFilter with
+                                | Some(command, _, condition) -> runFilteredShow (beginProbeExecution session probe) command probe condition
+                                | None -> runProbe (beginProbeExecution session probe) sql probe
                             let metadata = probeResultMetadata session probe result
                             let result = applyProbeSelectLimit session probe result
                             { session with LastResultColumnMetadata = metadata }, result
@@ -9259,6 +9269,10 @@ let private recoverExecutionError (session: Session) (description: string) (erro
     | ex ->
         Log.diagnostic "fsdb: EXN %s -- %s" ex.Message description
         abortTransaction session, Err(1105, "Internal error")
+
+/// KILL QUERY discards the statement but keeps its session and transaction.
+let private interruptedByKill (session: Session) : Session * QueryResult =
+    session, Err(1317, "Query execution was interrupted")
 
 let private recordDiagnostics
     (session: Session)
@@ -9533,6 +9547,7 @@ let handle (session: Session) (rawSql: string) : Session * QueryResult =
                             executed, result
                         | _ -> executed, result
                     with
+                    | :? OperationCanceledException when Limits.queryKilled.Value () -> interruptedByKill session
                     | :? OperationCanceledException ->
                         abortTransaction session |> ignore
                         reraise ()
@@ -9657,6 +9672,7 @@ let internal executeLoadedDataStartedAt startedAt (session: Session) (load: Pars
                 withTriggerSessionExecution session (fun () ->
                     withStoredFunctionRegistry dispatch session (fun current -> executeParsed current statement))
             with
+            | :? OperationCanceledException when Limits.queryKilled.Value () -> interruptedByKill session
             | :? OperationCanceledException -> reraise ()
             | ex -> recoverExecutionError session "LOAD DATA" ex)
 
@@ -9748,6 +9764,7 @@ let private executePreparedWith save (session: Session) (stmt: PreparedStmt) (va
                 with
                 | PlaceholderCountMismatch(expected, got) ->
                     session, Err(1210, sprintf "Incorrect arguments to EXECUTE (expected %d, got %d)" expected got)
+                | :? OperationCanceledException when Limits.queryKilled.Value () -> interruptedByKill session
                 | :? OperationCanceledException -> reraise ()
                 | ex -> recoverExecutionError session "prepared statement" ex)
 

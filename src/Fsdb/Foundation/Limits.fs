@@ -44,6 +44,11 @@ let mutable maxPreparedStmtCount = 16382
 /// engine loops share this token so disconnect and KILL do not depend on a
 /// particular row-pipeline helper being on the call path.
 let queryCancellation = new ThreadLocal<CancellationToken>(fun () -> CancellationToken.None)
+
+/// Whether the current cancellation came from KILL QUERY, whose session
+/// outlives the statement.
+let queryKilled = new ThreadLocal<unit -> bool>(Func<_>(fun () -> (fun () -> false)))
+
 let queryWorkDeadline = new ThreadLocal<int64 option>(fun () -> None)
 
 exception SelectTimeoutExpired
@@ -188,6 +193,15 @@ let mutable netReadTimeoutSeconds = 30
 /// Maximum time a socket write may remain blocked by a client that stopped
 /// reading while keeping its connection open.
 let mutable netWriteTimeoutSeconds = 60
+
+/// The current connection's `net_write_timeout`, when its session set one.
+let sessionNetWriteTimeoutSeconds = AsyncLocal<int option>()
+
+let netWriteTimeout () =
+    sessionNetWriteTimeoutSeconds.Value
+    |> Option.defaultValue netWriteTimeoutSeconds
+    |> float
+    |> TimeSpan.FromSeconds
 
 /// How long a transaction waits to enter the commit/rebase section before
 /// giving up with a retryable 1205 rather than blocking forever —

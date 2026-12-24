@@ -1148,8 +1148,13 @@ type TriggerOrder =
     | Follows of trigger: string
     | Precedes of trigger: string
 
+type StoredDefiner =
+    | CurrentDefiner
+    | ExplicitDefiner of user: string * host: string
+
 type TriggerCreation =
     { Name: string
+      Definer: StoredDefiner option
       IfNotExists: bool
       Timing: TriggerTiming
       Event: TriggerEvent
@@ -1166,10 +1171,6 @@ type ViewAlgorithm =
     | ViewAlgorithmMerge
     | ViewAlgorithmTemptable
 
-type ViewDefiner =
-    | CurrentViewDefiner
-    | ExplicitViewDefiner of user: string * host: string
-
 type ViewDdlAction =
     | CreateViewDdl of orReplace: bool
     | AlterViewDdl
@@ -1177,7 +1178,7 @@ type ViewDdlAction =
 type ViewSpec =
     { Action: ViewDdlAction
       Algorithm: ViewAlgorithm option
-      Definer: ViewDefiner option
+      Definer: StoredDefiner option
       Security: ViewSecurity option
       Name: string
       Columns: string list
@@ -1537,3 +1538,7 @@ let (|LiteralValue|_|) = function
     | Lit value | IntroducedLiteral(value, _, _) | ConnectionLiteral(value, _) -> Some value
     | ApproximateLiteral(value, _) -> Some(VDouble value)
     | _ -> None
+
+/// Names a proposed-row reference written through an INSERT row alias. It
+/// evaluates like `VALUES(column)` without that function's deprecation.
+let insertRowAliasFunction = "insert row alias"

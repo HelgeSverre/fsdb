@@ -129,7 +129,7 @@ let readPacketAsync (stream: Stream) : Async<Packet option> =
 /// a row don't have to assume one payload == one seq id.
 let writePacketAsync (stream: Stream) (p: Packet) : Async<byte> =
     async {
-        use timeout = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(float Limits.netWriteTimeoutSeconds))
+        use timeout = new Threading.CancellationTokenSource(Limits.netWriteTimeout ())
         let payload = p.Payload
         let total = payload.Length
         let mutable offset = 0

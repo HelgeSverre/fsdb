@@ -428,7 +428,7 @@ let rec exprToSql (e: Expr) : string =
 /// The `(N)` suffix MySQL appends to `on update CURRENT_TIMESTAMP` for a
 /// column declared with a nonzero fractional-seconds precision — empty for
 /// fsp 0, matching how it renders the bare keyword with no `(0)`.
-let private onUpdateFspSuffix (c: ColumnDef) : string =
+let private currentTimestampPrecision (c: ColumnDef) : string =
     match c.Type with
     | TDateTime fsp
     | TTimestamp fsp
@@ -447,7 +447,7 @@ let private extraText (c: ColumnDef) : string =
         [ if c.AutoIncrement then "auto_increment"
           if c.Default |> Option.exists (function DExpression _ -> true | _ -> false) then "DEFAULT_GENERATED"
           if c.OnUpdateCurrentTimestamp then
-              sprintf "on update CURRENT_TIMESTAMP%s" (onUpdateFspSuffix c) ]
+              sprintf "on update CURRENT_TIMESTAMP%s" (currentTimestampPrecision c) ]
         |> String.concat " "
 
 let private bitDefaultText (value: uint64) =
@@ -474,9 +474,20 @@ let defaultText (c: ColumnDef) : string option =
     match c.Type, c.Default with
     | TBit _, Some(DConst value) -> value |> bitValue |> Option.map bitDefaultText
     | _, None -> None
+    | TTimestamp precision, Some(DConst(VTimestamp utc)) ->
+        VDateTime(Temporal.sqlTimeZoneFromUtc (Functions.statementTimeZone ()) utc) |> toTextFsp precision
+    | (TDateTime precision | TTime precision), Some(DConst value) -> toTextFsp precision value
     | _, Some(DConst value) -> value |> toText
-    | _, Some DCurrentTimestamp -> Some "CURRENT_TIMESTAMP"
+    | _, Some DCurrentTimestamp -> Some("CURRENT_TIMESTAMP" + currentTimestampPrecision c)
     | _, Some(DExpression expression) -> Some(exprToSql expression)
+
+/// The dictionary shows a binary default as the bytes written, without padding.
+let private displayedDefault (c: ColumnDef) =
+    match c.Type, c.Default with
+    | (TBinary _ | TVarBinary _), Some(DConst(VBytes bytes)) ->
+        let written = match c.Type with TBinary _ -> Array.FindLastIndex(bytes, (<>) 0uy) + 1 | _ -> bytes.Length
+        Some("0x" + Convert.ToHexString(bytes, 0, written))
+    | _ -> defaultText c
 
 /// One `COLUMNS` row — shared by real tables (with the table's key
 /// metadata and full DML privileges) and information_schema's own
@@ -489,7 +500,7 @@ let private columnRowWith (privileges: string) (dbName: string) (tableName: stri
        vs tableName
        vs c.Name
        vi (i + 1)
-       vopt (defaultText c)
+       vopt (displayedDefault c)
        // Legacy catalog rows may predate primary-key nullability normalization.
        vs (if c.PrimaryKey || not c.Nullable then "NO" else "YES")
        vs (dataTypeName c.Type)
@@ -4373,7 +4384,7 @@ let showCollation (likeOpt: string option) : ShowResult =
             [ Some name
               Some charset
               Some(string id)
-              Some(if name = "utf8mb4_0900_ai_ci" then "Yes" else "")
+              Some(if name = Collation.defaultNameForCharset charset then "Yes" else "")
               Some "Yes"
               Some(string sortlen)
               Some pad ])
@@ -4458,7 +4469,7 @@ let private showColumnsWithExtra (extra: ColumnDef -> string) (catalog: Catalog)
     columns
     |> Result.map (fun (columns, keyOf) ->
         let isNullable (c: ColumnDef) = if c.PrimaryKey || not c.Nullable then "NO" else "YES"
-        let defaultCol (c: ColumnDef) = defaultText c
+        let defaultCol (c: ColumnDef) = displayedDefault c
 
         let visibleColumn (column: ColumnDef) =
             match currentViewer.Value with
@@ -4540,8 +4551,22 @@ let private backtickCols = List.map SqlText.quoteIdentifier >> String.concat ","
 /// same way real MySQL's `SHOW CREATE TABLE` itself re-derives its output
 /// from the catalog rather than echoing verbatim source.
 let private showCreateTableDDL (temporary: bool) (catalog: Catalog) (dbName: string) (t: Table) : string =
+    // Tables that declare only one of these leave the other unset.
+    let tableCollation =
+        t.TableCollation
+        |> Option.defaultWith (fun () ->
+            t.TableCharset
+            |> Option.map Collation.defaultNameForCharset
+            |> Option.defaultValue Collation.defaultCollation.Name)
+
+    let tableCharset = t.TableCharset |> Option.defaultWith (fun () -> Collation.charsetOfCollation tableCollation)
+
     let columnLine (c: ColumnDef) =
-        let notNull = if c.PrimaryKey || not c.Nullable then "NOT NULL" else ""
+        let nullability =
+            match c.Type with
+            | _ when c.PrimaryKey || not c.Nullable -> "NOT NULL"
+            | TTimestamp _ -> "NULL"
+            | _ -> ""
 
         // MySQL prints no DEFAULT clause at all on a generated column.
         let generatedPart =
@@ -4549,7 +4574,7 @@ let private showCreateTableDDL (temporary: bool) (catalog: Catalog) (dbName: str
             | Some(e, k) -> sprintf "GENERATED ALWAYS AS (%s) %s" (exprToSql e) (match k with Virtual -> "VIRTUAL" | Stored -> "STORED")
             | None -> ""
 
-        // TEXT/BLOB/JSON columns can't carry a default, so MySQL's own
+        // TEXT and BLOB columns can't carry a literal default, so MySQL's own
         // SHOW CREATE TABLE omits the `DEFAULT NULL` it prints for other
         // nullable columns.
         let defaultless =
@@ -4562,7 +4587,6 @@ let private showCreateTableDDL (temporary: bool) (catalog: Catalog) (dbName: str
             | TBlob
             | TMediumBlob
             | TLongBlob
-            | TJson
             | TVector _ -> true
             | _ -> false
 
@@ -4572,44 +4596,36 @@ let private showCreateTableDDL (temporary: bool) (catalog: Catalog) (dbName: str
             | Some d when c.Default = Some DCurrentTimestamp -> sprintf "DEFAULT %s" d
             | Some d when c.Default |> Option.exists (function DExpression _ -> true | _ -> false) -> sprintf "DEFAULT (%s)" d
             | Some d when (match c.Type with TBit _ -> true | _ -> false) -> sprintf "DEFAULT %s" d
-            | Some d -> sprintf "DEFAULT '%s'" d
+            | Some d -> sprintf "DEFAULT '%s'" (showCreateString d)
             | None -> if c.PrimaryKey || not c.Nullable || defaultless then "" else "DEFAULT NULL"
 
         let onUpdatePart =
             if c.OnUpdateCurrentTimestamp then
-                sprintf "ON UPDATE CURRENT_TIMESTAMP%s" (onUpdateFspSuffix c)
+                sprintf "ON UPDATE CURRENT_TIMESTAMP%s" (currentTimestampPrecision c)
             else
                 ""
 
         let extra = if c.AutoIncrement then "AUTO_INCREMENT" else ""
 
-        // MySQL renders both CHARACTER SET and COLLATE whenever a column
-        // declares either (verified: a column with only COLLATE utf8mb4_bin
-        // shows `CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`) — and never
-        // on non-string columns (an INT column shows plain `id int` even
-        // under a table-level COLLATE). A charset/collation the
-        // column merely *inherits* from the table's declaration renders
-        // here too, where MySQL shows only the collation when it differs
-        // from the charset's default (`varchar(10) COLLATE utf8mb4_unicode_ci`
-        // without the `CHARACTER SET`) — semantically equivalent DDL, since
-        // baking it into the column is exactly what the parser does.
+        // A column that shares the table's collation shows it only when it is
+        // not the charset's default. Any other column shows both clauses.
+        // Whether the declaration repeated the table's collation is not kept.
         let charsetCollate =
             if not (isStringy c.Type) then
                 []
             else
-                match c.Charset, c.Collation with
-                // The baked-in server default renders as nothing, exactly
-                // like MySQL's plain `varchar(20)` — the column declared
-                // neither a charset nor a collation and inherited nothing.
-                | None, Some "utf8mb4_0900_ai_ci" -> []
-                | None, None -> []
-                | cs, col -> [ sprintf "CHARACTER SET %s" (cs |> Option.defaultValue "utf8mb4"); sprintf "COLLATE %s" (col |> Option.defaultValue "utf8mb4_0900_ai_ci") ]
+                let collation = (Collation.findOrDefault c.Collation).Name
+                let charset = Collation.charsetOfCollation collation
+
+                if collation <> tableCollation then [ "CHARACTER SET " + charset; "COLLATE " + collation ]
+                elif collation = Collation.defaultNameForCharset charset then []
+                else [ "COLLATE " + collation ]
 
         let srid = c.Srid |> Option.map (sprintf "/*!80003 SRID %u */") |> Option.defaultValue ""
 
         [ SqlText.quoteIdentifier c.Name; columnTypeTextOfColumn c ]
         @ charsetCollate
-        @ [ generatedPart; notNull; srid; defaultPart; onUpdatePart; extra; if c.Comment = "" then "" else sprintf "COMMENT '%s'" (showCreateString c.Comment) ]
+        @ [ generatedPart; nullability; srid; defaultPart; onUpdatePart; extra; if c.Comment = "" then "" else sprintf "COMMENT '%s'" (showCreateString c.Comment) ]
         |> List.filter ((<>) "")
         |> String.concat " "
 
@@ -4650,12 +4666,6 @@ let private showCreateTableDDL (temporary: bool) (catalog: Catalog) (dbName: str
                 | _ -> ""
 
             sprintf "%sKEY %s (%s)%s%s" prefix (SqlText.quoteIdentifier ix.Name) (indexColumnsText ix) parser (if ix.Visible then "" else " /*!80000 INVISIBLE */"))
-
-    // The table's own declared defaults (server defaults when unset) —
-    // MySQL renders these in the table options even when a column carries
-    // its own COLLATE.
-    let tableCharset = t.TableCharset |> Option.defaultValue "utf8mb4"
-    let tableCollation = t.TableCollation |> Option.defaultValue "utf8mb4_0900_ai_ci"
 
     let fkLines =
         t.ForeignKeys
@@ -4714,12 +4724,14 @@ let private showCreateTableDDL (temporary: bool) (catalog: Catalog) (dbName: str
         |> Option.defaultValue ""
 
     sprintf
-        "CREATE %sTABLE %s (\n  %s\n) ENGINE=InnoDB DEFAULT CHARSET=%s COLLATE=%s%s%s"
+        "CREATE %sTABLE %s (\n  %s\n) ENGINE=InnoDB%s DEFAULT CHARSET=%s%s%s%s"
         (if temporary then "TEMPORARY " else "")
         (SqlText.quoteIdentifier t.OriginalName)
         (String.concat ",\n  " lines)
+        (if t.NextAutoId > 1L && t.Columns |> List.exists _.AutoIncrement then sprintf " AUTO_INCREMENT=%d" t.NextAutoId else "")
         tableCharset
-        tableCollation
+        (if tableCharset <> "utf8mb4" && tableCollation = Collation.defaultNameForCharset tableCharset then ""
+         else " COLLATE=" + tableCollation)
         tableComment
         partitioning
 
@@ -4755,7 +4767,7 @@ let showCreateView (catalog: Catalog) (dbName: string) (viewName: string) : Show
             let columns =
                 match storedViewColumns view.ColumnNames with
                 | [] -> ""
-                | names -> sprintf " (%s)" (names |> List.map SqlText.quoteIdentifier |> String.concat ", ")
+                | names -> sprintf " (%s)" (names |> List.map SqlText.quoteIdentifier |> String.concat ",")
 
             let ddl =
                 let definition = canonicalViewDefinition catalog view.Schema false view.Definition
@@ -4977,9 +4989,13 @@ let showCharacterSet (likeOpt: string option) : ShowResult =
             match Array.tryHead row with
             | Some(VString name) -> likeFilter likeOpt name
             | _ -> true)
-        |> List.map (fun r -> r |> Array.toList |> List.map Value.toText)
+        |> List.map (fun row ->
+            // The catalog table orders the description after the collation.
+            match row |> Array.toList |> List.map Value.toText with
+            | [ charset; collation; description; maximumLength ] -> [ charset; description; collation; maximumLength ]
+            | other -> other)
 
-    Ok([ "Charset"; "Default collation"; "Description"; "Maxlen" ], rows)
+    Ok([ "Charset"; "Description"; "Default collation"; "Maxlen" ], rows)
 
 /// `SHOW [FULL] PROCESSLIST` — the registry's rows under `SHOW`'s labels;
 /// the non-FULL form truncates `Info` to 100 chars like real MySQL.
@@ -5054,13 +5070,15 @@ let showStatus (isGlobal: bool) (sessionCounters: StatusCounters) schedulerEnabl
 
 /// `SHOW TRIGGERS [FROM db]` — headers and row shape exactly MySQL 8.4.11's
 /// (write-probed), rows off the `mysql.triggers` catalog for `dbName`.
-let showTriggers (catalog: Catalog) (dbName: string) : ShowResult =
+let showTriggers (catalog: Catalog) (dbName: string) (likeOpt: string option) : ShowResult =
     if dbName.ToLowerInvariant() <> "information_schema" && not (Map.containsKey dbName catalog) then
         Error(1049, sprintf "Unknown database '%s'" dbName)
     else
         let rows =
             triggerCatalogRows catalog
             |> List.filter (fun trigger -> String.Equals(trigger.Schema, dbName, StringComparison.OrdinalIgnoreCase))
+            // LIKE matches the subject table, not the trigger name.
+            |> List.filter (fun trigger -> likeFilter likeOpt trigger.Table)
             |> List.filter (fun trigger -> viewerHasPrivilege "TRIGGER" (Fsdb.Auth.OnTable(trigger.Schema, trigger.Table)))
             |> List.map (fun trigger ->
                 [ Some trigger.Name; Some trigger.Event; Some trigger.Table; Some trigger.Body; Some trigger.Timing
@@ -5073,7 +5091,7 @@ let showTriggers (catalog: Catalog) (dbName: string) : ShowResult =
             rows
         )
 
-let showEvents (catalog: Catalog) (dbName: string option) : ShowResult =
+let showEvents (catalog: Catalog) (dbName: string option) (likeOpt: string option) : ShowResult =
     match dbName with
     | Some db when db.ToLowerInvariant() <> "information_schema" && not (Map.containsKey db catalog) ->
         Error(1049, sprintf "Unknown database '%s'" db)
@@ -5082,7 +5100,7 @@ let showEvents (catalog: Catalog) (dbName: string option) : ShowResult =
 
         let rows =
             eventCatalogEntries catalog
-            |> List.filter (fun event -> dbName |> Option.forall (eqI event.Schema))
+            |> List.filter (fun event -> dbName |> Option.forall (eqI event.Schema) && likeFilter likeOpt event.Name)
             |> List.filter (fun event -> viewerHasPrivilege "EVENT" (Fsdb.Auth.OnDb event.Schema))
             |> List.map (fun event ->
                 let eventType, intervalValue, intervalField = eventScheduleFields event
@@ -5110,14 +5128,15 @@ let showEvents (catalog: Catalog) (dbName: string option) : ShowResult =
             rows
         )
 
-/// `SHOW PROCEDURE STATUS` / `SHOW FUNCTION STATUS [LIKE|WHERE ...]`.
-let showRoutineStatus (catalog: Catalog) kind : ShowResult =
+/// `SHOW PROCEDURE STATUS` / `SHOW FUNCTION STATUS [LIKE ...]`.
+let showRoutineStatus (catalog: Catalog) kind (likeOpt: string option) : ShowResult =
     let dateText = Option.bind (VDateTime >> toText)
 
     let rows =
         routineEntries catalog
         |> List.map fst
-        |> List.filter (fun routine -> String.Equals(routine.Kind, kind, StringComparison.OrdinalIgnoreCase))
+        |> List.filter (fun routine ->
+            String.Equals(routine.Kind, kind, StringComparison.OrdinalIgnoreCase) && likeFilter likeOpt routine.Name)
         |> List.map (fun routine ->
             [ Some routine.Schema; Some routine.Name; Some routine.Kind; Some "SQL"; Some routine.Definer
               dateText routine.Modified; dateText routine.Created; Some routine.SecurityType; Some routine.Comment; Some "utf8mb4"; Some "utf8mb4_0900_ai_ci"

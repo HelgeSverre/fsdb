@@ -3377,7 +3377,7 @@ let tests =
                         (CreateView
                             { Action = CreateViewDdl true
                               Algorithm = Some ViewAlgorithmTemptable
-                              Definer = Some(ExplicitViewDefiner("owner", "localhost"))
+                              Definer = Some(ExplicitDefiner("owner", "localhost"))
                               Security = Some ViewInvoker
                               Name = "db.v"
                               Columns = [ "item" ]
@@ -3391,7 +3391,7 @@ let tests =
                         (CreateView
                             { Action = AlterViewDdl
                               Algorithm = Some ViewAlgorithmMerge
-                              Definer = Some CurrentViewDefiner
+                              Definer = Some CurrentDefiner
                               Security = None
                               Name = "v"
                               Columns = []

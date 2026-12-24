@@ -47,6 +47,16 @@ let private numericJoinTables =
 let private numericJoinSql fromClause owner =
     $"SELECT d.id FROM {fromClause} ON o.k=d.k WHERE {owner}.k IN (1,NULL)"
 
+/// Runs statements in one session against results recorded from MySQL 8.4.13.
+let private expectMySqlResults (cases: (string * QueryResult) list) =
+    let run = queryFixture []
+    for sql, expected in cases do
+        match run sql, expected with
+        | ResultSet(_, actual), ResultSet(_, rows) -> Expect.equal actual rows sql
+        | actual, expected -> Expect.equal actual expected sql
+
+let private rows values = ResultSet([], values |> List.map (List.map Some))
+
 let private expectIds expected sql result =
     let rows = expected |> List.map (fun id -> [ Some(string id) ])
     Expect.equal result (ResultSet([ "id" ], rows)) sql
@@ -13529,7 +13539,7 @@ let tests =
               let session = create 1 (Fsdb.Storage.create ())
 
               match handle session "SHOW VARIABLES LIKE 'autocommit'" |> snd with
-              | ResultSet(_, [ [ Some "autocommit"; Some "1" ] ]) -> ()
+              | ResultSet(_, [ [ Some "autocommit"; Some "ON" ] ]) -> ()
               | other -> failtestf "expected the autocommit row, got %A" other
 
           testCase "SHOW TABLES / SHOW FULL TABLES list the current database's tables"
@@ -14586,7 +14596,7 @@ let tests =
               | other -> failtestf "expected the same single row, got %A" other
 
               match handle session "SHOW CHARACTER SET LIKE 'utf8mb4'" |> snd with
-              | ResultSet([ "Charset"; "Default collation"; "Description"; "Maxlen" ], [ [ Some "utf8mb4"; Some "utf8mb4_0900_ai_ci"; _; Some "4" ] ]) -> ()
+              | ResultSet([ "Charset"; "Description"; "Default collation"; "Maxlen" ], [ [ Some "utf8mb4"; Some "UTF-8 Unicode"; Some "utf8mb4_0900_ai_ci"; Some "4" ] ]) -> ()
               | other -> failtestf "expected the utf8mb4 charset row, got %A" other
 
               match handle session "SHOW PRIVILEGES" |> snd with
@@ -15101,7 +15111,7 @@ let tests =
               | other -> failtestf "expected the one Uptime row, got %A" other
 
               match handle session "SHOW VARIABLES WHERE Variable_name = 'autocommit'" |> snd with
-              | ResultSet(_, [ [ Some "autocommit"; Some "1" ] ]) -> ()
+              | ResultSet(_, [ [ Some "autocommit"; Some "ON" ] ]) -> ()
               | other -> failtestf "expected the one autocommit row, got %A" other
 
           testCase "CURRENT_USER()/USER() fall back to the root identity off the wire"
@@ -19111,4 +19121,201 @@ let tests =
               let bounded = Fsdb.Log.redactSql ("SELECT " + String.replicate 4096 "x" + "\nforged")
               Expect.equal bounded.Length 1024 "logged SQL is bounded"
               Expect.stringEnds bounded "..." "truncation is visible"
-              Expect.equal (Fsdb.Log.redactSql "SELECT raw\nforged") "SELECT raw?forged" "control characters cannot forge log lines" ]
+              Expect.equal (Fsdb.Log.redactSql "SELECT raw\nforged") "SELECT raw?forged" "control characters cannot forge log lines"
+
+          testCase "GREATEST, LEAST and BETWEEN choose one domain for mixed text and numbers"
+          <| fun _ ->
+              expectMySqlResults
+                  [ "SELECT GREATEST('10',9), LEAST('10',9), GREATEST('b',3), GREATEST(8,'11'), GREATEST(10,'9',2.5)", rows [ [ "9"; "10"; "b"; "8"; "9" ] ]
+                    "SELECT GREATEST('a','B'), GREATEST('a' COLLATE utf8mb4_bin,'B'), GREATEST('a','A'), LEAST('a','A')", rows [ [ "B"; "a"; "A"; "a" ] ]
+                    "SELECT GREATEST(1.50,'1.5'), GREATEST(1e1,'5'), GREATEST(1,2)", rows [ [ "1.50"; "5"; "2" ] ]
+                    "CREATE TABLE mixed(id INT PRIMARY KEY, b VARCHAR(10), n INT, KEY(b))", Affected 0UL
+                    "INSERT INTO mixed VALUES (1,'10',9),(2,'a',3),(3,'9',10),(4,'é',2),(5,'1e1',11)", Affected 5UL
+                    "SELECT id FROM mixed WHERE GREATEST(b,n)>'5' ORDER BY id", rows [ [ "1" ]; [ "2" ]; [ "3" ]; [ "4" ] ]
+                    "SELECT id FROM mixed WHERE b BETWEEN 5 AND '1x' ORDER BY id", rows []
+                    "SELECT id FROM mixed WHERE b BETWEEN n AND '1x' ORDER BY id", rows []
+                    "SELECT id FROM mixed WHERE b BETWEEN '5' AND 11 ORDER BY id", rows [ [ "1" ]; [ "3" ]; [ "5" ] ]
+                    "SELECT '10' BETWEEN 9 AND '9', '10' NOT BETWEEN 9 AND '9'", rows [ [ "0"; "1" ] ] ]
+
+          testCase "conditional results use the text domain or decimal scale of every branch"
+          <| fun _ ->
+              expectMySqlResults
+                  [ "CREATE TABLE branches(a INT, b VARCHAR(5), c DECIMAL(8,2))", Affected 0UL
+                    "INSERT INTO branches VALUES (1,'01',NULL)", Affected 1UL
+                    "SELECT COALESCE(a,b)=b, SUM(COALESCE(c,0)) FROM branches GROUP BY a,b", rows [ [ "0"; "0.00" ] ] ]
+
+          testCase "JSON columns store MySQL's normalized document"
+          <| fun _ ->
+              expectMySqlResults
+                  [ "CREATE TABLE documents(id INT PRIMARY KEY, d JSON)", Affected 0UL
+                    "INSERT INTO documents VALUES (1,'{\"bb\":1,\"a\":[1,2],\"a\":1.50}'),(2,JSON_ARRAY(1.50,2e0)),(3,'[1e2,1e-5,-0]')", Affected 3UL
+                    "SELECT d FROM documents ORDER BY id", rows [ [ "{\"a\": 1.5, \"bb\": 1}" ]; [ "[1.50, 2.0]" ]; [ "[100.0, 0.00001, 0]" ] ]
+                    "SELECT JSON_EXTRACT(d,'$.a'), JSON_KEYS(d) FROM documents WHERE id=1", rows [ [ "1.5"; "[\"a\", \"bb\"]" ] ]
+                    "UPDATE documents SET d=JSON_SET(d,'$.c',1) WHERE id=1", Affected 1UL
+                    "SELECT JSON_EXTRACT('{\"a\":1,\"a\":2}','$.a')", rows [ [ "2" ] ]
+                    "INSERT INTO documents VALUES (4,5)", Err(3140, "Invalid JSON text: \"not a JSON text, may need CAST\" at position 0 in value for column 'd'.") ]
+
+              match queryFixture [ "CREATE TABLE documents(d JSON)" ] "INSERT INTO documents VALUES ('{bad}')" with
+              | Err(3140, _) -> ()
+              | other -> failtestf "expected 3140, got %A" other
+
+          testCase "stored JSON text with duplicate keys remains readable"
+          <| fun _ ->
+              // Snapshots written before normalization can hold such text.
+              let document = VJson "{\"a\":1,\"a\":2}"
+              Expect.equal (Fsdb.Functions.jsonExtractUnquotedFn [ document; VString "$.a" ]) (VString "2") "last value"
+
+          testCase "INSERT row aliases expose the proposed row"
+          <| fun _ ->
+              let ambiguous name = Err(1052, $"Column '{name}' in field list is ambiguous")
+              expectMySqlResults
+                  [ "CREATE TABLE u(id INT PRIMARY KEY, name VARCHAR(9), c INT)", Affected 0UL
+                    "INSERT INTO u VALUES (1,'a',1)", Affected 1UL
+                    "INSERT INTO u VALUES (1,'b',2) AS new ON DUPLICATE KEY UPDATE name=name", ambiguous "name"
+                    "INSERT INTO u VALUES (1,'b',2) AS new ON DUPLICATE KEY UPDATE c=u.c+new.c", Affected 2UL
+                    "INSERT INTO u VALUES (1,'b',2) AS new(x,y,z) ON DUPLICATE KEY UPDATE c=c+z,name=y", Affected 2UL
+                    "SELECT * FROM u", rows [ [ "1"; "b"; "5" ] ]
+                    "INSERT INTO u VALUES (1,'b',2) AS new(x,y,y) ON DUPLICATE KEY UPDATE c=c+1", Err(1060, "Duplicate column name 'y'")
+                    "INSERT INTO u VALUES (1,'b',2) AS u ON DUPLICATE KEY UPDATE c=5", Err(1066, "Not unique table/alias: 'u'")
+                    "INSERT INTO u VALUES (1,'b',2) AS new ON DUPLICATE KEY UPDATE c=new.zz", Err(1054, "Unknown column 'new.zz' in 'field list'")
+                    "INSERT INTO u VALUES (1,'b',4) AS new ON DUPLICATE KEY UPDATE c=new.c", Affected 2UL
+                    "SHOW WARNINGS", rows []
+                    "INSERT INTO u SET id=1,c=3 AS n ON DUPLICATE KEY UPDATE c=n.c*10", Affected 2UL
+                    "INSERT INTO u(id) VALUES (1) AS n ON DUPLICATE KEY UPDATE c=n.c", Err(1054, "Unknown column 'n.c' in 'field list'")
+                    "INSERT INTO u(id,c) VALUES (1,6) AS n ON DUPLICATE KEY UPDATE c=(SELECT n.c+MAX(q.id) FROM (SELECT 1 id) q)", Affected 2UL
+                    "SELECT c FROM u", rows [ [ "7" ] ] ]
+
+          testCase "CREATE TRIGGER stores an explicit definer"
+          <| fun _ ->
+              expectMySqlResults
+                  [ "CREATE TABLE t(v VARCHAR(5))", Affected 0UL
+                    "CREATE DEFINER=`nobody`@`localhost` TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.v='z'", Affected 0UL
+                    "SHOW WARNINGS", rows [ [ "Note"; "1449"; "The user specified as a definer ('nobody'@'localhost') does not exist" ] ]
+                    "SELECT DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_NAME='tr'", rows [ [ "nobody@localhost" ] ]
+                    "DROP TRIGGER tr", Affected 0UL
+                    "/*!50003 CREATE*/ /*!50017 DEFINER=CURRENT_USER*/ /*!50003 TRIGGER `tr` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.v='z' */", Affected 0UL
+                    "INSERT INTO t VALUES ('a')", Affected 1UL
+                    "SELECT v FROM t", rows [ [ "z" ] ] ]
+
+          testCase "empty VALUES rows take every column default"
+          <| fun _ ->
+              expectMySqlResults
+                  [ "CREATE TABLE d(id INT PRIMARY KEY AUTO_INCREMENT, a INT DEFAULT 5)", Affected 0UL
+                    "INSERT INTO d VALUES ()", Affected 1UL
+                    "INSERT d() VALUES (),()", Affected 2UL
+                    "REPLACE INTO d VALUES ()", Affected 1UL
+                    "SELECT * FROM d", rows [ [ "1"; "5" ]; [ "2"; "5" ]; [ "3"; "5" ]; [ "4"; "5" ] ] ]
+
+              match queryFixture [ "CREATE TABLE d(a INT, b INT)" ] "INSERT INTO d VALUES (),(1,2)" with
+              | Err(1136, _) -> ()
+              | other -> failtestf "expected 1136, got %A" other
+
+          testCase "SHOW CREATE TABLE writes DDL that restores the same table"
+          <| fun _ ->
+              let ddl =
+                  String.concat
+                      "\n"
+                      [ "CREATE TABLE `t` ("
+                        "  `id` int NOT NULL AUTO_INCREMENT,"
+                        "  `j` json DEFAULT NULL,"
+                        "  `e` enum('a','it''s') DEFAULT 'it''s',"
+                        "  `s` varchar(9) DEFAULT 'a\\\\b''c',"
+                        "  `ts` timestamp NULL DEFAULT NULL,"
+                        "  `at` timestamp(3) NULL DEFAULT '2020-01-01 00:00:00.000',"
+                        "  `up` datetime(2) DEFAULT CURRENT_TIMESTAMP(2) ON UPDATE CURRENT_TIMESTAMP(2),"
+                        "  `b` binary(3) DEFAULT 'a\\0\\0',"
+                        "  `y` year DEFAULT '2020',"
+                        "  `w` varchar(9) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,"
+                        "  PRIMARY KEY (`id`)"
+                        ") ENGINE=InnoDB AUTO_INCREMENT=7 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci" ]
+
+              expectMySqlResults
+                  [ "SET time_zone='+05:00'", Affected 0UL
+                    ddl, Affected 0UL
+                    "SHOW CREATE TABLE t", rows [ [ "t"; ddl ] ]
+                    // A TIMESTAMP default is an instant, shown in the session's zone.
+                    "SET time_zone='+06:00'", Affected 0UL
+                    "SHOW CREATE TABLE t", rows [ [ "t"; ddl.Replace("2020-01-01 00:", "2020-01-01 01:") ] ]
+                    "SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_NAME='t' AND COLUMN_NAME='b'", rows [ [ "0x61" ] ]
+                    "CREATE TABLE l(a VARCHAR(9)) CHARSET=latin1", Affected 0UL
+                    "SHOW CREATE TABLE l", rows [ [ "l"; "CREATE TABLE `l` (\n  `a` varchar(9) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=latin1" ] ] ]
+
+          testCase "statements written by mysqldump are accepted"
+          <| fun _ ->
+              let run = queryFixture []
+              for sql in
+                  [ "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `dumped` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */"
+                    "USE `dumped`"
+                    "CREATE TABLE `t` (`id` int NOT NULL, `n` int, PRIMARY KEY (`id`), KEY `k` (`n`) COMMENT 'by n') ENGINE=InnoDB STATS_PERSISTENT=1 ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 MAX_ROWS=10"
+                    "CREATE VIEW v AS SELECT id FROM t" ] do
+                  match run sql with
+                  | Affected _ -> ()
+                  | other -> failtestf "%s returned %A" sql other
+
+              match run "SHOW CREATE TABLE `v`" with
+              | ResultSet([ "View"; "Create View"; "character_set_client"; "collation_connection" ], [ [ Some "v"; _; _; _ ] ]) -> ()
+              | other -> failtestf "expected the view definition, got %A" other
+
+              match run "SHOW FULL FIELDS IN `t` IN `dumped` WHERE Field='n'" with
+              | ResultSet(_, [ Some "n" :: _ ]) -> ()
+              | other -> failtestf "expected one field, got %A" other
+
+              Expect.equal
+                  (run "SHOW CREATE DATABASE IF NOT EXISTS dumped")
+                  (ResultSet(
+                      [ "Database"; "Create Database" ],
+                      [ [ Some "dumped"
+                          Some "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `dumped` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */" ] ]
+                  ))
+                  "the guard mysqldump asks for"
+
+              // Encryption is never applied, so it cannot be requested.
+              match run "CREATE DATABASE secret ENCRYPTION='Y'" with
+              | Err(1235, _) -> ()
+              | other -> failtestf "expected 1235, got %A" other
+
+          testCase "SHOW filters evaluate WHERE over the displayed columns"
+          <| fun _ ->
+              let run =
+                  queryFixture
+                      [ "CREATE DATABASE shown"; "CREATE DATABASE other"
+                        "CREATE FUNCTION shown.alpha() RETURNS INT DETERMINISTIC RETURN 1"
+                        "CREATE FUNCTION other.beta() RETURNS INT DETERMINISTIC RETURN 1"
+                        "CREATE TABLE shown.t(id INT)"
+                        "USE shown"
+                        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.id=1" ]
+
+              for sql, expected in
+                  [ "SHOW FUNCTION STATUS WHERE Db='shown'", [ "shown" ]
+                    "SHOW FUNCTION STATUS LIKE 'B%'", [ "other" ]
+                    "SHOW FUNCTION STATUS WHERE Db='shown' AND Name LIKE 'b%'", []
+                    "SHOW TRIGGERS FROM shown LIKE 't'", [ "tr" ]
+                    "SHOW TRIGGERS FROM shown WHERE `Trigger`='where'", []
+                    "SHOW DATABASES WHERE `Database` IN ('shown','where')", [ "shown" ]
+                    "SHOW TABLES IN shown WHERE Table_type='BASE TABLE'", [ "t" ]
+                    "SHOW VARIABLES WHERE Variable_name='autocommit' OR Variable_name='sql_notes'", [ "autocommit"; "sql_notes" ] ] do
+                  match run sql with
+                  | ResultSet(_, actual) -> Expect.equal (actual |> List.choose List.head) expected sql
+                  | other -> failtestf "%s returned %A" sql other
+
+              match run "SHOW FUNCTION STATUS WHERE nope=1" with
+              | Err(1054, "Unknown column 'nope' in 'where clause'") -> ()
+              | other -> failtestf "expected 1054, got %A" other
+
+          testCase "inert MySQL variables keep their scope, type and range"
+          <| fun _ ->
+              expectMySqlResults
+                  [ "SET SESSION sort_buffer_size=1000000", Affected 0UL
+                    "SELECT @@sort_buffer_size, @@server_id, @@log_bin, @@gtid_mode", rows [ [ "1000000"; "1"; "0"; "OFF" ] ]
+                    "SET SESSION sort_buffer_size=1", Affected 0UL
+                    "SHOW WARNINGS", rows [ [ "Warning"; "1292"; "Truncated incorrect sort_buffer_size value: '1'" ] ]
+                    "SELECT @@sort_buffer_size", rows [ [ "32768" ] ]
+                    "SET SESSION optimizer_switch='index_merge=off'", Affected 0UL
+                    "SELECT @@optimizer_switch LIKE 'index_merge=off,index_merge_union=on,%'", rows [ [ "1" ] ]
+                    "SET optimizer_switch='nope=on'", Err(1231, "Variable 'optimizer_switch' can't be set to the value of 'nope=on'")
+                    "SET SESSION server_id=5", Err(1229, "Variable 'server_id' is a GLOBAL variable and should be set with SET GLOBAL")
+                    "SET GLOBAL port=5", Err(1238, "Variable 'port' is a read only variable")
+                    "SET SESSION net_write_timeout=600", Affected 0UL
+                    "SELECT @@net_write_timeout, @@global.net_write_timeout", rows [ [ "600"; "60" ] ]
+                    // Accepting this value would claim behavior fsdb does not have.
+                    "SET SESSION sql_require_primary_key=1", Err(1235, "This version of fsdb doesn't yet support 'sql_require_primary_key = 1'") ] ]

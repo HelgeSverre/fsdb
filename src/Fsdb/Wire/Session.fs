@@ -119,8 +119,19 @@ let defaultVariables: Map<string, string option> =
           "ft_query_expansion_limit", string StorageOptions.defaults.FullTextQueryExpansionLimit
           "read_only", "OFF"
           "restrict_fk_on_non_standard_key", "ON"
-          "sql_generate_invisible_primary_key", "OFF" ]
+          "sql_generate_invisible_primary_key", "OFF"
+          // The listener replaces the values that describe this server.
+          "port", "0"
+          "socket", ""
+          "hostname", Environment.MachineName
+          "datadir", ""
+          "tmpdir", IO.Path.GetTempPath().TrimEnd(IO.Path.DirectorySeparatorChar)
+          "server_uuid", string (Guid.NewGuid())
+          "version_compile_machine", Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()
+          "require_secure_transport", "OFF"
+          "sql_quote_show_create", "ON" ]
         |> Map.map (fun _ v -> Some v)
+        |> fun known -> InertVariables.all |> Map.fold (fun variables name (_, variable) -> Map.add name (Some variable.Default) variables) known
         |> Map.add "secure_file_priv" None
         |> Map.add "innodb_ft_user_stopword_table" None
         |> Map.add "innodb_ft_server_stopword_table" None
@@ -550,6 +561,10 @@ let clearSessionStateChanges (session: Session) =
 let private booleanSystemVariables =
     Set.ofList
         [ "autocommit"
+          "general_log"
+          "slow_query_log"
+          "sql_log_bin"
+          "sql_safe_updates"
           "foreign_key_checks"
           "innodb_file_per_table"
           "local_infile"
@@ -564,15 +579,18 @@ let private booleanSystemVariables =
           "tx_read_only"
           "unique_checks" ]
 
+let isBooleanVariable name = Set.contains name booleanSystemVariables
+
+/// Displays a switch the way SHOW VARIABLES and session tracking do.
+let booleanVariableText (value: string option) =
+    match value |> Option.map (_.Trim().ToUpperInvariant()) with
+    | Some("0" | "OFF" | "FALSE") -> "OFF"
+    | _ -> "ON"
+
 let private sessionTrackValue (name: string) (value: string option) =
     match value with
     | None -> ""
-    | Some value when Set.contains name booleanSystemVariables ->
-        match value.Trim().ToUpperInvariant() with
-        | "0"
-        | "OFF"
-        | "FALSE" -> "OFF"
-        | _ -> "ON"
+    | value when isBooleanVariable name -> booleanVariableText value
     | Some value -> value
 
 let private trackingIsEnabled name (session: Session) =

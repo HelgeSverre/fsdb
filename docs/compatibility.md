@@ -410,19 +410,20 @@ Supported `information_schema` descriptors are pinned against MySQL 8.4.
 The [native TablePlus run](../torture/findings/2026-11-26-tableplus-compatibility.md)
 also verified paging and sorting, grid edits, composite-key and keyless
 tables, CSV import/export, TLS with a restricted account, schema creation,
-and routine and trigger inspection. The tested TablePlus Backup workflow
-uses `mysqldump`, which stops at Fsdb's session `net_write_timeout` restriction.
-A native dump can also stop on an explicit trigger definer and leave a
-partial restore. Use the [physical backup procedure](operations.md#back-up-and-restore)
-for a complete durable directory.
+and routine and trigger inspection. Its Backup workflow uses `mysqldump`.
+
+MySQL 8.4's `mysqldump` with `--single-transaction --routines --triggers
+--events` round-trips tables, generated columns, foreign keys, views,
+triggers, routines, and events in both directions between fsdb and MySQL.
+Storage options such as `ROW_FORMAT` and index comments are read but not kept.
 
 The fixture also includes `SHOW SLAVE STATUS`, which MySQL 8.4 rejects with
 1064; accepting a familiar but removed statement would be a compatibility bug.
 
 Stored views, triggers, procedures, functions, parameters, and events populate
 their corresponding catalogs. `PROCESSLIST`, `Threads_connected`, and `KILL`
-operate on the live connection registry. In the audited running-query case,
-`KILL QUERY` disconnects the victim and rolls back its open transaction.
+operate on the live connection registry. `KILL QUERY` interrupts the running
+statement with 1317 and keeps the session and its open transaction.
 
 `information_schema.INNODB_TRX` exposes active seeded transactions, including
 their isolation mode, logical write weight, and held row stripes. InnoDB-only
@@ -927,6 +928,11 @@ validation path:
 
 `max_load_data_bytes` and the `wal_*` controls are fsdb-only configuration;
 they do not appear as invented MySQL system variables.
+
+Variables that only tune MySQL internals, such as `sort_buffer_size`, can be
+read and set within their documented scope and range but have no effect.
+Variables whose other values would change behavior fsdb does not implement,
+such as `sql_require_primary_key`, refuse those values with 1235.
 
 The option-file parser follows MySQL's format rather than a generic INI
 dialect. It accepts:

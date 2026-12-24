@@ -985,6 +985,7 @@ let private sessionWaitTimeout (session: Session) =
         sessionTimeout "wait_timeout" Limits.waitTimeoutSeconds session
 
 let private sessionNetReadTimeout = sessionTimeout "net_read_timeout" Limits.netReadTimeoutSeconds
+let private sessionNetWriteTimeout = sessionTimeout "net_write_timeout" Limits.netWriteTimeoutSeconds
 
 let private managedStringBytes (value: string) = 32L + int64 value.Length * 2L
 
@@ -1067,10 +1068,16 @@ let private withCancellationWatch (client: TcpClient) (entry: InformationSchema.
     DynamicScope.withThreadValue Storage.queryCancellation queryCts.Token (fun () ->
         // `KILL QUERY <id>` from another connection cancels through the same
         // token the disconnect watcher uses.
-        entry |> Option.iter (fun e -> e.CancelQuery <- Some(fun () -> queryCts.Cancel()))
+        let killed = ref 0
+        entry
+        |> Option.iter (fun e ->
+            e.CancelQuery <-
+                Some(fun () ->
+                    Volatile.Write(&killed.contents, 1)
+                    queryCts.Cancel()))
 
         try
-            body ()
+            DynamicScope.withThreadValue Limits.queryKilled (fun () -> Volatile.Read(&killed.contents) = 1) body
         finally
             entry |> Option.iter (fun e -> e.CancelQuery <- None)
             watchCts.Cancel())
@@ -1722,6 +1729,7 @@ let private handleConnection
                 let rec loop (session: Session) : Async<unit> =
                     async {
                         activeSession <- Some session
+                        Limits.sessionNetWriteTimeoutSeconds.Value <- Some(sessionNetWriteTimeout session)
                         compressedStream |> Option.iter (fun compressed -> compressed.BeginCommand())
 
                         match!
@@ -2775,6 +2783,11 @@ let private serveLoop
     : Async<unit> =
     validateTransportOptions options
     use _scheduler = EventScheduler.acquire store customFunctions
+    let dataDirectory = store.Durability.Sink |> Option.map _.DataDirectory |> Option.defaultValue ""
+    [ "port", string (port listener)
+      "datadir", dataDirectory
+      "require_secure_transport", (if options.RequireSecureTransport then "ON" else "OFF") ]
+    |> List.iter (fun (name, value) -> Session.setGlobalVariable store name (Some value))
 
     let clients =
         if drainClients then Some(System.Collections.Concurrent.ConcurrentDictionary<int, TcpClient * Task<unit>>())

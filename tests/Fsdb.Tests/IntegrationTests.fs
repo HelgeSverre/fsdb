@@ -2848,7 +2848,7 @@ let tests =
                   let! hasRow = reader.ReadAsync() |> Async.AwaitTask
                   Expect.isTrue hasRow "JSON row present"
                   Expect.equal (reader.GetDataTypeName 0) "JSON" "JSON type"
-                  Expect.equal (reader.GetString 0) "{\"ok\":true}" "JSON text"
+                  Expect.equal (reader.GetString 0) "{\"ok\": true}" "JSON text"
               }
               |> Async.RunSynchronously
 
@@ -4168,6 +4168,9 @@ let tests =
 
                   use victim = new MySqlConnector.MySqlConnection(connStr)
                   do! victim.OpenAsync() |> Async.AwaitTask
+                  use beforeCancel = victim.CreateCommand()
+                  beforeCancel.CommandText <- "START TRANSACTION; INSERT INTO upd_cancel VALUES (1000000, 7)"
+                  do! beforeCancel.ExecuteNonQueryAsync() |> Async.AwaitTask |> Async.Ignore
                   use updCmd = victim.CreateCommand()
                   // SLOWFN(v) is v+1, never -1: zero rows match, so the
                   // updater/coerceRow path never runs and only the
@@ -4185,11 +4188,7 @@ let tests =
                   Expect.isTrue (System.Threading.Interlocked.Read(&slowCalls) >= 10L) "the UPDATE was actually underway before Cancel"
                   updCmd.Cancel()
 
-                  // The cancelled statement surfaces as a client-side
-                  // exception (fsdb ends the victim's command loop on
-                  // cancellation rather than replying 1317) — either
-                  // way it must not report success.
-                  let! threw =
+                  let! interrupted =
                       async {
                           try
                               let! _ = updTask |> Async.AwaitTask
@@ -4198,7 +4197,12 @@ let tests =
                               return true
                       }
 
-                  Expect.isTrue threw "the cancelled UPDATE did not report success"
+                  Expect.isTrue interrupted "the cancelled UPDATE did not report success"
+
+                  use afterCancel = victim.CreateCommand()
+                  afterCancel.CommandText <- "SELECT v FROM upd_cancel WHERE id = 1000000"
+                  let! ownRow = afterCancel.ExecuteScalarAsync() |> Async.AwaitTask
+                  Expect.equal (Convert.ToInt64 ownRow) 7L "KILL QUERY keeps the session and its transaction"
 
                   // Same honest "stopped" signal the disconnect test
                   // uses: SLOWFN's call count settles instead of

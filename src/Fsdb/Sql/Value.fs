@@ -1246,8 +1246,31 @@ let private normalizeExponent (s: string) =
 
         mantissa + "e" + sign + digits
 
+/// MySQL writes the shortest round-trip digits in positional form from 1e-15
+/// up to 1e15, and with an exponent outside that range.
 let private formatDouble (value: float) =
-    value.ToString(CultureInfo.InvariantCulture) |> normalizeExponent
+    let magnitude = abs value
+    if not (Double.IsFinite value) || magnitude = 0.0 then
+        value.ToString(CultureInfo.InvariantCulture)
+    elif magnitude >= 1e-15 && magnitude < 1e15 then
+        let text = value.ToString("R", CultureInfo.InvariantCulture)
+        match text.IndexOf 'E' with
+        | -1 -> text
+        | exponentAt ->
+            let mantissa = text.Substring(0, exponentAt)
+            let exponent = Int32.Parse(text.Substring(exponentAt + 1), CultureInfo.InvariantCulture)
+            let sign, digits = if mantissa.StartsWith "-" then "-", mantissa.Substring 1 else "", mantissa
+            sign + "0." + String('0', -exponent - 1) + digits.Replace(".", "")
+    else
+        let text = value.ToString("R", CultureInfo.InvariantCulture)
+        if text.Contains 'E' then normalizeExponent text
+        else
+            // 1e15 up to 1e16 still prints positionally in .NET.
+            let sign, digits = if text.StartsWith "-" then "-", text.Substring 1 else "", text
+            let whole = digits.Split('.').[0]
+            let significant = digits.Replace(".", "").TrimEnd '0'
+            let fraction = if significant.Length > 1 then "." + significant.Substring 1 else ""
+            sprintf "%s%c%se%d" sign significant.[0] fraction (whole.Length - 1)
 
 /// MySQL converts the shortest round-trip digits. A direct CLR cast
 /// rounds to 15 significant digits and can merge neighboring keys.
@@ -1871,6 +1894,52 @@ let private jsonRankOfNode (node: JsonNode) : int =
         | JsonValueKind.False -> 5
         | _ -> 2
 
+let private uniqueJsonProperties = JsonDocumentOptions(AllowDuplicateProperties = false)
+
+/// Copies a parsed document into independent nodes. The last duplicate
+/// property wins, as in MySQL.
+let rec private jsonNodeOf numberNode (element: JsonElement) : JsonNode =
+    match element.ValueKind with
+    | JsonValueKind.Object ->
+        let result = JsonObject()
+        for property in element.EnumerateObject() do
+            result.[property.Name] <- jsonNodeOf numberNode property.Value
+        result
+    | JsonValueKind.Array ->
+        let result = JsonArray()
+        for item in element.EnumerateArray() do
+            result.Add(jsonNodeOf numberNode item)
+        result
+    | JsonValueKind.Null -> null
+    | JsonValueKind.Number -> numberNode element
+    | _ -> JsonValue.Create(element.Clone())
+
+/// Parses JSON that keeps its written numbers, such as a stored document.
+/// `JsonNode` fails lazily on duplicate properties, so those documents take
+/// the copying path.
+let parseJsonNode (text: string) : JsonNode =
+    try
+        JsonNode.Parse(text, Nullable(), uniqueJsonProperties)
+    with :? JsonException ->
+        use document = JsonDocument.Parse text
+        jsonNodeOf (fun element -> JsonValue.Create(element.Clone())) document.RootElement
+
+/// Parses SQL text as JSON. Integers keep 64-bit precision; every other
+/// number becomes a DOUBLE, as in MySQL.
+let parseJsonText (text: string) : JsonNode =
+    let number (element: JsonElement) : JsonNode =
+        let approximate = element.GetRawText().IndexOfAny [| '.'; 'e'; 'E' |] >= 0
+        match approximate, element.TryGetInt64(), element.TryGetUInt64() with
+        | false, (true, value), _ -> JsonValue.Create value
+        | false, _, (true, value) -> JsonValue.Create value
+        | _ ->
+            let value = element.GetDouble()
+            if Double.IsFinite value then JsonValue.Create value
+            else raise (JsonException "Number too big to be stored in double.")
+
+    use document = JsonDocument.Parse text
+    jsonNodeOf number document.RootElement
+
 /// A `Value` as the (rank, node) pair `compareJson` orders by. Types with
 /// no JSON scalar shape (dates, binary) keep their SQL rank and compare
 /// against their own kind through `compare`'s ordinary rules, so the node
@@ -1878,7 +1947,7 @@ let private jsonRankOfNode (node: JsonNode) : int =
 let private asJsonOperand (v: Value) : int * JsonNode =
     let node (s: string) =
         try
-            JsonNode.Parse s
+            parseJsonNode s
         with _ ->
             JsonValue.Create s
 

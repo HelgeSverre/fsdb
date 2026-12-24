@@ -478,7 +478,7 @@ let tests =
 
               match Fsdb.QueryHandler.handle session "SHOW CREATE TABLE alt" |> snd with
               | ResultSet(_, [ [ Some "alt"; Some ddl ] ]) ->
-                  Expect.stringContains ddl "`name` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci" "the added column inherits the table's declared collation"
+                  Expect.stringContains ddl "`name` varchar(10) COLLATE utf8mb4_unicode_ci" "the added column inherits the table's declared collation"
                   Expect.stringContains ddl "`tag` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" "an explicit column COLLATE wins over the table default"
                   Expect.stringContains ddl "`id` int DEFAULT NULL" "the INT column renders plain"
               | other -> failtestf "expected SHOW CREATE TABLE output, got %A" other

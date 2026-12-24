@@ -32,6 +32,11 @@ exception SqlError of code: int * message: string
 let private intervalTimeZone = AsyncLocal<SqlTimeZone option>()
 let private synchronousIntervalTimeZone = new ThreadLocal<SqlTimeZone option>()
 
+let internal statementTimeZone () =
+    synchronousIntervalTimeZone.Value
+    |> Option.orElse intervalTimeZone.Value
+    |> Option.defaultValue SystemTimeZone
+
 let withIntervalTimeZone zone body =
     DynamicScope.withValue intervalTimeZone (Some zone) (fun () ->
         DynamicScope.withThreadValue synchronousIntervalTimeZone (Some zone) body)
@@ -728,7 +733,13 @@ let rec private formatJsonNode (node: JsonNode) : string =
         + "}"
     | :? JsonArray as a -> "[" + (a |> Seq.map formatJsonNode |> String.concat ", ") + "]"
     | _ when node.GetValueKind() = JsonValueKind.String -> jsonQuote (node.GetValue<string>())
-    | _ -> node.ToJsonString jsonRenderOptions
+    | _ ->
+        match node.GetValue<obj>() with
+        | :? double as number ->
+            let text = VDouble number |> toText |> Option.defaultValue "null"
+            // MySQL marks a DOUBLE that prints as an integer.
+            if text.IndexOfAny [| '.'; 'e' |] >= 0 then text else text + ".0"
+        | _ -> node.ToJsonString jsonRenderOptions
 
 // JSON_TABLE shares this path implementation with scalar JSON functions so
 // path parsing cannot diverge between the two call sites.
@@ -738,7 +749,7 @@ let rec private formatJsonNode (node: JsonNode) : string =
 /// node inside `Ok`.
 let jsonParseDocument (text: string) : Result<JsonNode, unit> =
     try
-        Ok(JsonNode.Parse text)
+        Ok(parseJsonText text)
     with _ ->
         Error()
 
@@ -762,7 +773,9 @@ let private tryParseJsonValue (v: Value) : JsonNode option =
         | None -> None
         | Some s ->
             try
-                Some(JsonNode.Parse s)
+                match v with
+                | VJson _ -> Some(parseJsonNode s)
+                | _ -> Some(parseJsonText s)
             with _ ->
                 None
 
@@ -780,7 +793,7 @@ let private valueToJsonNode (v: Value) : JsonNode =
     | VDecimal d -> JsonValue.Create d
     | VJson j ->
         try
-            JsonNode.Parse j
+            parseJsonNode j
         with _ ->
             JsonValue.Create j
     | _ -> JsonValue.Create(v |> toText |> Option.defaultValue "")
@@ -871,7 +884,7 @@ let private jsonUnquoteFn: Scalar =
         | None -> VNull
         | Some s ->
             try
-                match JsonNode.Parse s with
+                match (match v with VJson _ -> parseJsonNode s | _ -> parseJsonText s) with
                 | null -> VString "null"
                 | node when node.GetValueKind() = JsonValueKind.String -> VString(node.GetValue<string>())
                 | node -> VString(formatJsonNode node)
@@ -1705,7 +1718,7 @@ let private jsonTypeOf (node: JsonNode) : string =
         | JsonValueKind.True
         | JsonValueKind.False -> "BOOLEAN"
         | JsonValueKind.Number ->
-            let raw = node.ToJsonString()
+            let raw = formatJsonNode node
             if raw.IndexOfAny [| '.'; 'e'; 'E' |] >= 0 then "DOUBLE" else "INTEGER"
         | _ -> "OPAQUE"
 
@@ -1883,7 +1896,7 @@ let rec private jsonBinaryPayloadSize (inlineWidth: int) (node: JsonNode) : int6
             let length = Text.Encoding.UTF8.GetByteCount(node.GetValue<string>())
             int64 (variableLengthSize length + length)
         | JsonValueKind.Number ->
-            let text = node.ToJsonString(jsonRenderOptions)
+            let text = formatJsonNode node
 
             match Int64.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture) with
             | true, number when number >= int64 Int16.MinValue && number <= int64 Int16.MaxValue ->
@@ -2392,11 +2405,7 @@ let private applyDateInterval (sign: float) (dateV: Value) (amount: float) (unit
         let dateTime =
             match dateV with
             | VTime value ->
-                let zone =
-                    synchronousIntervalTimeZone.Value
-                    |> Option.orElse intervalTimeZone.Value
-                    |> Option.defaultValue SystemTimeZone
-                let today = (sqlTimeZoneFromUtc zone DateTime.UtcNow).Date
+                let today = (sqlTimeZoneFromUtc (statementTimeZone ()) DateTime.UtcNow).Date
                 try Some(today.AddTicks(timeTicks value))
                 with :? ArgumentOutOfRangeException -> None
             | _ -> tryDateTimeValue dateV
@@ -5191,15 +5200,40 @@ let private randFn: Scalar =
     | [ seed ] when not (anyNull [ seed ]) -> VDouble(seededRandom seed)
     | _ -> VNull
 
-let private greatestFn: Scalar =
-    function
-    | args when anyNull args || List.isEmpty args -> VNull
-    | args -> args |> List.reduce (fun a b -> if Value.compare a b >= 0 then a else b)
+type internal Extremum =
+    | Greatest
+    | Least
 
-let private leastFn: Scalar =
-    function
-    | args when anyNull args || List.isEmpty args -> VNull
-    | args -> args |> List.reduce (fun a b -> if Value.compare a b <= 0 then a else b)
+/// One text argument puts every number in the text domain. Other mixtures,
+/// including temporal values, keep `Value.compare`'s domains.
+let internal extremumOf extremum compareText (arguments: Value list) : Value =
+    let isText = function VString _ | VEncodedString _ -> true | _ -> false
+    let isNumber = function VInt _ | VUInt _ | VDecimal _ | VDouble _ -> true | _ -> false
+    let asText value = if isText value then value else VString(toText value |> Option.defaultValue "")
+
+    match arguments with
+    | [] -> VNull
+    | _ when anyNull arguments -> VNull
+    | _ when List.exists isText arguments && arguments |> List.forall (fun value -> isText value || isNumber value) ->
+        arguments
+        |> List.map asText
+        |> List.reduce (fun best candidate ->
+            let comparison: int = compareText (toText candidate |> Option.defaultValue "") (toText best |> Option.defaultValue "")
+            match extremum with
+            | Greatest when comparison >= 0 -> candidate
+            | Least when comparison < 0 -> candidate
+            | _ -> best)
+    | _ ->
+        arguments
+        |> List.reduce (fun best candidate ->
+            let comparison = Value.compare best candidate
+            match extremum with
+            | Greatest when comparison < 0 -> candidate
+            | Least when comparison > 0 -> candidate
+            | _ -> best)
+
+let private greatestFn: Scalar = extremumOf Greatest Collation.defaultCollation.ComparePrimary
+let private leastFn: Scalar = extremumOf Least Collation.defaultCollation.ComparePrimary
 
 /// `NULLIF(a, b)`: NULL when `a = b`; otherwise `a` — including when the
 /// comparison itself is unknown (either side NULL), since MySQL's `<>`

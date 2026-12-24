@@ -7332,6 +7332,36 @@ let private comparisonCollation
         (collationOperand ctx leftExpr leftColumn)
         (collationOperand ctx rightExpr rightColumn)
 
+/// Resolves the collation shared by the text operands of a function.
+let private aggregateCollation ctx operation (operands: (Expr * Value) list) : Result<Collation.Collation, EvalError> =
+    operands
+    |> List.choose (function
+        | expression, (VString _ | VEncodedString _) ->
+            Some(collationOperand ctx expression (tryColumnDefForExpr ctx expression))
+        | _ -> None)
+    |> function
+        | [] -> Ok ctx.Store.ExecutionSettings.ConnectionCollation
+        | first :: rest ->
+            rest
+            |> List.fold
+                (fun state operand ->
+                    state
+                    |> Result.bind (fun winner ->
+                        resolveOperandCollation operation winner operand
+                        |> Result.map (fun collation ->
+                            { operand with
+                                Collation = collation
+                                Coercibility = min winner.Coercibility operand.Coercibility
+                                Charset = charsetOfCollation collation })))
+                (Ok first)
+            |> Result.map _.Collation
+
+let private (|ExtremumFunction|_|) (name: string) =
+    match name.ToUpperInvariant() with
+    | "GREATEST" -> Some Functions.Greatest
+    | "LEAST" -> Some Functions.Least
+    | _ -> None
+
 let private comparisonName = function
     | Eq -> "="
     | NullSafeEq -> "<=>"
@@ -8722,6 +8752,27 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                         | VInt _ | VUInt _ | VDecimal _ | VBit _ -> true
                         | VDouble number -> System.Double.IsFinite number
                         | _ -> false
+                    let isTextColumn =
+                        match tryColumnDefForExpr ctx e with
+                        | Some { Type = TEnum _ | TSet _ } -> false
+                        | _ -> true
+                    // A text operand beside any number compares every
+                    // operand as DOUBLE.
+                    let textAsNumber =
+                        match ve with
+                        | VString _ when isTextColumn ->
+                            [ vlo; vhi ] |> List.exists numeric
+                            && [ vlo; vhi ] |> List.forall (function VNull | VString _ -> true | value -> numeric value)
+                        | _ -> false
+                    let asDouble = function
+                        | VString text ->
+                            let number, truncated = Value.coerceLeadingDouble text
+                            if truncated then Diagnostics.numericConversion "DOUBLE" text
+                            VDouble number
+                        | value -> value
+                    let ve, vlo, vhi =
+                        if textAsNumber then asDouble ve, asDouble vlo, asDouble vhi
+                        else ve, vlo, vhi
                     // BETWEEN resolves one comparison domain for all three
                     // operands. A DOUBLE bound makes numeric DECIMAL values
                     // approximate even beside an exact DECIMAL bound.
@@ -8860,6 +8911,13 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
         eval argument |> Result.map (Functions.weightString (keyCollation ctx source))
     | NamedFunction "IF" [ condition; whenTrue; whenFalse ] when Functions.isUnmodifiedBuiltinScalar "IF" ctx.Registry ->
         evalIfResult ctx expr condition whenTrue whenFalse eval
+    | FuncCall((ExtremumFunction extremum as name), arguments) when Functions.isUnmodifiedBuiltinScalar name ctx.Registry ->
+        arguments
+        |> traverse eval
+        |> Result.bind (fun values ->
+            let values = prepareScalarArguments ctx name arguments values
+            aggregateCollation ctx (name.ToLowerInvariant()) (List.zip arguments values)
+            |> Result.map (fun collation -> Functions.extremumOf extremum collation.ComparePrimary values))
     | NamedFunction "NULLIF" [ first; comparison ] when Functions.isUnmodifiedBuiltinScalar "NULLIF" ctx.Registry ->
         eval first
         |> Result.bind (fun value ->
@@ -9603,7 +9661,12 @@ and private isClosedExpression registry allowAssignments expression =
 and private normalizeNumericResult ctx expression value =
     let normalize number =
         match metadataOfExpr ctx expression with
-        | Some metadata when metadata.TypeId = TypeNewDecimal -> VDecimal number
+        | Some metadata when metadata.TypeId = TypeNewDecimal ->
+            // Every branch shares the declared scale, so 0 beside DECIMAL(8,2) is 0.00.
+            if metadata.Decimals > 28uy then VDecimal number
+            else VDecimal(number + System.Decimal(0, 0, 0, false, metadata.Decimals))
+        | Some metadata when metadata.TypeId = TypeVarString || metadata.TypeId = TypeString ->
+            Value.toText value |> Option.map VString |> Option.defaultValue value
         | Some metadata when metadata.TypeId = TypeDouble || metadata.TypeId = TypeFloat -> VDouble(Value.toDouble value)
         | Some metadata when metadata.TypeId = TypeLongLong && System.Decimal.Truncate number = number ->
             if hasMetadataFlag UnsignedFlag metadata then
@@ -13552,7 +13615,7 @@ and private jsonTableRows (doc: Value) (path: string) (columns: JsonTableColumn 
                 | JsonValueKind.String -> VString(node.GetValue<string>())
                 | JsonValueKind.True -> VInt 1L
                 | JsonValueKind.False -> VInt 0L
-                | _ -> VString(node.ToJsonString())
+                | _ -> VString(Functions.jsonNodeText node)
 
             match raw with
             // An object/array under a scalar column: `raw` was already
@@ -30509,20 +30572,30 @@ let private qualifyViewReference qualifier =
 let private (|InsertCandidateReference|_|) = function
     | FuncCall(name, [ (Col _ | QualifiedCol _) as reference ]) when equalsIgnoreCase name "VALUES" ->
         Some reference
+    | FuncCall(name, [ (Col _ | QualifiedCol _ | Lit(VInt _)) as reference ]) when name = insertRowAliasFunction ->
+        Some reference
     | _ -> None
 
 let private substituteValuesFunc table (columnIndex: Map<string, int list>) (candidate: Value[]) : Expr -> Expr =
-    rewriteExprWith (function
+    Expression.rewriteTree (function
+        // A row alias without a column list exposes every table column.
+        | FuncCall(name, [ QualifiedCol(_, column) as reference ]) when name = insertRowAliasFunction ->
+            Map.tryFind (column.ToLowerInvariant()) columnIndex
+            |> Option.bind List.tryHead
+            |> Option.map (fun index -> Lit candidate.[index])
+            |> Option.orElse (Some reference)
         | InsertCandidateReference reference ->
             // `candidate` is always the row for the one table this INSERT
             // targets, so there's no cross-table ambiguity to consider here
             // the way `resolveCol` has to for a JOIN — just take the column.
+            let named (column: string) = Map.tryFind (column.ToLowerInvariant()) columnIndex |> Option.bind List.tryHead
+
             match reference with
-            | Col column -> Some column
-            | QualifiedCol(owner, column) when equalsIgnoreCase owner table -> Some column
+            | Col column -> named column
+            | QualifiedCol(owner, column) when equalsIgnoreCase owner table -> named column
+            | Lit(VInt position) when position < int64 candidate.Length -> Some(int position)
             | _ -> None
-            |> Option.bind (fun column -> Map.tryFind (column.ToLowerInvariant()) columnIndex)
-            |> Option.bind (List.tryHead >> Option.map (fun index -> Lit candidate.[index]))
+            |> Option.map (fun index -> Lit candidate.[index])
         | _ -> None)
 
 let private insertSelectSourceReferences (assignments: (string * Expr) list) : Expr list =
@@ -31316,7 +31389,8 @@ let tryJoinedViewLoadError (store: Store) (defaultDatabase: string) (qualifiedNa
 
 let private rewriteViewExpression (view: UpdatableView) (expression: Expr) =
     rewriteViewReferences (function
-        | FuncCall(name, [ Col column ]) when name.Equals("VALUES", System.StringComparison.OrdinalIgnoreCase) ->
+        | FuncCall(name, [ Col column ])
+            when name.Equals("VALUES", System.StringComparison.OrdinalIgnoreCase) || name = insertRowAliasFunction ->
             view.Columns
             |> Map.tryFind (column.ToLowerInvariant())
             |> Option.map (fun baseColumn -> FuncCall(name, [ Col baseColumn ]))
@@ -35969,6 +36043,18 @@ let private triggerNamed database name (rows: seq<Value[]>) : SystemCatalog.Trig
         equalsIgnoreCase trigger.Schema database
         && equalsIgnoreCase trigger.Name name)
 
+let private authorizedDefiner store currentAccount requested : Result<Auth.Account, EvalError> =
+    match requested with
+    | Some account
+        when not (Auth.sameAccount account currentAccount)
+             && not (Auth.hasGlobalPrivForAccount store currentAccount "SUPER") ->
+        Error(
+            1227,
+            "Access denied; you need (at least one of) the SUPER or SET_ANY_DEFINER privilege(s) for this operation"
+        )
+    | Some account -> Ok account
+    | None -> Ok currentAccount
+
 type private TriggerCreationDisposition =
     | StoreTrigger
     | KeepExistingTrigger
@@ -37312,6 +37398,13 @@ let rec private executeAsWithViewSources
 
         indices
         |> Result.bind (fun indices ->
+            // `VALUES ()` without a column list is a row of defaults.
+            let rows =
+                if targetColumns.IsEmpty && rows |> List.forall List.isEmpty then
+                    rows |> List.map (fun _ -> indices |> List.map (fun _ -> FuncCall("DEFAULT", [])))
+                else
+                    rows
+
             rows
             |> traverse (validateRow indices)
             |> Result.bind (fun _ -> rows |> traverse (evaluateRow indices)))
@@ -39060,21 +39153,11 @@ let rec private executeAsWithViewSources
 
         let requestedDefiner =
             match viewSpec.Definer with
-            | Some CurrentViewDefiner -> Some currentAccount
-            | Some(ExplicitViewDefiner(user, host)) -> Some(Auth.account user host)
+            | Some CurrentDefiner -> Some currentAccount
+            | Some(ExplicitDefiner(user, host)) -> Some(Auth.account user host)
             | None -> None
 
-        let definer =
-            match requestedDefiner with
-            | Some account
-                when not (Auth.sameAccount account currentAccount)
-                     && not (Auth.hasGlobalPrivForAccount store currentAccount "SUPER") ->
-                Error(
-                    1227,
-                    "Access denied; you need (at least one of) the SUPER or SET_ANY_DEFINER privilege(s) for this operation"
-                )
-            | Some account -> Ok(Auth.formatAccount account)
-            | None -> Ok(Auth.formatAccount currentAccount)
+        let definer = authorizedDefiner store currentAccount requestedDefiner |> Result.map Auth.formatAccount
 
         let missingDefiner =
             requestedDefiner
@@ -39253,9 +39336,16 @@ let rec private executeAsWithViewSources
             | TriggerUpdate -> "UPDATE"
             | TriggerDelete -> "DELETE"
 
-        match scan store db table with
-        | Error e -> ids, storageErr e
-        | Ok(columns, _) ->
+        let requestedDefiner =
+            match creation.Definer with
+            | Some(ExplicitDefiner(user, host)) -> Some(Auth.account user host)
+            | Some CurrentDefiner
+            | None -> None
+
+        match authorizedDefiner store currentAccount requestedDefiner, scan store db table with
+        | Error(code, message), _ -> ids, Err(code, message)
+        | _, Error e -> ids, storageErr e
+        | Ok definer, Ok(columns, _) ->
             match scan store "mysql" "triggers" with
             | Error error -> ids, storageErr error
             | Ok(_, triggers) ->
@@ -39275,7 +39365,7 @@ let rec private executeAsWithViewSources
                         match
                             storeTriggerDefinition
                                 store
-                                currentAccount
+                                definer
                                 db
                                 table
                                 creation.Name
@@ -39285,7 +39375,12 @@ let rec private executeAsWithViewSources
                                 creation.Body
                         with
                         | Error result -> ids, result
-                        | Ok() -> ids, Affected 0UL
+                        | Ok() ->
+                            if Auth.tryUserRowForAccount store definer |> Option.isNone then
+                                Diagnostics.note
+                                    1449
+                                    (sprintf "The user specified as a definer ('%s'@'%s') does not exist" definer.Name definer.Host)
+                            ids, Affected 0UL
 
     | DropTrigger(name, ifExists) ->
         let equals left right = System.String.Equals(left, right, System.StringComparison.OrdinalIgnoreCase)
@@ -39772,7 +39867,10 @@ let rec private executeAsWithViewSources
         match rowsExprs |> traverse (traverse (evalExpr literalContext)) with
         | Error(code, message) -> ids, Err(code, message)
         | Ok rowsValues ->
-            let cols = if columns.IsEmpty then None else Some columns
+            // An explicitly empty target list gives every column its default.
+            let cols =
+                if columns.IsEmpty && not (rowsValues |> List.forall List.isEmpty) then None
+                else Some columns
             replaceEvaluated db table cols rowsValues
 
     | ReplaceSelect(table, columns, select) when isStoredView store dbName table ->

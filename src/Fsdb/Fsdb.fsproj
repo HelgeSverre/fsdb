@@ -28,6 +28,7 @@
     <Compile Include="Foundation/GroupCommit.fs" />
     <Compile Include="Foundation/OptionFile.fs" />
     <Compile Include="Foundation/StorageOptions.fs" />
+    <Compile Include="Foundation/InertVariables.fs" />
     <Compile Include="Foundation/Limits.fs" />
     <Compile Include="Engine/Authentication.fs" />
     <Compile Include="Foundation/ServerOptions.fs" />

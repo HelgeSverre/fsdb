@@ -5953,7 +5953,7 @@ let tests =
                   Expect.equal columns [ "View"; "Create View"; "character_set_client"; "collation_connection" ] "SHOW columns"
                   Expect.stringStarts
                       (row.[1] |> Option.defaultValue "")
-                      "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `totals` (`vendor`, `summed`) AS"
+                      "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `totals` (`vendor`,`summed`) AS"
                       "SHOW statement"
               | other -> failtestf "expected SHOW CREATE VIEW row, got %A" other
 

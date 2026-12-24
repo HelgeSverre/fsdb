@@ -2432,7 +2432,25 @@ let private coerceValueWithModeAndLengths (enforceLengths: bool) (mode: Temporal
         // would instead be treated as the JSON *string* scalar it isn't — so
         // `json_col = CAST('"a"' AS JSON)` would be false and ORDER BY would
         // sort documents as text.
-        | TJson -> charsetChecked (v |> toText |> Option.defaultValue "") |> Result.map VJson
+        | TJson ->
+            let invalid reason position =
+                Error(
+                    ExpressionError(
+                        3140,
+                        sprintf "Invalid JSON text: \"%s\" at position %d in value for column '%s'." reason position col.Name
+                    )
+                )
+
+            match v with
+            | VJson _ -> Ok v
+            | VInt _ | VUInt _ | VDouble _ | VDecimal _ | VBit _ -> invalid "not a JSON text, may need CAST" 0
+            | _ ->
+                charsetChecked (v |> toText |> Option.defaultValue "")
+                |> Result.bind (fun text ->
+                    try
+                        Ok(VJson(Functions.jsonNodeText (parseJsonText text)))
+                    with :? System.Text.Json.JsonException as error ->
+                        invalid "Invalid value." (if error.BytePositionInLine.HasValue then int error.BytePositionInLine.Value else 0))
         | TGeometry requiredKind ->
             match v with
             | VGeometry geometry when (tryGeometrySqlEncoding geometry).IsSome
