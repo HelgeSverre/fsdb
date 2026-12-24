@@ -4598,6 +4598,9 @@ type private EvalContext =
       SubqueryScope: (SelectStmt -> EvalContext -> EvalContext) option
       /// Materialized expressions retain their syntax for type and collation inference.
       EvaluatedExpressions: (Expr * Value) list
+      /// Set once the statement's expressions passed literal validation, so
+      /// expressions rebuilt for each group do not enter its syntax cache.
+      LiteralsValidated: bool
       /// Subtotal keys evaluate to NULL while retaining their expression metadata.
       RollupKeys: Expr list
       /// HAVING and ORDER BY subqueries look here after checking physical columns.
@@ -4711,6 +4714,7 @@ let private contextFactory
           MergedColumns = Map.empty
           SubqueryScope = None
           EvaluatedExpressions = []
+          LiteralsValidated = false
           RollupKeys = []
           ProjectionAliases = Map.empty
           ProjectionLabel = None
@@ -8365,7 +8369,7 @@ let rec private evalExpr (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
     | None when not ctx.RollupKeys.IsEmpty && List.contains expr ctx.RollupKeys -> Ok VNull
     | None ->
         try
-            match Expression.tryLiteralDiagnostic expr with
+            match (if ctx.LiteralsValidated then None else Expression.tryLiteralDiagnostic expr) with
             | None -> evalExprCore ctx expr
             | Some _ ->
                 validateExpressionBindings
@@ -26491,9 +26495,12 @@ and private runGroupedSelect
 
     let jsonViewSourceNames = viewJsonSourceNames store dbName qualifiers select.Projections select
     let baseCtxFor = contextFactory store registry dbName columnIndex qualifiers outer >> joinOutputScope qualifiers select.From select.Joins
-    let ctxFor =
-        if Map.isEmpty jsonViewSourceNames then baseCtxFor
-        else fun row -> { baseCtxFor row with JsonViewSourceNames = jsonViewSourceNames }
+    // The metadata probe below evaluates every expression before any group.
+    let mutable literalsValidated = false
+    let ctxFor row =
+        { baseCtxFor row with
+            JsonViewSourceNames = jsonViewSourceNames
+            LiteralsValidated = literalsValidated }
     let havingExpression = select.Having |> Option.map (resolveHavingRef registry columnIndex havingProjections false)
     let tryProjectedExpressionIndex expression =
         orderProjections |> List.tryFindIndex (fun projection -> projection.Expression = expression)
@@ -26659,6 +26666,8 @@ and private runGroupedSelect
             |> Result.map (fun v -> truthy v = Some true)
 
     let orderKeysOf evaluateValue (rollup: Expr -> Expr, rolledKeys: Expr list) (outputCols: (string * Value) list) (groupRows: GroupInputRow list) : Result<(Value * Collation.Collation option) list, EvalError> =
+        if select.OrderBy.IsEmpty then Ok [] else
+
         let representative = representativeOf groupRows
         let ctx = { ctxFor representative with RollupKeys = rolledKeys }
 
@@ -26816,6 +26825,7 @@ and private runGroupedSelect
     | Error(code, message) -> Err(code, message), [], []
     | Ok probeProjected ->
         projectedGroupNumber <- 0
+        literalsValidated <- true
         let colNames = probeProjected |> List.map fst
 
         let tryIndexOnlySimpleGroups () =
