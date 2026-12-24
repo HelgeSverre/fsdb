@@ -41,6 +41,7 @@ let private configureFullTextStopwordTables (tables: StorageOptions.StopwordTabl
 let private attachDataDir attach (dataDir: string) (db: Db) : Db =
     if db.Store.OnCommit.Count > 0 then
         invalidOp "Configure durable storage before registering commit subscribers."
+    Persistence.claimDirectory dataDir
     let store = Persistence.load dataDir
     store.VirtualTables <- db.Store.VirtualTables
     Storage.configureNgramTokenSize db.Store.NgramTokenSize store

@@ -212,7 +212,7 @@ let private compareIndexedKeys
 
 let inline private compareIndexedRows collations directions left (leftId: RowId) right (rightId: RowId) =
     match compareIndexedKeys collations directions left right with
-    | 0 -> Operators.compare leftId rightId
+    | 0 -> Operators.compare (RowId.value leftId) (RowId.value rightId)
     | comparison -> comparison
 
 [<CustomEquality; CustomComparison>]
@@ -231,11 +231,14 @@ type SecondaryOrderEntry = private { CollationNames: string option list; Directi
 
     interface IComparable with
         member this.CompareTo other =
+            // Entries of one build share these lists.
+            let compareLists left right = if obj.ReferenceEquals(left, right) then 0 else Operators.compare left right
+
             match other with
             | :? SecondaryOrderEntry as other ->
-                match Operators.compare this.CollationNames other.CollationNames with
+                match compareLists this.CollationNames other.CollationNames with
                 | 0 ->
-                    match Operators.compare this.Directions other.Directions with
+                    match compareLists this.Directions other.Directions with
                     | 0 ->
                         compareIndexedRows this.CollationNames this.Directions this.Values this.RowId other.Values other.RowId
                     | comparison -> comparison
@@ -647,6 +650,10 @@ type Store =
       mutable FullTextTotalCacheSize: int
       FullTextCachePressure: FullTextCachePressure
       mutable NgramTokenSize: int
+      /// False during recovery, which builds the key indexes once at the end,
+      /// and for the WAL mirror, which only the snapshot writer reads. Both
+      /// find rows by identity.
+      MaintainsRowIndexes: bool
       mutable FullTextStopwordsEnabled: bool
       /// Resolved once if a statement builds full-text postings.
       mutable FullTextStopwordSettings: Lazy<FullText.StopwordSettings>
@@ -1024,6 +1031,7 @@ let private transactionSnapshotFromCatalog (store: Store) (catalog: Catalog) : S
       FullTextTotalCacheSize = store.FullTextTotalCacheSize
       FullTextCachePressure = newFullTextCachePressure ()
       NgramTokenSize = store.NgramTokenSize
+      MaintainsRowIndexes = store.MaintainsRowIndexes
       FullTextStopwordsEnabled = store.FullTextStopwordsEnabled
       FullTextStopwordSettings = store.FullTextStopwordSettings
       ExecutionSettings =
@@ -3720,16 +3728,14 @@ let private rebuildUniqueIndex table = rebuildUniqueIndexWith Map.ofSeq table
 let private rebuildSecondaryIndex (table: Table) : Map<string, Map<string, Set<RowId>>> =
     secondaryKeyGroups table
     |> List.map (fun group ->
-        let buckets =
-            table.RowsArray.Indexed
-            |> Seq.fold
-                (fun buckets (rowId, row) ->
-                    let key = encodeIndexKey table.Columns group row
-                    let rows = buckets |> Map.tryFind key |> Option.defaultValue Set.empty
-                    Map.add key (Set.add rowId rows) buckets)
-                Map.empty
+        let buckets = Dictionary<string, Set<RowId>>(StringComparer.Ordinal)
 
-        group.Name, buckets)
+        for rowId, row in table.RowsArray.Indexed do
+            let key = encodeIndexKey table.Columns group row
+            let known, rows = buckets.TryGetValue key
+            buckets.[key] <- if known then Set.add rowId rows else Set.singleton rowId
+
+        group.Name, buckets |> Seq.map (|KeyValue|) |> Map.ofSeq)
     |> Map.ofList
 
 let private rebuildSecondaryOrder (table: Table) : SecondaryOrder =
@@ -3737,16 +3743,17 @@ let private rebuildSecondaryOrder (table: Table) : SecondaryOrder =
     |> maintainedOrderGroups table.Columns
     |> List.filter usesSecondaryOrder
     |> List.map (fun group ->
-        let entries: ImmutableSortedSet<SecondaryOrderEntry> =
+        let collations = group.Indices |> List.map (fun index -> table.Columns.[index].Collation)
+
+        // One sort is much cheaper than an immutable insertion per row.
+        let entries =
             table.RowsArray.Indexed
-            |> Seq.fold
-                (fun entries (rowId, row) ->
-                    entries.Add
-                        { CollationNames = group.Indices |> List.map (fun index -> table.Columns.[index].Collation)
-                          Directions = group.Directions
-                          Values = indexValues table.Columns group row
-                          RowId = rowId })
-                ImmutableSortedSet<SecondaryOrderEntry>.Empty
+            |> Seq.map (fun (rowId, row) ->
+                { CollationNames = collations
+                  Directions = group.Directions
+                  Values = indexValues table.Columns group row
+                  RowId = rowId })
+            |> ImmutableSortedSet.CreateRange
 
         group.Name, entries)
     |> Map.ofList
@@ -3826,6 +3833,27 @@ let internal reindexTableWithFullTextIndexes fullTextIndexes (table: Table) : Ta
         FullTextIndexes = fullTextIndexes
         SpatialIndexes = rebuildSpatialIndexes table }
 
+/// Builds the key indexes of a recovered table, whose other indexes replay kept.
+let internal withRowIndexes (table: Table) : Table =
+    reindexCallCountLocal.Value <- reindexCallCountLocal.Value + 1
+
+    // Startup has no other work to compete with, and the builds are independent.
+    let lookups = Tasks.Task.Run(fun () -> rebuildUniqueIndex table, rebuildSecondaryIndex table)
+    let ordered = withoutIndexExpressionDiagnostics (fun () -> rebuildSecondaryOrder table)
+    let unique, secondary = lookups.GetAwaiter().GetResult()
+
+    { table with
+        UniqueIndex = unique
+        SecondaryIndex = secondary
+        SecondaryOrder = ordered }
+
+/// Attaches the indexes that replay maintains and leaves the key indexes for
+/// `indexRecoveredStore`, which builds each of them once.
+let internal withRecoveredFullTextIndexes fullTextIndexes (table: Table) : Table =
+    { table with
+        FullTextIndexes = fullTextIndexes
+        SpatialIndexes = rebuildSpatialIndexes table }
+
 /// Rebuilds all indexes from the current rows and definitions.
 let reindexTable (table: Table) : Table =
     reindexTableWithFullTextIndexes (rebuildFullTextIndexes table) table
@@ -3896,8 +3924,10 @@ let private reindexUniqueRow columns (uniqueGroups: IndexKeyGroup list) removed 
             let group =
                 removed
                 |> Option.fold
-                    (fun entries (_, row) ->
+                    (fun entries (rowId, row) ->
+                        // A row changed earlier in the same event can already hold this key.
                         withoutIndexExpressionDiagnostics (fun () -> encodeUniqueKey columns keyGroup row)
+                        |> Option.filter (fun key -> Map.tryFind key entries = Some rowId)
                         |> Option.fold (fun current key -> Map.remove key current) entries)
                     group
 
@@ -6305,6 +6335,7 @@ let create () : Store =
       FullTextTotalCacheSize = StorageOptions.defaults.FullTextTotalCacheSize
       FullTextCachePressure = newFullTextCachePressure ()
       NgramTokenSize = FullText.ngramTokenSize
+      MaintainsRowIndexes = true
       FullTextStopwordsEnabled = true
       FullTextStopwordSettings = lazy { Source = None; Policy = FullText.StopwordPolicy.BuiltIn }
       TableShadows = Map.empty
@@ -16046,13 +16077,15 @@ type private ReplayMutation =
       Before: Value[]
       After: Value[] option }
 
-let private applyReplayMutations (table: Table) (mutations: ReplayMutation list) =
+let private replayedKeyGroups (store: Store) table =
+    if store.MaintainsRowIndexes then uniqueKeyGroups table, secondaryKeyGroups table else [], []
+
+let private applyReplayMutations (store: Store) (table: Table) (mutations: ReplayMutation list) =
     if mutations.IsEmpty then
         table
     else
         let rows = table.RowsArray.ToBuilder()
-        let uniqueGroups = uniqueKeyGroups table
-        let secondaryGroups = secondaryKeyGroups table
+        let uniqueGroups, secondaryGroups = replayedKeyGroups store table
         let mutable uniqueIndex = table.UniqueIndex
         let mutable secondaryIndex = table.SecondaryIndex
         let mutable secondaryOrder = table.SecondaryOrder
@@ -16085,7 +16118,7 @@ let private applyReplayMutations (table: Table) (mutations: ReplayMutation list)
                 SecondaryOrder = secondaryOrder }
 
 let private replayMutations store dbName tableName mutationsFor onMissing =
-    changeTableForReplay store dbName tableName (fun table -> mutationsFor table |> applyReplayMutations table) onMissing
+    changeTableForReplay store dbName tableName (fun table -> mutationsFor table |> applyReplayMutations store table) onMissing
 
 let private replayIdentityFallbackCountLocal = System.Threading.AsyncLocal<int>()
 
@@ -16251,8 +16284,7 @@ let appendRowsForReplay (store: Store) (dbName: string) (tableName: string) (row
                     table.NextAutoId
 
         let builder = table.RowsArray.ToBuilder()
-        let uniqueGroups = uniqueKeyGroups table
-        let secondaryGroups = secondaryKeyGroups table
+        let uniqueGroups, secondaryGroups = replayedKeyGroups store table
         let mutable uniqueIndex = table.UniqueIndex
         let mutable secondaryIndex = table.SecondaryIndex
         let mutable secondaryOrder = table.SecondaryOrder
@@ -16277,10 +16309,44 @@ let appendRowsForReplay (store: Store) (dbName: string) (tableName: string) (row
 
     changeTableForReplay store dbName tableName append onMissing
 
-/// Rebuilds row indexes while retaining full-text state maintained during replay.
-let reindexAllForReplay (store: Store) : unit =
+/// Builds the key indexes of a store recovered without them.
+let internal indexRecoveredStore (store: Store) : Store =
+    // Prepared XA catalogs share unchanged tables with their base by reference.
+    let indexed = Dictionary<Table, Table>(HashIdentity.Reference)
+
+    let index _ (table: Table) =
+        match indexed.TryGetValue table with
+        | true, known -> known
+        | _ ->
+            let built = withRowIndexes table
+            indexed.[table] <- built
+            built
+
+    let indexCatalog catalog = catalog |> Map.map (fun _ -> Map.map index)
+
     for KeyValue(_, slot) in store.Databases do
-        slot.Value <- slot.Value |> Map.map (fun _ table -> reindexTableWithFullTextIndexes table.FullTextIndexes table)
+        slot.Value <- slot.Value |> Map.map index
+
+    for KeyValue(xid, prepared) in Seq.toArray store.PreparedXas do
+        store.PreparedXas.[xid] <-
+            { prepared with
+                BaseCatalog = indexCatalog prepared.BaseCatalog
+                Catalog = indexCatalog prepared.Catalog }
+
+    { store with MaintainsRowIndexes = true }
+
+/// Drops the key indexes that a store without row-index maintenance never reads.
+let internal releaseRowIndexes (store: Store) : unit =
+    let release _ (table: Table) =
+        if table.UniqueIndex.IsEmpty && table.SecondaryIndex.IsEmpty && table.SecondaryOrder.IsEmpty then table
+        else
+            { table with
+                UniqueIndex = Map.empty
+                SecondaryIndex = Map.empty
+                SecondaryOrder = Map.empty }
+
+    for KeyValue(_, slot) in store.Databases do
+        slot.Value <- slot.Value |> Map.map release
 
 /// A persisted table may have been written with the old host ICU keys.
 /// Detect newly equal unique keys before recovery alters any files.

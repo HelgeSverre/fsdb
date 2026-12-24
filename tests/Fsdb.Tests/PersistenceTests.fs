@@ -87,6 +87,17 @@ let private tagColumns =
 let private walPath dir = Path.Combine(dir, "wal.bin")
 let private snapshotPath dir = Path.Combine(dir, "snapshot.fsdb")
 
+/// Waits until a background rotation has replaced the previous WAL segment.
+let private awaitRotation dir =
+    let deadline = DateTime.UtcNow.AddSeconds 20.0
+    let inProgress () =
+        [ "wal.previous.bin"; "snapshot.fsdb.next" ] |> List.exists (fun name -> File.Exists(Path.Combine(dir, name)))
+
+    while inProgress () && DateTime.UtcNow < deadline do
+        System.Threading.Thread.Sleep 5
+
+    Expect.isFalse (inProgress ()) "the rotation finished"
+
 let private mkCol (name: string) (typ: ColumnType) : ColumnDef =
     { Name = name
       Type = typ
@@ -736,11 +747,13 @@ let tests =
 
                   run "CREATE TABLE automatically_rotated (value INT)" |> ignore
                   run "INSERT INTO automatically_rotated VALUES (1)" |> ignore
+                  awaitRotation dir
                   Expect.isTrue (File.Exists(snapshotPath dir)) "automatic rotation wrote a snapshot"
                   Expect.equal (FileInfo(walPath dir).Length) 0L "automatic rotation truncated the WAL"
 
                   run "INSERT INTO automatically_rotated VALUES (2)" |> ignore
                   Expect.isGreaterThan (FileInfo(walPath dir).Length) 0L "the later insert reached the replacement WAL"
+                  awaitRotation dir
 
                   let recovered = Fsdb.Session.create 2 (load dir)
                   Expect.equal
@@ -1177,7 +1190,11 @@ let tests =
                   let committedSession = Fsdb.Session.create 2 store
                   let _ = run committedSession "INSERT INTO xa_rotating VALUES (2)"
 
-                  Expect.equal (FileInfo(walPath dir).Length) 0L "automatic rotation truncates the WAL"
+                  // A commit that arrives during a rotation stays in the current segment.
+                  awaitRotation dir
+                  let _ = run committedSession "INSERT INTO xa_rotating VALUES (3)"
+                  let _ = run committedSession "DELETE FROM xa_rotating WHERE id = 3"
+                  awaitRotation dir
 
                   let recovered = load dir
                   attach dir recovered
@@ -1192,6 +1209,7 @@ let tests =
                   | other -> failtestf "expected only the independently committed row before XA completion, got %A" other
 
                   let _ = run recoverySession "XA COMMIT 'rotating'"
+                  awaitRotation dir
 
                   match rowsOf (load dir) defaultDatabase "xa_rotating" |> List.sort with
                   | [ [| VInt 1L |]; [| VInt 2L |] ] -> ()
@@ -4256,6 +4274,7 @@ let tests =
 
                   threads |> List.iter (fun t -> t.Start())
                   threads |> List.iter (fun t -> t.Join())
+                  awaitRotation dir
 
                   let reloaded = load dir
                   let countA = rowsOf reloaded "db_a" "t" |> List.length
@@ -5279,4 +5298,111 @@ let tests =
 
               match scanList reloaded defaultDatabase "t" with
               | Ok(_, rows) -> Expect.equal (List.length rows) 1 "the WAL subscriber persisted the same insert"
-              | Error e -> failtestf "expected table 't' to reload from the WAL, got %A" e ]
+              | Error e -> failtestf "expected table 't' to reload from the WAL, got %A" e
+
+          testCase "recovery builds the same indexes that live writes maintain"
+          <| fun _ ->
+              let dir = tempDataDir ()
+              let conn = Fsdb.Db.create () |> Fsdb.Db.withDataDir dir |> Fsdb.Db.connect
+
+              let run sql =
+                  match conn.Query sql with
+                  | Err(code, message) -> failtestf "%s failed (%d): %s" sql code message
+                  | _ -> ()
+
+              run "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, s VARCHAR(9), KEY(s), KEY(u, s))"
+              run "INSERT INTO t VALUES (1,1,'a'),(2,2,'B'),(3,3,'b'),(4,NULL,NULL)"
+              // Each row takes the key its neighbor releases in the same statement.
+              run "UPDATE t SET u = u + 1 WHERE u IS NOT NULL ORDER BY u DESC"
+              run "UPDATE t SET id = id - 1 ORDER BY id"
+              run "DELETE FROM t WHERE s = 'a'"
+              run "ALTER TABLE t ADD KEY added (s DESC)"
+              run "INSERT INTO t VALUES (9,9,'z')"
+
+              let table = (load dir).Catalog.[defaultDatabase].["t"]
+              let rebuilt = reindexTable table
+              Expect.equal table.UniqueIndex rebuilt.UniqueIndex "unique keys"
+              Expect.equal table.SecondaryIndex rebuilt.SecondaryIndex "secondary keys"
+              Expect.equal
+                  (table.SecondaryOrder |> Map.map (fun _ entries -> List.ofSeq entries))
+                  (rebuilt.SecondaryOrder |> Map.map (fun _ entries -> List.ofSeq entries))
+                  "ordered keys"
+
+              let reopened = Fsdb.Db.create () |> Fsdb.Db.withDataDir dir |> Fsdb.Db.connect
+              Expect.equal
+                  (reopened.Query "SELECT id FROM t WHERE u = 4")
+                  (ResultSet([ "id" ], [ [ Some "2" ] ]))
+                  "a shifted unique key resolves to its new row"
+
+          testCase "an interrupted WAL rotation recovers at every step"
+          <| fun _ ->
+              let source = tempDataDir ()
+              let conn = Fsdb.Db.create () |> Fsdb.Db.withDataDir source |> Fsdb.Db.connect
+              let insert n = conn.Query $"INSERT INTO t VALUES ({n})" |> ignore
+
+              // Keyless rows make a record that is applied twice visible.
+              conn.Query "CREATE TABLE t (n INT)" |> ignore
+              insert 1
+              let created = File.ReadAllBytes(walPath source)
+              insert 2
+              let previous = File.ReadAllBytes(walPath source)
+              insert 3
+              let current = (File.ReadAllBytes(walPath source)).[previous.Length ..]
+
+              let snapshotOf (wal: byte[]) =
+                  let dir = tempDataDir ()
+                  File.WriteAllBytes(walPath dir, wal)
+                  snapshotNow dir (load dir)
+                  File.ReadAllBytes(snapshotPath dir)
+
+              let before, next = snapshotOf created, snapshotOf previous
+
+              let recovers step (files: (string * byte[]) list) =
+                  let dir = tempDataDir ()
+                  for name, bytes in files do
+                      File.WriteAllBytes(Path.Combine(dir, name), bytes)
+
+                  for attempt in [ "recovery"; "second recovery" ] do
+                      let rows = rowsOf (load dir) defaultDatabase "t" |> List.map (fun row -> row.[0])
+                      Expect.equal rows [ VInt 1L; VInt 2L; VInt 3L ] $"{step}: {attempt}"
+
+                  Expect.isFalse (File.Exists(Path.Combine(dir, "wal.previous.bin"))) $"{step}: the segment is retired"
+                  Expect.isFalse (File.Exists(Path.Combine(dir, "snapshot.fsdb.next"))) $"{step}: the snapshot is published"
+
+              let suffix = previous.[created.Length ..]
+              let old, segment, active = ("snapshot.fsdb", before), ("wal.previous.bin", suffix), ("wal.bin", current)
+              recovers "after the segment switch" [ old; segment; active ]
+              recovers "while the snapshot is written" [ old; segment; active; "snapshot.fsdb.next", next.[.. next.Length / 2] ]
+              recovers "after the snapshot is durable" [ old; segment; active; "snapshot.fsdb.next", next ]
+              recovers "after the segment is deleted" [ old; active; "snapshot.fsdb.next", next ]
+              recovers "after the snapshot is published" [ "snapshot.fsdb", next; active ]
+
+              let damaged = tempDataDir ()
+              for name, bytes in [ old; "wal.previous.bin", suffix.[.. suffix.Length - 2]; active ] do
+                  File.WriteAllBytes(Path.Combine(damaged, name), bytes)
+              Expect.throwsT<InvalidDataException> (fun () -> load damaged |> ignore) "records after a gap are not applied"
+
+          testCase "rotation keeps commits that arrive while the snapshot is written"
+          <| fun _ ->
+              let savedEntries = Fsdb.Limits.walRotateEntries
+              Fsdb.Limits.walRotateEntries <- 7
+
+              try
+                  let dir = tempDataDir ()
+                  let conn = Fsdb.Db.create () |> Fsdb.Db.withDataDir dir |> Fsdb.Db.connect
+                  conn.Query "CREATE TABLE t (n INT)" |> ignore
+                  for n in 1..200 do
+                      conn.Query $"INSERT INTO t VALUES ({n})" |> ignore
+
+                  let copy = tempDataDir ()
+                  awaitRotation dir
+
+                  for file in Directory.GetFiles dir do
+                      if Path.GetFileName file <> "fsdb.lock" then
+                          File.Copy(file, Path.Combine(copy, Path.GetFileName file))
+
+                  let rows = rowsOf (load copy) defaultDatabase "t" |> List.map (fun row -> row.[0])
+                  Expect.equal rows [ for n in 1L .. 200L -> VInt n ] "every acknowledged row, once"
+                  Expect.isTrue (File.Exists(snapshotPath copy)) "a rotation happened"
+              finally
+                  Fsdb.Limits.walRotateEntries <- savedEntries ]

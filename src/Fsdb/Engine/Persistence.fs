@@ -7,12 +7,19 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Runtime.InteropServices
+open System.Threading
 open Fsdb.Ast
 open Fsdb.Binary
 open Fsdb.Value
 open Fsdb.Storage
 
 let private walFileName = "wal.bin"
+
+// A rotation in progress. `wal.previous.bin` holds the records between the
+// current snapshot and `wal.bin`; `snapshot.fsdb.next`, once complete,
+// replaces that snapshot and the previous segment, but not `wal.bin`.
+let private previousWalFileName = "wal.previous.bin"
+let private nextSnapshotFileName = "snapshot.fsdb.next"
 let private snapshotFileName = "snapshot.fsdb"
 
 /// Snapshot magic prevents a torn zero-filled file from decoding as an empty catalog.
@@ -1942,7 +1949,9 @@ let rec private applyEventAt (depth: int) (store: Store) (event: CommitEvent) : 
         flushFullTextForReplay store db table (Log.diagnostic "fsdb: WAL replay warning: %s")
     | FullTextCacheSynced(db, table) ->
         syncFullTextForReplay store db table (Log.diagnostic "fsdb: WAL replay warning: %s")
-    | SchemaChanged(db, stmt) -> applyDdl store db stmt
+    | SchemaChanged(db, stmt) ->
+        applyDdl store db stmt
+        if not store.MaintainsRowIndexes then releaseRowIndexes store
     | SchemaChangedAt(db, stmt, createTime) ->
         applyDdl store db stmt
 
@@ -1951,6 +1960,8 @@ let rec private applyEventAt (depth: int) (store: Store) (event: CommitEvent) : 
             setTableCreateTimeForReplay store db table.Name createTime (Log.diagnostic "fsdb: WAL replay warning: %s")
         | Truncate name -> setTableCreateTimeForReplay store db name createTime (Log.diagnostic "fsdb: WAL replay warning: %s")
         | _ -> Log.diagnostic "fsdb: WAL replay warning (SchemaChangedAt): unexpected statement %A" stmt
+
+        if not store.MaintainsRowIndexes then releaseRowIndexes store
     | TransactionCommitted events ->
         let before = store.Catalog
         events |> List.iter (applyEventAt (depth + 1) store)
@@ -1977,7 +1988,17 @@ let rec private applyEventAt (depth: int) (store: Store) (event: CommitEvent) : 
 let private applyEvent (store: Store) (event: CommitEvent) : unit =
     applyEventAt 0 { store with NgramTokenSize = FullText.ngramTokenSize; FullTextWordLengths = StorageOptions.defaultWordLengths } event
 
-/// Replays every complete record in `walPath` into `store`, returning the
+/// Row images logged before snapshots retained row ids are found by key.
+let rec private locatesRowsByImage =
+    function
+    | RowsUpdated _
+    | RowsDeleted _ -> true
+    | TransactionCommitted events
+    | XaCommitted(_, events)
+    | XaPrepared(_, _, _, events) -> events |> List.exists locatesRowsByImage
+    | _ -> false
+
+/// Replays every complete record in `walPath` into `store`, returning it with the
 /// byte offset just past the last successfully applied record. A torn final
 /// record (a `kill -9` mid-write) is expected, not corruption to panic over —
 /// everything before it already committed durably — so replay stops there
@@ -1988,10 +2009,11 @@ let private applyEvent (store: Store) (event: CommitEvent) : unit =
 /// corrupt record and is lost again at the next restart). A record whose
 /// length overruns the file or whose CRC doesn't match is the torn tail:
 /// either way replay stops before it.
-let private replayWal (store: Store) (walPath: string) : int64 =
+let private replayWal (store: Store) (walPath: string) : Store * int64 =
     if not (File.Exists walPath) then
-        0L
+        store, 0L
     else
+        let mutable store = store
         let r = Reader(File.ReadAllBytes walPath)
         let mutable offset = 0L
         let mutable stopped = false
@@ -2016,11 +2038,14 @@ let private replayWal (store: Store) (walPath: string) : int64 =
 
                     match decoded with
                     | Some event ->
+                        if not store.MaintainsRowIndexes && locatesRowsByImage event then
+                            store <- indexRecoveredStore store
+
                         applyEvent store event
                         offset <- offset + int64 (8 + recLen)
                     | None -> stopped <- true
 
-        offset
+        store, offset
 
 // Snapshots share the WAL row codec and publish through an atomic rename.
 
@@ -2420,7 +2445,7 @@ let private decodeTable (format: SnapshotFormat) (r: #IReader) : Table =
                  |> FullText.syncLegacyGeneralCache format.PinnedGeneralFullTextWeights
              | None -> FullText.flushPostings index)
             |> FullText.withStopwordSource (sources |> Map.tryFind name |> Option.flatten))
-    reindexTableWithFullTextIndexes fullTextIndexes table
+    withRecoveredFullTextIndexes fullTextIndexes table
 
 /// Rejects a `snapshot.fsdb`/`.new` whose magic, claimed payload length, or
 /// CRC doesn't match what's actually on disk — the guard `load` needs before
@@ -2509,7 +2534,7 @@ let private decodeSnapshot (format: SnapshotFormat) (r: #IReader) =
                           | _ -> failwith "invalid prepared XA catalog reference"
                       else decodeCatalog format r
                   let events = List.init (r.ReadInt32LE()) (fun _ -> decodeEvent baseCatalog r)
-                  let branchStore = Storage.create ()
+                  let branchStore = { Storage.create () with MaintainsRowIndexes = false }
                   setCatalog branchStore baseCatalog
                   branchStore.ForeignKeyChecks <- false
                   events |> List.iter (applyEvent branchStore)
@@ -2530,6 +2555,7 @@ let private decodeSnapshot (format: SnapshotFormat) (r: #IReader) =
 /// Writes and fsyncs `.new`, truncates the WAL, then atomically renames the
 /// snapshot. Recovery prefers a verified `.new`, preserving either the old
 /// snapshot plus WAL or the complete replacement across every crash point.
+/// It supersedes every WAL segment, including an unfinished rotation's.
 /// Attached stores serialize this through the commit queue; startup tooling
 /// uses the catalog lock before writers exist.
 let private writeSnapshotAndTruncate (dataDir: string) (store: Store) : unit =
@@ -2542,8 +2568,29 @@ let private writeSnapshotAndTruncate (dataDir: string) (store: Store) : unit =
      flushToDisk s)
 
     File.WriteAllText(Path.Combine(dataDir, walFileName), "")
+    File.Delete(Path.Combine(dataDir, previousWalFileName))
+    File.Delete(Path.Combine(dataDir, nextSnapshotFileName))
     File.Move(newPath, finalPath, true)
     fsyncDir dataDir
+
+/// Completes a rotation whose `.next` snapshot is durable. The previous
+/// segment goes first: replaying it over the snapshot that contains it would
+/// apply its records twice.
+let private publishRotatedSnapshot (dataDir: string) : unit =
+    File.Delete(Path.Combine(dataDir, previousWalFileName))
+    fsyncDir dataDir
+    File.Move(Path.Combine(dataDir, nextSnapshotFileName), Path.Combine(dataDir, snapshotFileName), true)
+    fsyncDir dataDir
+
+/// Writes the state at the start of the current WAL segment. `frozen` holds
+/// immutable roots, so commits can continue while this runs.
+let private writeRotatedSnapshot (dataDir: string) (frozen: Store) : unit =
+    (use s = new FileStream(Path.Combine(dataDir, nextSnapshotFileName), FileMode.Create, FileAccess.Write)
+     writeStore s frozen
+     flushToDisk s)
+
+    fsyncDir dataDir
+    publishRotatedSnapshot dataDir
 
 let snapshotNow (dataDir: string) (store: Store) : unit =
     let dataDir = Path.GetFullPath dataDir
@@ -2559,13 +2606,39 @@ let snapshotNow (dataDir: string) (store: Store) : unit =
     | Some wait -> wait ()
     | None -> lock store.PreparedXas (fun () -> lock store.Lock (fun () -> writeSnapshotAndTruncate dataDir store))
 
+let private lockFileName = "fsdb.lock"
+let private directoryLocks = System.Collections.Concurrent.ConcurrentDictionary<string, FileStream>()
+
+/// Claims a data directory for this process. Two processes writing one
+/// directory would replace each other's snapshot and WAL. The operating
+/// system releases the claim if the process dies.
+let internal claimDirectory (dataDir: string) : unit =
+    Directory.CreateDirectory dataDir |> ignore
+
+    directoryLocks.GetOrAdd(
+        Path.GetFullPath dataDir,
+        fun directory ->
+            try
+                new FileStream(Path.Combine(directory, lockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+            with :? IOException as error ->
+                raise (IOException($"The data directory '{directory}' is in use by another fsdb process.", error))
+    )
+    |> ignore
+
+let private releaseDirectory (dataDir: string) : unit =
+    match directoryLocks.TryRemove dataDir with
+    | true, claim -> claim.Dispose()
+    | _ -> ()
+
 /// Loads a verified snapshot followed by its valid WAL prefix.
 let load (dataDir: string) : Store =
-    let store = Storage.create ()
+    let store = { Storage.create () with MaintainsRowIndexes = false }
     Directory.CreateDirectory dataDir |> ignore
     let snapshotPath = Path.Combine(dataDir, snapshotFileName)
     let newPath = snapshotPath + ".new"
+    let nextPath = Path.Combine(dataDir, nextSnapshotFileName)
     let walPath = Path.Combine(dataDir, walFileName)
+    let previousWalPath = Path.Combine(dataDir, previousWalFileName)
 
     // Streaming permits snapshots larger than the runtime byte-array limit.
     // Legacy unframed snapshots begin at offset zero; framed versions skip magic.
@@ -2608,7 +2681,7 @@ let load (dataDir: string) : Store =
 
     let mutable loadedFormat = None
 
-    let ensureRootGrantsForFormat format =
+    let ensureRootGrantsForFormat store format =
         if not format.DynamicPrivileges then
             Storage.ensureRootGrants store
         elif not format.ProxyPrivileges then
@@ -2616,7 +2689,8 @@ let load (dataDir: string) : Store =
 
     let loadSnapshot path =
         let catalog, prepared, format = readSnapshot path
-        setCatalog store catalog
+        // Grant upgrades below use the checked write paths on these small tables.
+        setCatalog store (catalog |> Map.change "mysql" (Option.map (Map.map (fun _ -> withRowIndexes))))
 
         for xid, branch in prepared do
             store.PreparedXas.[xid] <- branch
@@ -2633,35 +2707,58 @@ let load (dataDir: string) : Store =
             with _ ->
                 false)
 
-    if loadedFromNew then
-        validateRecoveredChineseKeys store
-        loadedFormat |> Option.iter ensureRootGrantsForFormat
+    let finishRecovery (recovered: Store) =
+        let recovered = if recovered.MaintainsRowIndexes then recovered else indexRecoveredStore recovered
+        validateRecoveredChineseKeys recovered
+        recovered
 
-        File.WriteAllText(walPath, "")
-        File.Move(newPath, snapshotPath, true)
-        fsyncDir dataDir
-    else
-        if File.Exists snapshotPath then
-            loadSnapshot snapshotPath
+    let store =
+        if loadedFromNew then
+            let store = finishRecovery store
+            loadedFormat |> Option.iter (ensureRootGrantsForFormat store)
 
-        // Legacy snapshots need mysql.* before replay can apply account events.
-        Storage.ensureMysqlSchema store
+            File.WriteAllText(walPath, "")
+            File.Delete previousWalPath
+            File.Delete nextPath
+            File.Move(newPath, snapshotPath, true)
+            fsyncDir dataDir
+            store
+        else
+            if File.Exists nextPath then
+                if verifySnapshotIntegrity nextPath then publishRotatedSnapshot dataDir
+                else File.Delete nextPath
 
-        loadedFormat |> Option.iter ensureRootGrantsForFormat
+            if File.Exists snapshotPath then
+                loadSnapshot snapshotPath
 
-        // Physical events already passed the commit-time FK policy.
-        store.ForeignKeyChecks <- false
-        let goodOffset = replayWal store walPath
-        store.ForeignKeyChecks <- true
+            // Legacy snapshots need mysql.* before replay can apply account events.
+            Storage.ensureMysqlSchema store
 
-        // Derived indexes are rebuilt once after all physical events land.
-        reindexAllForReplay store
-        validateRecoveredChineseKeys store
+            loadedFormat |> Option.iter (ensureRootGrantsForFormat store)
 
-        // Discard a torn or invalid WAL suffix after the last valid frame.
-        if File.Exists walPath && FileInfo(walPath).Length <> goodOffset then
-            use fs = new FileStream(walPath, FileMode.Open, FileAccess.Write)
-            fs.SetLength goodOffset
+            // Physical events already passed the commit-time FK policy.
+            store.ForeignKeyChecks <- false
+            let interruptedRotation = File.Exists previousWalPath
+            let recovered, previousOffset = replayWal store previousWalPath
+
+            // The segment was complete before the next one started, so later
+            // records cannot be applied over a gap.
+            if interruptedRotation && FileInfo(previousWalPath).Length <> previousOffset then
+                raise (InvalidDataException($"The WAL segment '{previousWalPath}' is damaged at offset {previousOffset}."))
+
+            let recovered, goodOffset = replayWal recovered walPath
+            recovered.ForeignKeyChecks <- true
+            let recovered = finishRecovery recovered
+
+            if interruptedRotation then
+                writeSnapshotAndTruncate dataDir recovered
+
+            // Discard a torn or invalid WAL suffix after the last valid frame.
+            elif File.Exists walPath && FileInfo(walPath).Length <> goodOffset then
+                use fs = new FileStream(walPath, FileMode.Open, FileAccess.Write)
+                fs.SetLength goodOffset
+
+            recovered
 
     configureNgramTokenSize store.NgramTokenSize store
     configureFullTextWordLengths store.FullTextWordLengths store
@@ -2678,10 +2775,16 @@ let private attachWithSignalCheckpoint registerSignalCheckpoint (dataDir: string
     // The group-commit queue serializes every use of this stream.
     let mutable walStream: FileStream option = None
 
+    // Syncing a file does not make its directory entry durable.
+    let createWal () =
+        File.WriteAllText(walPath, "")
+        fsyncDir dataDir
+
     let openWal () =
         match walStream with
         | Some stream -> stream
         | None ->
+            if not (File.Exists walPath) then createWal ()
             let stream = new FileStream(walPath, FileMode.Append, FileAccess.Write, FileShare.Read)
             walStream <- Some stream
             stream
@@ -2692,22 +2795,57 @@ let private attachWithSignalCheckpoint registerSignalCheckpoint (dataDir: string
 
     // The replica advances only after fsync, so rotation never snapshots a
     // catalog mutation whose WAL record is not yet durable.
-    let replica = Storage.create ()
+    let replica = { Storage.create () with MaintainsRowIndexes = false }
     setCatalog replica store.Catalog
+    releaseRowIndexes replica
     replica.ForeignKeyChecks <- false
 
     for xid, branch in preparedXas store do
         replica.PreparedXas.[xid] <- branch
 
-    let tryRotateFromReplica () =
-        // Rotation truncates the WAL path. Release the append handle first so
-        // the next batch opens the replacement file on every platform.
-        closeWal ()
-        reindexAllForReplay replica
-        writeSnapshotAndTruncate dataDir replica
-        true
+    // Only the commit queue touches these. `frozen` is the state whose
+    // snapshot replaces the previous WAL segment.
+    let mutable rotation: (Store * Tasks.Task) option = None
 
-    let rotateFromReplica () = tryRotateFromReplica () |> ignore
+    let writeInBackground (delay: TimeSpan) frozen =
+        Tasks.Task.Run(fun () ->
+            try
+                Thread.Sleep delay
+                writeRotatedSnapshot dataDir frozen
+            with error ->
+                Log.diagnostic "fsdb: background snapshot failed, the previous WAL segment is kept: %s" error.Message
+                raise error)
+
+    /// Starts a new WAL segment and snapshots the state before it. Returns
+    /// false while an earlier rotation is still running or has to be retried.
+    let tryRotate () =
+        match rotation with
+        | Some(_, writing) when not writing.IsCompleted -> false
+        | Some(frozen, writing) when writing.IsFaulted ->
+            rotation <- Some(frozen, writeInBackground (TimeSpan.FromSeconds 5.0) frozen)
+            false
+        | _ ->
+            // Release the append handle first so the next batch opens the new
+            // segment on every platform.
+            closeWal ()
+            File.Move(walPath, Path.Combine(dataDir, previousWalFileName))
+            createWal ()
+
+            let frozen = { Storage.create () with MaintainsRowIndexes = false }
+            setCatalog frozen replica.Catalog
+
+            for KeyValue(xid, branch) in replica.PreparedXas do
+                frozen.PreparedXas.[xid] <- branch
+
+            rotation <- Some(frozen, writeInBackground TimeSpan.Zero frozen)
+            true
+
+    // An explicit checkpoint returns only once one snapshot holds everything.
+    let checkpointFromReplica () =
+        rotation |> Option.iter (fun (_, writing) -> (writing :> IAsyncResult).AsyncWaitHandle.WaitOne() |> ignore)
+        rotation <- None
+        closeWal ()
+        writeSnapshotAndTruncate dataDir replica
 
     let appendBatch (events: CommitEvent list) =
         let walSize =
@@ -2720,6 +2858,11 @@ let private attachWithSignalCheckpoint registerSignalCheckpoint (dataDir: string
             flushToDisk s
             s.Length
 
+        // A finished rotation would otherwise keep its old roots alive.
+        match rotation with
+        | Some(_, writing) when writing.IsCompletedSuccessfully -> rotation <- None
+        | _ -> ()
+
         for event in events do
             // Mirror failure delays snapshot inclusion but cannot invalidate the WAL.
             try
@@ -2731,7 +2874,7 @@ let private attachWithSignalCheckpoint registerSignalCheckpoint (dataDir: string
 
         if
             (walSize > Limits.walRotateBytes || !entryCount > Limits.walRotateEntries)
-            && tryRotateFromReplica ()
+            && tryRotate ()
         then
             entryCount := 0
 
@@ -2739,7 +2882,7 @@ let private attachWithSignalCheckpoint registerSignalCheckpoint (dataDir: string
         GroupCommit.Queue(
             Limits.walGroupCommitQueueCapacity,
             List.collect id >> appendBatch,
-            rotateFromReplica
+            checkpointFromReplica
         )
 
     let fail context (error: exn) =
@@ -2800,7 +2943,8 @@ let detach (store: Store) : unit =
         | None -> ()
         | Some sink ->
             sink.EnqueueShutdownCheckpoint() ()
-            store.Durability.Sink <- None)
+            store.Durability.Sink <- None
+            releaseDirectory sink.DataDirectory)
     lock shutdownRegistrations (fun () ->
         for index in shutdownRegistrations.Count - 1 .. -1 .. 0 do
             let attached, registrations = shutdownRegistrations.[index]

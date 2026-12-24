@@ -665,7 +665,7 @@ replication, lives in [GAPS.md](GAPS.md). The
 
 ## Persistence format
 
-`--data-dir` stores two files, both binary (no JSON). Durable mode uses POSIX
+`--data-dir` stores a snapshot and a write-ahead log, both binary (no JSON). Durable mode uses POSIX
 `fsync` through libc on Unix and the managed durable file flush on Windows.
 For stopped-directory backups, restore checks, and upgrade procedure,
 see [operations](docs/operations.md).
@@ -698,12 +698,13 @@ Current update and delete events normally resolve their rows directly. If a
 transaction rebase has reused a private row identity, replay detects the image
 mismatch and resolves that exceptional event from its old image. WAL files
 written before row identities were persisted retain their image-based replay
-path. Derived indexes are maintained incrementally in every case.
+path. Recovery applies every row change first and then builds each key index
+once.
 
 Concurrent commits use a bounded group-commit queue. Commits that arrive
 while a flush is in progress share the next append and `fsync`, while each
-client is acknowledged only after that batch is durable. Snapshot rotation
-passes through the same queue as a checkpoint barrier, so truncation cannot
+client is acknowledged only after that batch is durable. An explicit
+checkpoint passes through the same queue as a barrier, so truncation cannot
 overtake a published WAL event.
 
 The `wal_group_commit_queue_capacity` option controls producer backpressure.
@@ -715,18 +716,25 @@ tables, stable row identities, then row values. Prepared XA branches also retain
 the logical row and key claims needed to rebuild their locks after restart. The
 reader accepts earlier snapshot versions that lack either form of identity.
 
-A checkpoint is written to `snapshot.fsdb.new`, durably flushed, and renamed
-into place. On startup, a valid `.new` file wins; a torn one falls back to the
-previous snapshot followed by full WAL replay.
+An explicit checkpoint is written to `snapshot.fsdb.new`, durably flushed, and
+renamed into place. On startup, a valid `.new` file wins; a torn one falls back
+to the previous snapshot followed by full WAL replay.
 
 On Unix, fsdb calls `fsync` directly. This avoids `FileStream.Flush(true)`,
 which issues the substantially stronger `F_FULLFSYNC` on macOS and does not
 match MySQL's default macOS flush behavior. Windows uses `Flush(true)` as its
 portable durable-flush path.
 
-The server snapshots the catalog and truncates the WAL when either configured
-rotation threshold is crossed, and during graceful shutdown. Set those
-thresholds with `wal_rotate_bytes` and `wal_rotate_entries`.
+The server rotates the WAL when either configured threshold is crossed. It
+renames the current segment to `wal.previous.bin`, starts a new `wal.bin`, and
+writes the state between the two to `snapshot.fsdb.next` in the background,
+while commits continue. The finished snapshot replaces the old snapshot and
+the previous segment. An interrupted rotation is completed on the next start.
+Set the thresholds with `wal_rotate_bytes` and `wal_rotate_entries`. A graceful
+shutdown writes an explicit checkpoint.
+
+`fsdb.lock` is held while a server uses the directory. A second process that
+opens the same directory fails to start.
 
 ## Embedding & extensibility
 

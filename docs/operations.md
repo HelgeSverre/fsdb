@@ -10,7 +10,7 @@ online backup or cross-version migration guarantee yet.
 
 For a physical backup, stop the listener and all embedded connections cleanly,
 then copy the **whole** data directory while FSDB is stopped. Keep
-`snapshot.fsdb`, any `snapshot.fsdb.new`, and `wal.bin` together. Copying only
+every `snapshot.fsdb*` and `wal*.bin` file together. Copying only
 the snapshot can lose later committed writes; copying live files at different
 moments can produce an inconsistent pair. `Db.own` checkpoints on disposal,
 after it closes its owned connections. On current CLI source, `SIGINT`
