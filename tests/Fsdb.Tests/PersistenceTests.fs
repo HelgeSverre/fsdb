@@ -5311,7 +5311,7 @@ let tests =
                       | Err(code, message) -> failtestf "%s failed (%d): %s" sql code message
                       | _ -> ()
                   let table = db.Store.Catalog.[defaultDatabase].["t"]
-                  table.UniqueIndex, table.SecondaryIndex, table.SecondaryOrder |> Map.map (fun _ entries -> List.ofSeq entries)
+                  table.UniqueIndex, table.SecondaryIndex, table.SecondaryOrder |> Map.map (fun _ index -> List.ofSeq index.Entries)
 
               let rows = [ "(3,1,'b')"; "(1,2,'B')"; "(2,NULL,NULL)"; "(3,9,'dup')"; "(4,1,'dup')"; "(5,3,'a')"; "(6,NULL,'b')" ]
               Expect.equal
@@ -5343,8 +5343,8 @@ let tests =
               Expect.equal table.UniqueIndex rebuilt.UniqueIndex "unique keys"
               Expect.equal table.SecondaryIndex rebuilt.SecondaryIndex "secondary keys"
               Expect.equal
-                  (table.SecondaryOrder |> Map.map (fun _ entries -> List.ofSeq entries))
-                  (rebuilt.SecondaryOrder |> Map.map (fun _ entries -> List.ofSeq entries))
+                  (table.SecondaryOrder |> Map.map (fun _ index -> List.ofSeq index.Entries))
+                  (rebuilt.SecondaryOrder |> Map.map (fun _ index -> List.ofSeq index.Entries))
                   "ordered keys"
 
               let reopened = Fsdb.Db.create () |> Fsdb.Db.withDataDir dir |> Fsdb.Db.connect

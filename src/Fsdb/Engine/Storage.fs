@@ -170,12 +170,8 @@ let private captureIndexExpressionError operation =
     with IndexExpressionError(code, message) ->
         Error(ExpressionError(code, message))
 
-let private compareIndexedValues (collationName: string option) (left: Value) (right: Value) =
+let private compareIndexedNonText (left: Value) (right: Value) =
     match left, right with
-    | VString left, VString right ->
-        collationName
-        |> Collation.findOrDefault
-        |> fun collation -> collation.Compare left right
     // Keep stored integer order exact above 2^53; a DOUBLE search boundary
     // is only a candidate cut and the SQL predicate filters the result.
     | VInt left, VInt right -> Operators.compare left right
@@ -189,6 +185,14 @@ let private compareIndexedValues (collationName: string option) (left: Value) (r
     | VDecimal left, VDouble right -> Value.compareDecimalToDouble left right
     | VDouble left, VDecimal right -> -(Value.compareDecimalToDouble right left)
     | _ -> compareTotal left right
+
+let private compareIndexedValues (collationName: string option) (left: Value) (right: Value) =
+    match left, right with
+    | VString left, VString right ->
+        collationName
+        |> Collation.findOrDefault
+        |> fun collation -> collation.Compare left right
+    | _ -> compareIndexedNonText left right
 
 let private compareIndexedKeys
     (collations: string option list)
@@ -210,42 +214,54 @@ let private compareIndexedKeys
         | _ -> invalidArg "left" "Index values, collations, and directions must have matching widths"
     walk 0 collations directions left right
 
-let inline private compareIndexedRows collations directions left (leftId: RowId) right (rightId: RowId) =
-    match compareIndexedKeys collations directions left right with
-    | 0 -> Operators.compare (RowId.value leftId) (RowId.value rightId)
-    | comparison -> comparison
+[<Struct>]
+type SecondaryOrderEntry = private { Values: Value list; RowId: RowId }
 
-[<CustomEquality; CustomComparison>]
-type SecondaryOrderEntry = private { CollationNames: string option list; Directions: Direction list; Values: Value list; RowId: RowId } with
+/// Orders the entries of one index by key, then by row identity.
+type private OrderedEntryComparer(collationNames: string option list, directions: Direction list) =
+    let collations = collationNames |> List.map Collation.findOrDefault |> List.toArray
+    let descending = directions |> List.map ((=) Desc) |> List.toArray
 
-    override this.Equals other =
-        match other with
-        | :? SecondaryOrderEntry as other ->
-            this.CollationNames = other.CollationNames
-            && this.Directions = other.Directions
-            && compareIndexedKeys this.CollationNames this.Directions this.Values other.Values = 0
-            && this.RowId = other.RowId
-        | _ -> false
+    let rec compareFrom position left right =
+        match left, right with
+        | [], [] when position = descending.Length -> 0
+        | first :: left, second :: right when position < descending.Length ->
+            let comparison =
+                match first, second with
+                | VString first, VString second -> collations.[position].Compare first second
+                | _ -> compareIndexedNonText first second
 
-    override this.GetHashCode() = hash (this.CollationNames, this.Directions)
+            if comparison = 0 then compareFrom (position + 1) left right
+            elif descending.[position] then -comparison
+            else comparison
+        | _ -> invalidArg "left" "Index values, collations, and directions must have matching widths"
 
-    interface IComparable with
-        member this.CompareTo other =
-            // Entries of one build share these lists.
-            let compareLists left right = if obj.ReferenceEquals(left, right) then 0 else Operators.compare left right
+    interface IComparer<SecondaryOrderEntry> with
+        member _.Compare(left, right) =
+            match compareFrom 0 left.Values right.Values with
+            | 0 -> Operators.compare (RowId.value left.RowId) (RowId.value right.RowId)
+            | comparison -> comparison
 
-            match other with
-            | :? SecondaryOrderEntry as other ->
-                match compareLists this.CollationNames other.CollationNames with
-                | 0 ->
-                    match compareLists this.Directions other.Directions with
-                    | 0 ->
-                        compareIndexedRows this.CollationNames this.Directions this.Values this.RowId other.Values other.RowId
-                    | comparison -> comparison
-                | comparison -> comparison
-            | _ -> invalidArg "other" "SecondaryOrderEntry expected"
+/// The entries of one index in physical order. The collations and directions
+/// that every entry shares are held once.
+[<Sealed>]
+type OrderedIndex private (collationNames, directions, entries: SortedIndex<SecondaryOrderEntry>) =
+    member _.CollationNames: string option list = collationNames
+    member _.Directions: Direction list = directions
+    member _.Entries = entries
+    member _.Count = entries.Count
+    member _.IsEmpty = entries.IsEmpty
+    member _.Item with get position = entries.[position]
+    member _.Range(first, afterLast) = entries.Range(first, afterLast)
+    member _.With(entries) = OrderedIndex(collationNames, directions, entries)
 
-type SecondaryOrder = Map<string, ImmutableSortedSet<SecondaryOrderEntry>>
+    static member internal Create(collationNames, directions, entries: SecondaryOrderEntry seq) =
+        let comparer = OrderedEntryComparer(collationNames, directions)
+        let sorted = Array.ofSeq entries
+        Array.Sort(sorted, comparer)
+        OrderedIndex(collationNames, directions, SortedIndex.ofSorted comparer sorted)
+
+type SecondaryOrder = Map<string, OrderedIndex>
 type FullTextIndexes = Map<string, FullText.Index<RowId>>
 type SpatialIndexes = Map<string, SpatialIndex.Index<RowId>>
 
@@ -254,7 +270,7 @@ type private SecondaryOrderSlice =
       ColumnIndices: int list
       PrefixLengths: int option list
       Directions: Direction list
-      Entries: ImmutableSortedSet<SecondaryOrderEntry>
+      Entries: OrderedIndex
       First: int
       AfterLast: int }
 
@@ -3745,17 +3761,11 @@ let private rebuildSecondaryOrder (table: Table) : SecondaryOrder =
     |> List.map (fun group ->
         let collations = group.Indices |> List.map (fun index -> table.Columns.[index].Collation)
 
-        // One sort is much cheaper than an immutable insertion per row.
         let entries =
             table.RowsArray.Indexed
-            |> Seq.map (fun (rowId, row) ->
-                { CollationNames = collations
-                  Directions = group.Directions
-                  Values = indexValues table.Columns group row
-                  RowId = rowId })
-            |> ImmutableSortedSet.CreateRange
+            |> Seq.map (fun (rowId, row) -> { Values = indexValues table.Columns group row; RowId = rowId })
 
-        group.Name, entries)
+        group.Name, OrderedIndex.Create(collations, group.Directions, entries))
     |> Map.ofList
 
 let private buildFullTextIndexesWithStopwords stopwordsFor rulesFor (table: Table) : FullTextIndexes =
@@ -3985,28 +3995,15 @@ let private reindexRow
         secondaryGroups
         |> List.fold (fun indexes keyGroup -> updateNamedGroup keyGroup.Name (updateSecondaryGroup keyGroup) indexes) secondaryIndex
 
-    let orderedEntry (keyGroup: IndexKeyGroup) rowId (row: Value[]) =
-        { CollationNames = keyGroup.Indices |> List.map (fun index -> columns.[index].Collation)
-          Directions = keyGroup.Directions
-          Values = indexValues columns keyGroup row
-          RowId = rowId }
-
-    let updateOrderedGroup (keyGroup: IndexKeyGroup) entries =
+    let updateOrderedGroup (keyGroup: IndexKeyGroup) (ordered: OrderedIndex) =
         if rowKeyUnchanged keyGroup removed added (indexValues columns keyGroup) then
-            entries
+            ordered
         else
-            let entries =
-                removed
-                |> Option.fold
-                    (fun (current: ImmutableSortedSet<SecondaryOrderEntry>) (rowId, row) ->
-                        current.Remove(orderedEntry keyGroup rowId row))
-                    entries
-
-            added
-            |> Option.fold
-                (fun (current: ImmutableSortedSet<SecondaryOrderEntry>) (rowId, row) ->
-                    current.Add(orderedEntry keyGroup rowId row))
-                entries
+            let entryOf (rowId, row) = { Values = indexValues columns keyGroup row; RowId = rowId }
+            let entries = ordered.Entries.ToBuilder()
+            removed |> Option.iter (entryOf >> entries.Remove >> ignore)
+            added |> Option.iter (entryOf >> entries.Add >> ignore)
+            ordered.With(entries.ToImmutable())
 
     let secondaryOrder =
         withoutIndexExpressionDiagnostics (fun () ->
@@ -4040,19 +4037,13 @@ let private indexAddedRows
 
         changed |> Seq.fold (fun buckets (KeyValue(key, rows)) -> Map.add key rows buckets) buckets
 
-    let addToOrder (group: IndexKeyGroup) (entries: ImmutableSortedSet<SecondaryOrderEntry>) =
-        let collations = group.Indices |> List.map (fun index -> columns.[index].Collation)
-        let builder = entries.ToBuilder()
+    let addToOrder (group: IndexKeyGroup) (ordered: OrderedIndex) =
+        let entries = ordered.Entries.ToBuilder()
 
         for rowId, row in added do
-            builder.Add
-                { CollationNames = collations
-                  Directions = group.Directions
-                  Values = indexValues columns group row
-                  RowId = rowId }
-            |> ignore
+            entries.Add { Values = indexValues columns group row; RowId = rowId } |> ignore
 
-        builder.ToImmutable()
+        ordered.With(entries.ToImmutable())
 
     let update change indexes (group: IndexKeyGroup) = updateNamedGroup group.Name (change group) indexes
 
@@ -6471,7 +6462,7 @@ let tryHandlerIndexRows (table: Table) (indexName: string) : HandlerIndexRows op
               PrefixLengths = group.PrefixLengths
               Transforms = group.Transforms
               Rows =
-                entries
+                entries.Entries
                 |> Seq.choose (fun entry ->
                     table.RowsArray.TryFind entry.RowId
                     |> Option.map (fun row -> entry.RowId, entry.Values, row))
@@ -7190,32 +7181,30 @@ let private sortedInsertionPoint boundary count compareAt =
 
     first
 
-let private orderedPrefixBounds (entries: ImmutableSortedSet<SecondaryOrderEntry>) prefix =
+let private orderedPrefixBounds (entries: OrderedIndex) prefix =
     if List.isEmpty prefix then
         0, entries.Count
     else
         let length = prefix.Length
 
+        let collations = List.take length entries.CollationNames
+        let directions = List.take length entries.Directions
+
         let comparePrefix (entry: SecondaryOrderEntry) =
-            compareIndexedKeys
-                (List.take length entry.CollationNames)
-                (List.take length entry.Directions)
-                (List.take length entry.Values)
-                prefix
+            compareIndexedKeys collations directions (List.take length entry.Values) prefix
 
         let insertionIndex boundary =
             sortedInsertionPoint boundary entries.Count (fun current -> comparePrefix entries.[current])
 
         insertionIndex FirstEqual, insertionIndex AfterEqual
 
-let private orderedEqualityPrefixBounds compareText (entries: ImmutableSortedSet<SecondaryOrderEntry>) prefix =
+let private orderedEqualityPrefixBounds compareText (entries: OrderedIndex) prefix =
     let rec seek position first afterLast = function
         | _ when first = afterLast -> Seq.empty
         | [] -> Seq.singleton (first, afterLast)
         | value :: rest ->
-            let entry = entries.[first]
-            let collationName = entry.CollationNames.[position]
-            let direction = entry.Directions.[position]
+            let collationName = entries.CollationNames.[position]
+            let direction = entries.Directions.[position]
             let keyAt index = entries.[index].Values.[position]
             let find compare boundary start stop =
                 start + sortedInsertionPoint boundary (stop - start) (fun offset ->
@@ -7314,31 +7303,30 @@ let private canonicalGapPart collation = function
         VString((Collation.findOrDefault collation).KeyOf(Charset.decodeBytes charset bytes))
     | value -> value
 
-let private canonicalRangeKey (entry: SecondaryOrderEntry) =
+let private canonicalRangeKey (index: OrderedIndex) (entry: SecondaryOrderEntry) =
     if entry.Values |> List.exists (function VString _ | VEncodedString _ -> true | _ -> false) then
-        List.map2 canonicalGapPart entry.CollationNames entry.Values
+        List.map2 canonicalGapPart index.CollationNames entry.Values
     else entry.Values
 
-let private primaryRangePrefixBounds (entries: ImmutableSortedSet<SecondaryOrderEntry>) prefix =
+let private primaryRangePrefixBounds (entries: OrderedIndex) prefix =
     match List.tryLast prefix with
     | Some(VString _) ->
         // A text range can only vary the final part of the index. A bound
         // containing collation weights therefore always has the full width.
         let compareAt index =
-            let entry = entries.[index]
-            compareGapKeys entry.Directions (canonicalRangeKey entry) prefix
+            compareGapKeys entries.Directions (canonicalRangeKey entries entries.[index]) prefix
         sortedInsertionPoint FirstEqual entries.Count compareAt, sortedInsertionPoint AfterEqual entries.Count compareAt
     | _ -> orderedPrefixBounds entries prefix
 
 /// Physical order may break a collation tie by spelling before considering
 /// the suffix. Search each spelling run separately and combine its best key
 /// in index order, including when the neighbor has a different prefix.
-let private textPrimaryGapNeighbor lower inclusive compare (pivot: Value list) (entries: ImmutableSortedSet<SecondaryOrderEntry>) =
+let private textPrimaryGapNeighbor lower inclusive compare (pivot: Value list) (entries: OrderedIndex) =
     if entries.IsEmpty then None
     else
         let pivot = List.toArray pivot
-        let collations = entries.[0].CollationNames |> List.toArray
-        let directions = entries.[0].Directions |> List.toArray
+        let collations = entries.CollationNames |> List.toArray
+        let directions = entries.Directions |> List.toArray
         let rawAt position index = entries.[index].Values.[position]
         let partAt position index = rawAt position index |> canonicalGapPart collations.[position]
         let extreme first afterLast = if lower then afterLast - 1 else first
@@ -7347,7 +7335,7 @@ let private textPrimaryGapNeighbor lower inclusive compare (pivot: Value list) (
             if lower then order > 0 else order < 0
         let rec seek bounded position first afterLast =
             if first = afterLast || (bounded && position = pivot.Length && not inclusive) then None
-            elif position = directions.Length then Some(canonicalRangeKey entries.[first])
+            elif position = directions.Length then Some(canonicalRangeKey entries entries.[first])
             else
                 // A prefix boundary includes or excludes every spelling and
                 // suffix together. An included prefix needs its extreme suffix.
@@ -7835,7 +7823,7 @@ type private PrimaryRangeSelection =
       Stop: Value list option
       EndRecord: RowId option }
 
-let private primaryRangeBounds (entries: ImmutableSortedSet<SecondaryOrderEntry>) lower upper =
+let private primaryRangeBounds (entries: OrderedIndex) lower upper =
     let start =
         lower |> Option.map (fun (values, inclusive) ->
             let first, after = primaryRangePrefixBounds entries values
@@ -7856,11 +7844,11 @@ let private prefixEdges = function
 
 // A text prefix may span spelling runs whose suffixes interleave in SQL
 // order. The lock cursor and the dependent lookups must visit the same keys.
-let private joinedPrefixRows (entries: ImmutableSortedSet<SecondaryOrderEntry>) prefix =
+let private joinedPrefixRows (entries: OrderedIndex) prefix =
     let rows (first, after) =
         List.init (after - first) (fun offset ->
             let entry = entries.[first + offset]
-            entry.RowId, canonicalRangeKey entry)
+            entry.RowId, canonicalRangeKey entries entry)
     let rec needsMerge = function
         | (VString _ | VEncodedString _) :: _ :: _ -> true
         | _ :: rest -> needsMerge rest
@@ -7872,7 +7860,7 @@ let private joinedPrefixRows (entries: ImmutableSortedSet<SecondaryOrderEntry>) 
         let compareText name =
             let collation = Collation.findOrDefault name
             fun key bound -> StringComparer.Ordinal.Compare(collation.KeyOf key, bound)
-        let compare = compareGapKeys entries.[0].Directions
+        let compare = compareGapKeys entries.Directions
         orderedEqualityPrefixBounds compareText entries prefix
         |> Seq.collect rows
         |> Seq.sortWith (fun (_, a) (_, b) -> compare a b)
@@ -7895,10 +7883,10 @@ let private primaryRangeRows (table: Table) lower upper limit probeForwardEnd =
     match Map.tryFind "PRIMARY" table.SecondaryOrder with
     | None -> empty
     | Some entries ->
-        let key index = canonicalRangeKey entries.[index]
+        let key index = canonicalRangeKey entries entries.[index]
         let row index =
             let entry = entries.[index]
-            entry.RowId, canonicalRangeKey entry
+            entry.RowId, canonicalRangeKey entries entry
 
         let start, finish = primaryRangeBounds entries lower upper
         match limit with
@@ -8253,13 +8241,13 @@ let private lockPrimarySkipRange (live: Store) refresh strength (plan: PrimaryRe
                             let probe = not plan.ReadGaps && (if matches then offset > 0 else forward)
                             if not matches && not forward && isPrefixSeek lower upper then
                                 // A reverse prefix seek protects the predecessor's gap without locking its row.
-                                if plan.ReadGaps then recordGap (canonicalRangeKey entry)
+                                if plan.ReadGaps then recordGap (canonicalRangeKey entries entry)
                                 complete offset selected
                             elif not (claim entry.RowId probe) then visit (index + step) offset remaining selected
                             else
                                 let endsAtRecord =
                                     if plan.ReadGaps then
-                                        let key = canonicalRangeKey entry
+                                        let key = canonicalRangeKey entries entry
                                         let edge = Some(key, true)
                                         // A forward seek can start and end at exact
                                         // records without visiting their outer gaps.
@@ -8421,7 +8409,7 @@ let private tryOrderedNullTestRowIdsForColumn
                 let first, afterLast = orderedPrefixBounds entries prefix
                 let nullFirst, nullAfterLast = orderedPrefixBounds entries (prefix @ [ VNull ])
                 let rowIds lower upper =
-                    Seq.init (upper - lower) (fun offset -> entries.[lower + offset].RowId)
+                    entries.Range(lower, upper) |> Seq.map _.RowId
                 match test with
                 | NullRows ->
                     { CandidateCount = nullAfterLast - nullFirst
@@ -8515,7 +8503,7 @@ let internal tryEqualityLookupForMatch
                     | None ->
                         let first, afterLast = orderedPrefixBounds entries prefix
                         let count = afterLast - first
-                        Seq.init count (fun offset -> entries.[first + offset]), count
+                        entries.Range(first, afterLast), count
                     | Some position ->
                         // Full-order tie breaks can separate later key parts, but
                         // a primary-equal value of the first folded part is
@@ -8525,7 +8513,7 @@ let internal tryEqualityLookupForMatch
                         let collation = table.Columns.[columnIndex].Collation |> Collation.findOrDefault
                         let probe = prefix.[position]
                         let direction =
-                            if entries.Count = 0 then Asc else entries.[0].Directions.[position]
+                            entries.Directions.[position]
                         let compareAt offset =
                             let value = entries.[first + offset].Values.[position]
                             let comparison =
@@ -8548,7 +8536,7 @@ let internal tryEqualityLookupForMatch
                                 | VString left, VString right -> spec.ComparePrimary left right = 0
                                 | _ -> compareIndexedValues column.Collation stored bound = 0)
                         let filtered =
-                            Seq.init (upper - lower) (fun offset -> entries.[first + lower + offset])
+                            entries.Range(first + lower, first + upper)
                             |> Seq.filter matchesBoundParts
                             |> Seq.toArray
                         filtered :> seq<_>, filtered.Length
@@ -8661,14 +8649,10 @@ let private trySecondaryOrderSliceInTable
             table.SecondaryOrder
             |> Map.tryFind group.Group.Name
             |> Option.map (fun entries ->
-                    let entry value rowId =
-                        { CollationNames = [ table.Columns.[index].Collation ]
-                          Directions = [ group.Direction ]
-                          Values = [ value ]
-                          RowId = rowId }
+                    let entry value rowId = { Values = [ value ]; RowId = rowId }
 
                     let insertionIndex entry =
-                        let position = entries.IndexOf entry
+                        let position = entries.Entries.IndexOf entry
                         if position < 0 then ~~~position else position
 
                     let fullFirstEqual value = insertionIndex (entry value (RowId.create Int32.MinValue))
@@ -8739,7 +8723,8 @@ let private rangeLookup (table: Table) (slice: SecondaryOrderSlice) =
 
         let rowIds =
             lazy
-                (Seq.init count (fun offset -> slice.Entries.[slice.First + offset].RowId)
+                (slice.Entries.Range(slice.First, slice.AfterLast)
+                 |> Seq.map _.RowId
                  |> Set.ofSeq)
 
         Some
@@ -8799,11 +8784,7 @@ let trySecondaryRangeLookup
 
 let private orderedEntries (traversal: IndexTraversal) (slice: SecondaryOrderSlice) : SecondaryOrderEntry seq =
     match traversal with
-    | Forward when slice.First = 0 && slice.AfterLast = slice.Entries.Count ->
-        slice.Entries
-    | Forward ->
-        let count = max 0 (slice.AfterLast - slice.First)
-        Seq.init count (fun offset -> slice.Entries.[slice.First + offset])
+    | Forward -> slice.Entries.Range(slice.First, slice.AfterLast)
     | Backward ->
         seq {
             let mutable after = slice.AfterLast
@@ -8815,7 +8796,7 @@ let private orderedEntries (traversal: IndexTraversal) (slice: SecondaryOrderSli
 
                 while
                     first > slice.First
-                    && compareIndexedKeys value.CollationNames value.Directions slice.Entries.[first - 1].Values value.Values = 0 do
+                    && compareIndexedKeys slice.Entries.CollationNames slice.Entries.Directions slice.Entries.[first - 1].Values value.Values = 0 do
                     first <- first - 1
 
                 for position in first .. last do
@@ -8832,7 +8813,7 @@ let private indexedValuesEqual collationName left right =
         |> fun collation -> collation.Equals left right
     | _ -> left = right
 
-let private indexedPrefixesEqual length (left: SecondaryOrderEntry) (right: SecondaryOrderEntry) =
+let private indexedPrefixesEqual collationNames length (left: SecondaryOrderEntry) (right: SecondaryOrderEntry) =
     let rec loop remaining collations leftValues rightValues =
         match remaining, collations, leftValues, rightValues with
         | 0, _, _, _ -> true
@@ -8841,9 +8822,9 @@ let private indexedPrefixesEqual length (left: SecondaryOrderEntry) (right: Seco
             && loop (remaining - 1) restCollations restLeft restRight
         | _ -> false
 
-    loop length left.CollationNames left.Values right.Values
+    loop length collationNames left.Values right.Values
 
-let private orderedGroupCounts keyLength (entries: SecondaryOrderEntry seq) : (Value list * int) seq =
+let private orderedGroupCounts collationNames keyLength (entries: SecondaryOrderEntry seq) : (Value list * int) seq =
     seq {
         use enumerator = entries.GetEnumerator()
 
@@ -8854,7 +8835,7 @@ let private orderedGroupCounts keyLength (entries: SecondaryOrderEntry seq) : (V
             while enumerator.MoveNext() do
                 let entry = enumerator.Current
 
-                if indexedPrefixesEqual keyLength representative entry then
+                if indexedPrefixesEqual collationNames keyLength representative entry then
                     count <- count + 1
                 else
                     yield List.truncate keyLength representative.Values, count
@@ -9013,7 +8994,7 @@ let private tryOrderedIndexWithPrefixUsing
                             |> Option.map (fun value -> Some(value, inclusive))
 
                 match Map.tryFind group.Name table.SecondaryOrder, normalizedPrefix, normalizeBound lower, normalizeBound upper with
-                | Some(entries: ImmutableSortedSet<SecondaryOrderEntry>), Some prefix, Some lower, Some upper ->
+                | Some(entries: OrderedIndex), Some prefix, Some lower, Some upper ->
                     let slice (prefixFirst, prefixAfterLast) =
                         let first, afterLast =
                             if lower.IsNone && upper.IsNone then
@@ -9086,7 +9067,7 @@ let private orderedLookupFromEntries (table: Table) (slice: SecondaryOrderSlice)
       OrderedColumns = table.Columns
       OrderedRowCount = count
       OrderedRows = entries |> Seq.choose (fun entry -> table.RowsArray.TryFind entry.RowId)
-      OrderedGroups = entries |> orderedGroupCounts slice.ColumnIndices.Length }
+      OrderedGroups = entries |> orderedGroupCounts slice.Entries.CollationNames slice.ColumnIndices.Length }
 
 let private orderedLookup (table, slice, traversal) =
     orderedLookupFromEntries table slice (slice.AfterLast - slice.First) (orderedEntries traversal slice)
@@ -9155,7 +9136,7 @@ let private contiguousOrderRuns traversal compareEntries (slice: SecondaryOrderS
     }
 
 let private mergedSqlOrder traversal prefixLength (terms: OrderedKeyTerm list) tieOffsets (first: SecondaryOrderSlice) runs =
-    let collations = first.Entries.[first.First].CollationNames |> List.toArray
+    let collations = first.Entries.CollationNames |> List.toArray
     let sqlCollations = Array.map Collation.findOrDefault collations
     let storedDirections = List.toArray first.Directions
     let requestedDirections = terms |> List.map _.OrderedDirection |> List.toArray
@@ -9241,15 +9222,15 @@ let internal trySortIndexCandidatesInTableWith allowed table terms rows =
     tryMaintainedOrderTraversal allowed table terms
     |> Option.map (fun (group, traversal) ->
         let collations = group.Indices |> List.map (fun index -> table.Columns.[index].Collation)
-        let compareRows (left, leftId) (right, rightId) =
-            compareIndexedRows collations group.Directions left leftId right rightId
+        let comparer: IComparer<SecondaryOrderEntry> = OrderedEntryComparer(collations, group.Directions)
+        let compareRows left right = comparer.Compare(left, right)
         let compareKeys =
             match traversal with
             | Forward -> compareRows
             | Backward -> fun left right -> compareRows right left
         withoutIndexExpressionDiagnostics (fun () ->
             rows
-            |> List.map (fun (rowId, row) -> (indexValues table.Columns group row, rowId), row)
+            |> List.map (fun (rowId, row) -> { Values = indexValues table.Columns group row; RowId = rowId }, row)
             |> List.sortWith (fun (left, _) (right, _) -> compareKeys left right)
             |> List.map snd))
 
@@ -9395,7 +9376,7 @@ let internal tryLockOrderedSecondaryRead
                             let order = comparePhysical left right
                             if traversal = Forward then order else -order
 
-                        let isStored (ordered: ImmutableSortedSet<SecondaryOrderEntry>) key =
+                        let isStored (ordered: OrderedIndex) key =
                             let keyAt index = ordered.[index].Values |> List.map keyPart |> tryAllSome |> Option.get
                             let index = sortedInsertionPoint FirstEqual ordered.Count (fun index -> comparePhysical (keyAt index) key)
                             index < ordered.Count && comparePhysical (keyAt index) key = 0
@@ -9512,7 +9493,7 @@ let internal tryLockOrderedSecondaryRead
                             |> Option.exists (fun latest ->
                                 latest.SchemaRevision = table.SchemaRevision
                                 && (Map.tryFind storageName latest.SecondaryOrder
-                                    |> Option.exists (fun order -> obj.ReferenceEquals(order, entries) || order.SetEquals entries)))
+                                    |> Option.exists (fun order -> obj.ReferenceEquals(order, entries) || order.Entries.SetEquals entries.Entries)))
 
                         let scan current =
                             let stopAtPending claim =

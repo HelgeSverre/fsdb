@@ -15,6 +15,7 @@
     <Compile Include="ParserTests.fs" />
     <Compile Include="ParserCommentFuzzTests.fs" />
     <Compile Include="PropertyTests.fs" />
+    <Compile Include="SortedIndexTests.fs" />
     <Compile Include="StorageTests.fs" />
     <Compile Include="FullTextTests.fs" />
     <Compile Include="FullTextExecutorTests.fs" />

@@ -25,6 +25,7 @@ let main argv =
                   ParserTests.tests
                   ParserCommentFuzzTests.tests
                   PropertyTests.tests
+                  SortedIndexTests.tests
                   StorageTests.tests
                   AuthTests.tests
                   FullTextTests.tests

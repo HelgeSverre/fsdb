@@ -73,6 +73,7 @@
     <Compile Include="Engine/SystemCatalog.fs" />
     <Compile Include="Engine/PagedVector.fs" />
     <Compile Include="Engine/RowStore.fs" />
+    <Compile Include="Engine/SortedIndex.fs" />
     <Compile Include="Engine/SpatialIndex.fs" />
     <Compile Include="Engine/Storage.fs" />
     <Compile Include="Engine/TimeZones.fs" />
