@@ -214,33 +214,51 @@ let private compareIndexedKeys
         | _ -> invalidArg "left" "Index values, collations, and directions must have matching widths"
     walk 0 collations directions left right
 
+/// Most indexes have one key part, so that part is stored in the entry and
+/// only composite keys need an array.
 [<Struct>]
-type SecondaryOrderEntry = private { Values: Value list; RowId: RowId }
+type SecondaryOrderEntry =
+    private
+        { FirstValue: Value
+          LaterValues: Value array
+          RowId: RowId }
+
+    static member internal Create(values: Value list, rowId) =
+        { FirstValue = values.Head
+          LaterValues = if values.Tail.IsEmpty then null else List.toArray values.Tail
+          RowId = rowId }
+
+    member this.ValueCount = if isNull this.LaterValues then 1 else this.LaterValues.Length + 1
+    member this.ValueAt position = if position = 0 then this.FirstValue else this.LaterValues.[position - 1]
+    member this.Values = this.FirstValue :: (if isNull this.LaterValues then [] else List.ofArray this.LaterValues)
 
 /// Orders the entries of one index by key, then by row identity.
 type private OrderedEntryComparer(collationNames: string option list, directions: Direction list) =
     let collations = collationNames |> List.map Collation.findOrDefault |> List.toArray
     let descending = directions |> List.map ((=) Desc) |> List.toArray
 
-    let rec compareFrom position left right =
-        match left, right with
-        | [], [] when position = descending.Length -> 0
-        | first :: left, second :: right when position < descending.Length ->
-            let comparison =
-                match first, second with
-                | VString first, VString second -> collations.[position].Compare first second
-                | _ -> compareIndexedNonText first second
+    let compareAt position first second =
+        let comparison =
+            match first, second with
+            | VString first, VString second -> collations.[position].Compare first second
+            | _ -> compareIndexedNonText first second
 
-            if comparison = 0 then compareFrom (position + 1) left right
-            elif descending.[position] then -comparison
-            else comparison
-        | _ -> invalidArg "left" "Index values, collations, and directions must have matching widths"
+        if descending.[position] then -comparison else comparison
 
     interface IComparer<SecondaryOrderEntry> with
         member _.Compare(left, right) =
-            match compareFrom 0 left.Values right.Values with
-            | 0 -> Operators.compare (RowId.value left.RowId) (RowId.value right.RowId)
-            | comparison -> comparison
+            if left.ValueCount <> descending.Length || right.ValueCount <> descending.Length then
+                invalidArg "left" "Index values, collations, and directions must have matching widths"
+
+            let mutable comparison = compareAt 0 left.FirstValue right.FirstValue
+            let mutable position = 1
+
+            while comparison = 0 && position < descending.Length do
+                comparison <- compareAt position (left.ValueAt position) (right.ValueAt position)
+                position <- position + 1
+
+            if comparison <> 0 then comparison
+            else Operators.compare (RowId.value left.RowId) (RowId.value right.RowId)
 
 /// The entries of one index in physical order. The collations and directions
 /// that every entry shares are held once.
@@ -3766,7 +3784,7 @@ let private rebuildSecondaryOrder (table: Table) : SecondaryOrder =
 
         let entries =
             table.RowsArray.Indexed
-            |> Seq.map (fun (rowId, row) -> { Values = indexValues table.Columns group row; RowId = rowId })
+            |> Seq.map (fun (rowId, row) -> SecondaryOrderEntry.Create(indexValues table.Columns group row, rowId))
 
         group.Name, OrderedIndex.Create(collations, group.Directions, entries))
     |> Map.ofList
@@ -3999,7 +4017,7 @@ type private RowIndexWriter(table: Table, uniqueGroups: IndexKeyGroup list, seco
         for group, entries in ordered do
             encodeQuietly group (fun () ->
                 if not (rowKeyUnchanged group removed added (indexValues columns group)) then
-                    let entryOf (rowId, row) = { Values = indexValues columns group row; RowId = rowId }
+                    let entryOf (rowId, row) = SecondaryOrderEntry.Create(indexValues columns group row, rowId)
                     removed |> Option.iter (entryOf >> entries.Remove >> ignore)
                     added |> Option.iter (entryOf >> entries.Add >> ignore))
 
@@ -7156,7 +7174,7 @@ let private orderedEqualityPrefixBounds compareText (entries: OrderedIndex) pref
         | value :: rest ->
             let collationName = entries.CollationNames.[position]
             let direction = entries.Directions.[position]
-            let keyAt index = entries.[index].Values.[position]
+            let keyAt index = entries.[index].ValueAt(position)
             let find compare boundary start stop =
                 start + sortedInsertionPoint boundary (stop - start) (fun offset ->
                     let order = compare (keyAt (start + offset))
@@ -7278,7 +7296,7 @@ let private textPrimaryGapNeighbor lower inclusive compare (pivot: Value list) (
         let pivot = List.toArray pivot
         let collations = entries.CollationNames |> List.toArray
         let directions = entries.Directions |> List.toArray
-        let rawAt position index = entries.[index].Values.[position]
+        let rawAt position index = entries.[index].ValueAt(position)
         let partAt position index = rawAt position index |> canonicalGapPart collations.[position]
         let extreme first afterLast = if lower then afterLast - 1 else first
         let better candidate current =
@@ -8466,7 +8484,7 @@ let internal tryEqualityLookupForMatch
                         let direction =
                             entries.Directions.[position]
                         let compareAt offset =
-                            let value = entries.[first + offset].Values.[position]
+                            let value = entries.[first + offset].ValueAt(position)
                             let comparison =
                                 match value, probe with
                                 | VString left, VString right -> collation.ComparePrimary left right
@@ -8600,7 +8618,7 @@ let private trySecondaryOrderSliceInTable
             table.SecondaryOrder
             |> Map.tryFind group.Group.Name
             |> Option.map (fun entries ->
-                    let entry value rowId = { Values = [ value ]; RowId = rowId }
+                    let entry value rowId = SecondaryOrderEntry.Create([ value ], rowId)
 
                     let insertionIndex entry =
                         let position = entries.Entries.IndexOf entry
@@ -8629,7 +8647,7 @@ let private trySecondaryOrderSliceInTable
 
                     let primaryInsertionIndex boundary value =
                         sortedInsertionPoint boundary entries.Count (fun current ->
-                            comparePrimary entries.[current].Values.Head value)
+                            comparePrimary entries.[current].FirstValue value)
 
                     let firstEqual value =
                         if primaryBounds then primaryInsertionIndex FirstEqual value else fullFirstEqual value
@@ -8957,7 +8975,7 @@ let private tryOrderedIndexWithPrefixUsing
 
                                 let compareAt current value =
                                     let comparison =
-                                        match entries.[current].Values.[position], value with
+                                        match entries.[current].ValueAt(position), value with
                                         | VString left, VString right ->
                                             table.Columns.[columnIndex].Collation
                                             |> Collation.findOrDefault
@@ -9100,7 +9118,7 @@ let private mergedSqlOrder traversal prefixLength (terms: OrderedKeyTerm list) t
             else
                 let collation = collations.[position]
                 let comparison =
-                    match left.Values.[position], right.Values.[position] with
+                    match left.ValueAt position, right.ValueAt position with
                     | VString left, VString right -> sqlCollations.[position].ComparePrimary left right
                     | left, right -> compareIndexedValues collation left right
                 if comparison = 0 then compareAt (position + 1)
@@ -9120,7 +9138,7 @@ let private mergedSqlOrder traversal prefixLength (terms: OrderedKeyTerm list) t
         | position :: remaining ->
             let compareGroup = compareSqlKeys storedDirections start (position + 1)
             let compareSpelling (left: SecondaryOrderEntry) (right: SecondaryOrderEntry) =
-                compareIndexedValues collations.[position] left.Values.[position] right.Values.[position]
+                compareIndexedValues collations.[position] (left.ValueAt position) (right.ValueAt position)
                 |> directed storedDirections.[position]
 
             // Later keys are sorted within each spelling, and the spellings
@@ -9181,7 +9199,7 @@ let internal trySortIndexCandidatesInTableWith allowed table terms rows =
             | Backward -> fun left right -> compareRows right left
         withoutIndexExpressionDiagnostics (fun () ->
             rows
-            |> List.map (fun (rowId, row) -> { Values = indexValues table.Columns group row; RowId = rowId }, row)
+            |> List.map (fun (rowId, row) -> SecondaryOrderEntry.Create(indexValues table.Columns group row, rowId), row)
             |> List.sortWith (fun (left, _) (right, _) -> compareKeys left right)
             |> List.map snd))
 
