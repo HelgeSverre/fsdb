@@ -3607,6 +3607,23 @@ let tests =
                     Expect.equal (col.HashOf "ß") (col.HashOf "s") "hash key"
                     Expect.isTrue (col.CharEquals 'ß' 's') "LIKE character"
 
+                testCase "ASCII shortcuts keep the collation's order and character equality"
+                <| fun _ ->
+                    // Recorded from MySQL 8.4.13 with ORDER BY and LIKE.
+                    let sorted = [ "0"; "9z"; "a"; "a-b"; "a0"; "aa"; "AB"; "ab1"; "b"; "ba"; "Z0"; "zz" ]
+
+                    for name in [ "utf8mb4_0900_ai_ci"; "utf8mb4_0900_as_ci"; "utf8mb4_unicode_ci" ] do
+                        let collation = Fsdb.Collation.tryFind name |> Option.get
+                        Expect.equal (List.sortWith collation.Compare (List.rev sorted)) sorted name
+                        Expect.isTrue (collation.CharEquals 'k' 'K') $"{name} folds case"
+                        Expect.isFalse (collation.CharEquals 'k' 'q') $"{name} separates letters"
+                        Expect.isTrue (collation.Equals "ab" "AB") $"{name} equality"
+
+                    let sensitive = Fsdb.Collation.tryFind "utf8mb4_0900_as_cs" |> Option.get
+                    Expect.isFalse (sensitive.CharEquals 'k' 'K') "case-sensitive LIKE"
+                    Expect.isLessThan (sensitive.Compare "ab" "AB") 0 "lowercase sorts first"
+                    Expect.isLessThan (sensitive.Compare "AB" "ac") 0 "letters decide before case"
+
                 testTheory
                     "HashOf agrees with ComparePrimary: strings equal under the folded order hash equal"
                     [ "utf8mb4_0900_ai_ci", "åge", "age"

@@ -1644,6 +1644,33 @@ let internal fullTextPrefixExpansion name (rune: Rune) =
             else None
     | _ -> None
 
+/// The sign of a primary difference between two strings that both start with
+/// ASCII letters and digits, or 0 when ICU has to decide. Root collations sort
+/// digits before letters, and the first primary difference settles the order.
+let private compareLeadingAscii (left: string) (right: string) : int =
+    let shared = min left.Length right.Length
+    let mutable index = 0
+    let mutable result = 0
+    let mutable decided = false
+
+    while not decided && index < shared do
+        let l, r = left.[index], right.[index]
+
+        if not (Char.IsAsciiLetterOrDigit l && Char.IsAsciiLetterOrDigit r) then
+            decided <- true
+        elif l <> r then
+            // Clearing bit 5 folds the case of letters; digits must keep it.
+            let fold c = if Char.IsAsciiLetter c then int c &&& ~~~0x20 else int c
+            result <- sign (fold l - fold r)
+            decided <- result <> 0
+
+        index <- index + 1
+
+    if decided || left.Length = right.Length then result
+    elif left.Length < right.Length then (if Char.IsAsciiLetterOrDigit right.[shared] then -1 else 0)
+    elif Char.IsAsciiLetterOrDigit left.[shared] then 1
+    else 0
+
 let private makeCollation (name: string) (spec: Spec) : Collation =
     let chinese0900 = name = "utf8mb4_zh_0900_as_cs"
     let japanese0900 = name = "utf8mb4_ja_0900_as_cs" || name = "utf8mb4_ja_0900_as_cs_ks"
@@ -2009,7 +2036,9 @@ let private makeCollation (name: string) (spec: Spec) : Collation =
         elif japanese0900 then
             Uca0900Weights.compareJapanese kanaSensitive a b
         else
-            ci.Compare(primaryText a, primaryText b, spec.Fold)
+            match (if spec.Locale.IsNone then compareLeadingAscii a b else 0) with
+            | 0 -> ci.Compare(primaryText a, primaryText b, spec.Fold)
+            | difference -> difference
 
     let compareFull (a: string) (b: string) : int =
         if String.Equals(a, b, StringComparison.Ordinal) then
@@ -2102,7 +2131,18 @@ let private makeCollation (name: string) (spec: Spec) : Collation =
         elif chinese0900 then
             fun a b -> comparePrimary (string a) (string b) = 0
         else
-            fun a b -> ci.Compare(primaryText (string a), primaryText (string b), spec.Fold) = 0
+            let compareText a b = ci.Compare(primaryText (string a), primaryText (string b), spec.Fold) = 0
+
+            if spec.Locale.IsSome then
+                compareText
+            else
+                let ignoresCase = spec.Fold.HasFlag CompareOptions.IgnoreCase
+
+                fun a b ->
+                    if Char.IsAsciiLetterOrDigit a && Char.IsAsciiLetterOrDigit b then
+                        a = b || (ignoresCase && Char.ToLowerInvariant a = Char.ToLowerInvariant b)
+                    else
+                        compareText a b
       IsPrefix =
         if spec.ByteOrder then
             binaryPrefix
@@ -2405,8 +2445,17 @@ let private canonicalName (name: string) =
 
     if lower.StartsWith "utf8_" then "utf8mb3_" + lower.Substring 5 else lower
 
+// Row comparisons resolve a column's collation by name each time.
+let private resolved = System.Collections.Concurrent.ConcurrentDictionary<string, Collation option>(StringComparer.Ordinal)
+
 let tryFind (name: string) : Collation option =
-    Map.tryFind (canonicalName name) registry
+    match resolved.TryGetValue name with
+    | true, known -> known
+    | _ ->
+        let found = Map.tryFind (canonicalName name) registry
+        // Unknown names come from clients and are not worth remembering.
+        if found.IsSome then resolved.TryAdd(name, found) |> ignore
+        found
 
 let tryId (name: string) : int option =
     idAndSortlen |> Map.tryFind (canonicalName name) |> Option.map fst
