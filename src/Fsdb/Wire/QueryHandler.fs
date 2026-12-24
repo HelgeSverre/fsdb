@@ -5554,8 +5554,22 @@ let private tryTransactionCompletion command =
         | _ when matched.Groups.["command"].Value.Equals("COMMIT", StringComparison.OrdinalIgnoreCase) -> Some(Commit completion)
         | _ -> Some(Rollback completion)
 
+let private queryKeywords = [| "SELECT"; "INSERT"; "UPDATE"; "DELETE"; "REPLACE"; "WITH"; "DO"; "CALL" |]
+
+/// Statements that the grammar always handles. No probe starts with these
+/// words, and matching every pattern costs more than parsing a point query.
+let private startsWithQueryKeyword (command: string) =
+    let isWord (keyword: string) =
+        command.StartsWith(keyword, StringComparison.OrdinalIgnoreCase)
+        && (command.Length = keyword.Length || not (Char.IsLetterOrDigit command.[keyword.Length] || command.[keyword.Length] = '_'))
+
+    queryKeywords |> Array.exists isWord
+
 let private tryProbe (parserOptions: Parser.ParserOptions) (sql: string) : Probe option =
     let command = sql.TrimStart()
+
+    if startsWithQueryKeyword command then None else
+
     let completion = tryTransactionCompletion command
 
     match sql, command with
