@@ -1644,9 +1644,13 @@ let internal fullTextPrefixExpansion name (rune: Rune) =
             else None
     | _ -> None
 
-/// The sign of a primary difference between two strings that both start with
-/// ASCII letters and digits, or 0 when ICU has to decide. Root collations sort
-/// digits before letters, and the first primary difference settles the order.
+/// Printable ASCII. Control characters are ignorable, so ICU compares those.
+let private isPrintableAscii c = c >= ' ' && c <= '~'
+
+/// The sign of a primary difference that ASCII letters and digits decide, or 0
+/// when ICU has to. Equal printable characters weigh the same on both sides,
+/// root collations sort digits before letters, and the first primary
+/// difference settles the order.
 let private compareLeadingAscii (left: string) (right: string) : int =
     let shared = min left.Length right.Length
     let mutable index = 0
@@ -1656,9 +1660,11 @@ let private compareLeadingAscii (left: string) (right: string) : int =
     while not decided && index < shared do
         let l, r = left.[index], right.[index]
 
-        if not (Char.IsAsciiLetterOrDigit l && Char.IsAsciiLetterOrDigit r) then
+        if l = r then
+            decided <- not (isPrintableAscii l)
+        elif not (Char.IsAsciiLetterOrDigit l && Char.IsAsciiLetterOrDigit r) then
             decided <- true
-        elif l <> r then
+        else
             // Clearing bit 5 folds the case of letters; digits must keep it.
             let fold c = if Char.IsAsciiLetter c then int c &&& ~~~0x20 else int c
             result <- sign (fold l - fold r)
@@ -2137,8 +2143,6 @@ let private makeCollation (name: string) (spec: Spec) : Collation =
                 compareText
             else
                 let ignoresCase = spec.Fold.HasFlag CompareOptions.IgnoreCase
-                // Control characters are ignorable, so only ICU can compare them.
-                let isPrintableAscii c = c >= ' ' && c <= '~'
 
                 // Printable ASCII characters differ in more than case.
                 fun a b ->

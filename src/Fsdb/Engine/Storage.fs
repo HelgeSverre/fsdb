@@ -15656,6 +15656,11 @@ let private updateRowsCore
                 match warningPositions with
                 | Some _ -> uniqueGroups |> List.collect _.Indices |> List.distinct
                 | None -> []
+            // Finding the children of a table visits every table in the catalog.
+            let participatesInForeignKeys =
+                checkFks
+                && not (table.ForeignKeys.IsEmpty && (referencingForeignKeys catalog address).IsEmpty)
+
             // Failed statements discard the private builder, keeping
             // partial page rewrites outside the published catalog.
             let builder = table.RowsArray.ToBuilder()
@@ -15687,7 +15692,7 @@ let private updateRowsCore
                                         |> Result.bind (fun newRow ->
                                             validateUpdatedUniqueKeysWith (resolveConflict table) table uniqueGroups index rowId newRow
                                             |> Result.bind (fun newRow ->
-                                                (if checkFks then
+                                                (if participatesInForeignKeys then
                                                      let currentDatabase = tryCatalogDatabase address.Database cascadeCatalog |> Option.get
                                                      checkFkParents cascadeCatalog dbName currentDatabase table (Some row) newRow
                                                      |> Result.bind (fun () ->
