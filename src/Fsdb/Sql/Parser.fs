@@ -1169,6 +1169,7 @@ let private maxExprDepth = 32
 let private maxAmbiguousSelectParenthesisDepth = 8
 
 let private exceedsAmbiguousSelectParenthesisDepth (sql: string) =
+    let options = activeOptions ()
     let mutable index = 0
     let mutable leadingParentheses = 0
     let mutable quote: char option = None
@@ -1179,7 +1180,7 @@ let private exceedsAmbiguousSelectParenthesisDepth (sql: string) =
     while index < sql.Length && not exceeded do
         match quote with
         | Some q when
-            allowsBackslashEscape (activeOptions ()) q
+            allowsBackslashEscape options q
             && sql.[index] = '\\'
             && index + 1 < sql.Length
             ->
@@ -1243,6 +1244,7 @@ let private exceedsAmbiguousSelectParenthesisDepth (sql: string) =
     exceeded
 
 let private exceedsHighNotDepth (sql: string) =
+    let options = activeOptions ()
     let mutable index = 0
     let mutable consecutive = 0
     let mutable quote: char option = None
@@ -1252,7 +1254,7 @@ let private exceedsHighNotDepth (sql: string) =
 
     while index < sql.Length && not exceeded do
         match quote with
-        | Some q when allowsBackslashEscape (activeOptions ()) q && sql.[index] = '\\' ->
+        | Some q when allowsBackslashEscape options q && sql.[index] = '\\' ->
             index <- min sql.Length (index + 2)
         | Some q when sql.[index] = q && index + 1 < sql.Length && sql.[index + 1] = q -> index <- index + 2
         | Some q when sql.[index] = q ->
@@ -1317,6 +1319,7 @@ let private exceedsHighNotDepth (sql: string) =
     exceeded
 
 let private exceedsParenthesisDepthLimit (sql: string) =
+    let options = activeOptions ()
     let mutable index = 0
     let mutable depth = 0
     let mutable quote: char option = None
@@ -1326,7 +1329,7 @@ let private exceedsParenthesisDepthLimit (sql: string) =
 
     while index < sql.Length && not exceeded do
         match quote with
-        | Some q when allowsBackslashEscape (activeOptions ()) q && sql.[index] = '\\' && index + 1 < sql.Length -> index <- index + 2
+        | Some q when allowsBackslashEscape options q && sql.[index] = '\\' && index + 1 < sql.Length -> index <- index + 2
         | Some q when sql.[index] = q && index + 1 < sql.Length && sql.[index + 1] = q -> index <- index + 2
         | Some q when sql.[index] = q ->
             quote <- None

@@ -337,19 +337,23 @@ let private plainRewriteRules replace projection =
 
 /// Rewrites an expression and every expression inside its subqueries.
 let rec private rewriteTreeWith (rules: RewriteRules) (expression: Expr) : Expr =
-    rewrite
-        (fun node ->
-            match rules.Replace node with
-            | Some replacement -> Some replacement
-            | None ->
-                match node with
-                | Exists select -> Some(Exists(rewriteSelect rules select))
-                | Subquery select -> Some(Subquery(rewriteSelect rules select))
-                | InSubquery(value, select) -> Some(InSubquery(rewriteTreeWith rules value, rewriteSelect rules select))
-                | QuantifiedComparison(value, operator, quantifier, select) ->
-                    Some(QuantifiedComparison(rewriteTreeWith rules value, operator, quantifier, rewriteSelect rules select))
-                | _ -> None)
-        expression
+    match expression with
+    // Bulk INSERT statements consist almost entirely of literals.
+    | Lit _ -> rules.Replace expression |> Option.defaultValue expression
+    | _ ->
+        rewrite
+            (fun node ->
+                match rules.Replace node with
+                | Some replacement -> Some replacement
+                | None ->
+                    match node with
+                    | Exists select -> Some(Exists(rewriteSelect rules select))
+                    | Subquery select -> Some(Subquery(rewriteSelect rules select))
+                    | InSubquery(value, select) -> Some(InSubquery(rewriteTreeWith rules value, rewriteSelect rules select))
+                    | QuantifiedComparison(value, operator, quantifier, select) ->
+                        Some(QuantifiedComparison(rewriteTreeWith rules value, operator, quantifier, rewriteSelect rules select))
+                    | _ -> None)
+            expression
 
 and private rewriteWindowSpec rules (spec: WindowSpec) =
     let rewriteBound =

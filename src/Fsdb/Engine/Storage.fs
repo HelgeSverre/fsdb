@@ -5112,7 +5112,7 @@ let private withWriteLocksForContextUsing
 
             match values with
             | [ value ] -> [ stripe (indexOf value) ]
-            | _ -> values |> List.map indexOf |> Set.ofList |> Seq.map stripe |> List.ofSeq
+            | _ -> values |> List.map indexOf |> List.distinct |> List.sort |> List.map stripe
 
     let rowStripes = stripesFor store.RowLocks stripeIndex rowIds
     let keyStripes = keyLockStripes store tableKey keys
@@ -5125,12 +5125,10 @@ let private withWriteLocksForContextUsing
             true
 
     let lockClaims =
-        [ yield!
-              rowIds
-              |> List.map (fun rowId -> ExclusiveRowLock(dbName.ToLowerInvariant(), normalizeTableName tableName, rowId))
-          yield!
-              keys
-              |> List.map (fun key -> ExclusiveKeyLock(dbName.ToLowerInvariant(), normalizeTableName tableName, key)) ]
+        let database, table = dbName.ToLowerInvariant(), normalizeTableName tableName
+
+        [ for rowId in rowIds do ExclusiveRowLock(database, table, rowId)
+          for key in keys do ExclusiveKeyLock(database, table, key) ]
 
     let addedClaims = ResizeArray<TransactionLockClaim>()
 
@@ -12739,8 +12737,9 @@ let private alignInsertValues
     (values: Value list)
     : Result<Value option list, StorageError> =
     if sameLength indices values then
-        let supplied = List.zip indices values |> Map.ofList
-        columns |> List.mapi (fun index _ -> Map.tryFind index supplied) |> Ok
+        let aligned = Array.create columns.Length None
+        List.iter2 (fun index value -> aligned.[index] <- Some value) indices values
+        Ok(List.ofArray aligned)
     else
         Error(ColumnCountMismatch(List.length indices, List.length values))
 

@@ -30304,6 +30304,13 @@ let private mutationPrimaryTieOrder (table: Table option) qualifier (orderBy: Or
                     |> List.map (fun name -> Col name, direction)
     | _ -> []
 
+/// The row version that a mutation selected for each target.
+let private rowImages (targets: (RowId * Value[]) list) =
+    let images = Dictionary<RowId, Value[]>()
+    for rowId, row in targets do
+        images.[rowId] <- row
+    images
+
 /// The physical rows a single-table `UPDATE`/`DELETE` actually mutates,
 /// retaining their stable identifiers for the storage write:
 /// every row `matches` (the `WHERE`, or everything when there's none),
@@ -37425,6 +37432,34 @@ let rec private executeAsWithViewSources
         let defaults =
             lazy (columns |> List.map (evalDefaultWithMode (temporalCoercionMode runStore)) |> Array.ofList)
 
+        /// Fills the positions written as `DEFAULT`, which are `None` in `values`.
+        let provideDefaults (indices: int list) (values: Value option list) =
+            let candidate = Array.copy defaults.Value
+
+            List.zip indices values
+            |> List.iter (function
+                | index, Some value -> candidate.[index] <- value
+                | _ -> ())
+
+            let defaulted =
+                List.zip indices values
+                |> List.choose (function
+                    | index, None -> Some index
+                    | _ -> None)
+
+            defaulted
+            |> List.tryPick (fun index ->
+                let column = columns.[index]
+
+                if column.Default.IsNone && not column.Nullable && not column.AutoIncrement && column.Generated.IsNone then
+                    Some(Error(ExpressionError(1364, sprintf "Field '%s' doesn't have a default value" column.Name)))
+                else
+                    None)
+            |> Option.defaultValue (Ok())
+            |> Result.bind (fun () ->
+                evaluateFunctionalDefaults runStore db table columns (Set.ofList defaulted) candidate)
+            |> Result.map (fun candidate -> indices |> List.map (fun index -> candidate.[index]))
+
         let evaluateRow (indices: int list) (row: Expr list) =
             row
             |> traverse (fun expression ->
@@ -37433,31 +37468,9 @@ let rec private executeAsWithViewSources
                 else
                     evalExpr context expression |> Result.map Some |> Result.mapError ExpressionError)
             |> Result.bind (fun values ->
-                let candidate = Array.copy defaults.Value
-
-                List.zip indices values
-                |> List.iter (function
-                    | index, Some value -> candidate.[index] <- value
-                    | _ -> ())
-
-                let defaulted =
-                    List.zip indices values
-                    |> List.choose (function
-                        | index, None -> Some index
-                        | _ -> None)
-
-                defaulted
-                |> List.tryPick (fun index ->
-                    let column = columns.[index]
-
-                    if column.Default.IsNone && not column.Nullable && not column.AutoIncrement && column.Generated.IsNone then
-                        Some(Error(ExpressionError(1364, sprintf "Field '%s' doesn't have a default value" column.Name)))
-                    else
-                        None)
-                |> Option.defaultValue (Ok())
-                |> Result.bind (fun () ->
-                    evaluateFunctionalDefaults runStore db table columns (Set.ofList defaulted) candidate)
-                |> Result.map (fun candidate -> indices |> List.map (fun index -> candidate.[index])))
+                match tryAllSome values with
+                | Some values -> Ok values
+                | None -> provideDefaults indices values)
 
         indices
         |> Result.bind (fun indices ->
@@ -37476,15 +37489,19 @@ let rec private executeAsWithViewSources
         computeGeneratedRow runStore registry db table columns candidate
         |> Result.bind (validateViewCandidate runStore db table columns None)
 
-    let prepareInsertRow (runStore: Store) (db: string) (table: string) (columns: ColumnDef list) (omitted: Set<int>) (candidate: Value[]) =
-        evaluateFunctionalDefaults runStore db table columns omitted candidate
-        |> Result.bind (fun candidate ->
-            match beforeInsertTriggers runStore db table with
-            | [] -> finishInsertRow runStore db table columns candidate
-            | triggers ->
-                match fireTriggers runStore db table Before TriggerInsert triggers [ None, Some candidate ] with
-                | Some(Err(code, message)) -> Error(ExpressionError(code, message))
-                | _ -> finishInsertRow runStore db table columns candidate)
+    /// Applied to the table once per statement and to each row after that.
+    let prepareInsertRow (runStore: Store) (db: string) (table: string) (columns: ColumnDef list) =
+        let triggers = beforeInsertTriggers runStore db table
+
+        fun (omitted: Set<int>) (candidate: Value[]) ->
+            evaluateFunctionalDefaults runStore db table columns omitted candidate
+            |> Result.bind (fun candidate ->
+                match triggers with
+                | [] -> finishInsertRow runStore db table columns candidate
+                | triggers ->
+                    match fireTriggers runStore db table Before TriggerInsert triggers [ None, Some candidate ] with
+                    | Some(Err(code, message)) -> Error(ExpressionError(code, message))
+                    | _ -> finishInsertRow runStore db table columns candidate)
 
     let publishMutationSnapshot targetStore baseCatalog snapshot =
         if Storage.dynamicWriteRebaseActive targetStore then
@@ -40493,15 +40510,15 @@ let rec private executeAsWithViewSources
                     match selectMutationTargets ctxFor positionedRows check updateStmt.OrderBy tieOrder (Option.map rowCount updateStmt.Limit) with
                     | Error(code, message) -> ids, Err(code, message)
                     | Ok targetRows ->
-                        let targetImages = targetRows |> Map.ofList
+                        let targetImages = rowImages targetRows
 
                         let changedRows = ResizeArray<Value[] option * Value[] option>()
 
                         let predicate rowId row =
-                            match Map.tryFind rowId targetImages with
-                            | None -> Ok false
-                            | Some selected when obj.ReferenceEquals(selected, row) && narrowed.IsNone -> Ok true
-                            | Some _ ->
+                            match targetImages.TryGetValue rowId with
+                            | false, _ -> Ok false
+                            | true, selected when obj.ReferenceEquals(selected, row) && narrowed.IsNone -> Ok true
+                            | true, _ ->
                                 match fullTextPlan with
                                 | Some plan ->
                                     checkPredicate (Some(plan.PredicateFor rowId)) row
@@ -41052,14 +41069,14 @@ let rec private executeAsWithViewSources
                 match selectMutationTargets ctxFor positionedRows check deleteStmt.OrderBy tieOrder (Option.map rowCount deleteStmt.Limit) with
                 | Error(code, message) -> ids, Err(code, message)
                 | Ok targetRows ->
-                    let targetImages = targetRows |> Map.ofList
+                    let targetImages = rowImages targetRows
                     let deletedRows = targetRows |> List.map (fun (_, row) -> Some row, None)
 
                     let predicate rowId row =
-                        match Map.tryFind rowId targetImages with
-                        | None -> Ok false
-                        | Some selected when obj.ReferenceEquals(selected, row) && narrowed.IsNone -> Ok true
-                        | Some _ ->
+                        match targetImages.TryGetValue rowId with
+                        | false, _ -> Ok false
+                        | true, selected when obj.ReferenceEquals(selected, row) && narrowed.IsNone -> Ok true
+                        | true, _ ->
                             match fullTextPlan with
                             | Some plan ->
                                 whereMatches ctxFor (Some(plan.PredicateFor rowId)) row
