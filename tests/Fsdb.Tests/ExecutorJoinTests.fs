@@ -15,7 +15,44 @@ let private newStore () = create ()
 let tests =
     testList
         "JOIN"
-        [ testCase "outer-join grouping only propagates dependencies toward the nullable side"
+        [ testCase "WHERE narrows a source that no outer join can null-extend"
+          <| fun _ ->
+              let store = newStore ()
+              for sql in
+                  [ "CREATE TABLE u (id INT PRIMARY KEY, k INT)"
+                    "CREATE TABLE o (id INT PRIMARY KEY, uid INT, v INT, KEY(uid))"
+                    "INSERT INTO u VALUES (1,10),(2,20),(3,30)"
+                    "INSERT INTO o VALUES (1,1,5),(2,1,6),(3,3,7),(4,9,8)" ] do
+                  runDefault store sql |> ignore
+
+              let accessTypes sql =
+                  match runDefault store ("EXPLAIN " + sql) with
+                  | ResultSet(columns, rows) ->
+                      let column = List.findIndex ((=) "type") columns
+                      rows |> List.map (List.item column)
+                  | other -> failtestf "%s returned %A" sql other
+
+              let expect sql types rows =
+                  Expect.equal (accessTypes sql) (types |> List.map Some) ("EXPLAIN " + sql)
+                  match runDefault store sql with
+                  | ResultSet(_, actual) -> Expect.equal (List.sort actual) (List.sort rows) sql
+                  | other -> failtestf "%s returned %A" sql other
+
+              expect "SELECT u.id,o.v FROM u LEFT JOIN o ON o.uid=u.id WHERE u.id=1" [ "const"; "ref" ] [ [ Some "1"; Some "5" ]; [ Some "1"; Some "6" ] ]
+              expect "SELECT u.id,o.v FROM u LEFT JOIN o ON o.uid=u.id WHERE u.id=2" [ "const"; "ref" ] [ [ Some "2"; None ] ]
+
+              // Predicates on a null-extended source still run after the join.
+              for sql, rows in
+                  [ "SELECT u.id FROM u LEFT JOIN o ON o.uid=u.id WHERE o.v IS NULL", [ [ Some "2" ] ]
+                    "SELECT o.id,u.id FROM u RIGHT JOIN o ON o.uid=u.id WHERE u.id IS NULL", [ [ Some "4"; None ] ]
+                    "SELECT o.id,u.id FROM u RIGHT JOIN o ON o.uid=u.id WHERE o.id=4", [ [ Some "4"; None ] ]
+                    "SELECT u.id,o.id,x.id FROM u JOIN o ON o.uid=u.id RIGHT JOIN u x ON x.id=u.id WHERE x.id=2 AND u.id IS NULL", [ [ None; None; Some "2" ] ]
+                    "SELECT u.id,x.id FROM u LEFT JOIN o ON o.uid=u.id JOIN u x ON x.k=30 WHERE x.id=3 AND u.id=2", [ [ Some "2"; Some "3" ] ] ] do
+                  match runDefault store sql with
+                  | ResultSet(_, actual) -> Expect.equal actual rows sql
+                  | other -> failtestf "%s returned %A" sql other
+
+          testCase "outer-join grouping only propagates dependencies toward the nullable side"
           <| fun _ ->
               let store = newStore ()
               runDefault store "CREATE TABLE fd_parent (id INT PRIMARY KEY, grp INT, label VARCHAR(20))" |> ignore

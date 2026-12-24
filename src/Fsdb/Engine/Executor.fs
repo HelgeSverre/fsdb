@@ -13939,38 +13939,43 @@ and private resolveRelationBodyWithOutput output store registry dbName columnNam
         | Affected _ -> Error(Err(1064, "derived table did not return a resultset"))
         | MultipleResults _ -> Error(nestedResultsError "a derived table")
 
-and private sourcePredicatesForInnerJoins
+/// Assigns WHERE conjuncts to the sources they read. A source qualifies only
+/// when no outer join can null-extend it: filtering such a source early
+/// removes exactly the joined rows that WHERE would remove later.
+and private pushableSourcePredicates
     (baseSource: FromItem)
     (joins: Join list)
     (consumption: JoinConsumption)
     (whereExpression: Expr option)
     =
-    let canPush =
-        not joins.IsEmpty
-        && joins
-           |> List.forall (fun join ->
-               match join.Kind with
-               | InnerJoin
-               | StraightJoin
-               | CrossJoin
-               | NaturalJoin -> true
-               | _ -> false)
+    let preserved =
+        joins
+        |> List.fold
+            (fun preserved join ->
+                match join.Kind with
+                | InnerJoin
+                | StraightJoin
+                | CrossJoin
+                | NaturalJoin -> join.Table :: preserved
+                | LeftJoin
+                | NaturalLeftJoin -> preserved
+                | RightJoin
+                | NaturalRightJoin -> [ join.Table ])
+            [ baseSource ]
+        |> List.rev
 
-    if not canPush then
-        Map.empty, whereExpression
-    else
-        let joinedQualifiers =
-            if consumption = ConsumesAllRows then
-                joins
-                |> List.choose (fun join ->
-                    match join.Table with
-                    | FromTable _
-                    | FromSubquery _ -> FromItem.tryQualifier join.Table
-                    | _ -> None)
-            else
-                []
+    let isBase source = obj.ReferenceEquals(source, baseSource)
 
-        splitJoinWhere ((FromItem.tryQualifier baseSource |> Option.toList) @ joinedQualifiers) whereExpression
+    let qualifiers =
+        preserved
+        |> List.choose (function
+            | source when isBase source -> FromItem.tryQualifier source
+            | FromTable _
+            | FromSubquery _ as source when consumption = ConsumesAllRows -> FromItem.tryQualifier source
+            | _ -> None)
+
+    if joins.IsEmpty || qualifiers.IsEmpty then Map.empty, whereExpression
+    else splitJoinWhere qualifiers whereExpression
 
 /// `EvalContext.Qualifiers` for every source (the `FROM` table, and each
 /// `JOIN` after it) already resolved into `sources`, ordered the same
@@ -14625,7 +14630,7 @@ and private tryFullTextDrivenJoinOrder
 
         let consumption = joinConsumptionFor reordered.Limit
         let sourcePredicates, _ =
-            sourcePredicatesForInnerJoins join.Table reordered.Joins consumption reordered.Where
+            pushableSourcePredicates join.Table reordered.Joins consumption reordered.Where
 
         let baseKey = owner.Qualifier.ToLowerInvariant()
         let onlyBasePredicate = sourcePredicates |> Map.forall (fun qualifier _ -> qualifier = baseKey)
@@ -18781,7 +18786,7 @@ and private runUnlockedSelectStmt
             let originalWhere = select.Where
             let joinConsumption = joinConsumptionFor select.Limit
             let pushedWhere, remainingWhere =
-                sourcePredicatesForInnerJoins fromItem select.Joins joinConsumption select.Where
+                pushableSourcePredicates fromItem select.Joins joinConsumption select.Where
 
             let basePredicate = Map.tryFind (baseQualifier.ToLowerInvariant()) pushedWhere
             let baseRows =
@@ -29048,7 +29053,7 @@ and private runFullTextSelect
                 else fullTextJoinBounds sources fromItem select.Joins select.Where outer
             let joinConsumption = joinConsumptionFor select.Limit
             let sourcePredicates, remainingWhere =
-                sourcePredicatesForInnerJoins fromItem select.Joins joinConsumption select.Where
+                pushableSourcePredicates fromItem select.Joins joinConsumption select.Where
 
             let select = { select with Where = remainingWhere }
             let candidateRows (source: FullTextPhysicalSource) qualifier =
@@ -32280,7 +32285,7 @@ let private planJoinedUpdateTargets store registry dbName beforeTriggerColumns (
                     |> List.tryExactlyOne |> Option.map (fun source -> QualifiedCol(source.Qualifier, name))
                 | _ -> None)
             let where = update.Where |> Option.map qualify
-            let predicates, _ = sourcePredicatesForInnerJoins (FromTable update.From) update.Joins ConsumesAllRows where
+            let predicates, _ = pushableSourcePredicates (FromTable update.From) update.Joins ConsumesAllRows where
             let joinPairs =
                 update.Joins |> List.mapi (fun index join ->
                     let right = sources.[index + 1].Qualifier
@@ -33004,7 +33009,7 @@ let rec private explainJoinBlock
 
     let sourcePredicates =
         from
-        |> Option.map (fun source -> sourcePredicatesForInnerJoins source joins consumption whereOpt |> fst)
+        |> Option.map (fun source -> pushableSourcePredicates source joins consumption whereOpt |> fst)
         |> Option.defaultValue Map.empty
 
     let emitTableRow (idx: int) (label: string) (rowCount: uint64 option) (typeLabel: string) =
