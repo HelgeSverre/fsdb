@@ -2137,9 +2137,12 @@ let private makeCollation (name: string) (spec: Spec) : Collation =
                 compareText
             else
                 let ignoresCase = spec.Fold.HasFlag CompareOptions.IgnoreCase
+                // Control characters are ignorable, so only ICU can compare them.
+                let isPrintableAscii c = c >= ' ' && c <= '~'
 
+                // Printable ASCII characters differ in more than case.
                 fun a b ->
-                    if Char.IsAsciiLetterOrDigit a && Char.IsAsciiLetterOrDigit b then
+                    if isPrintableAscii a && isPrintableAscii b then
                         a = b || (ignoresCase && Char.ToLowerInvariant a = Char.ToLowerInvariant b)
                     else
                         compareText a b

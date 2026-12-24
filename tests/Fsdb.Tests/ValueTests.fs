@@ -3607,6 +3607,21 @@ let tests =
                     Expect.equal (col.HashOf "ß") (col.HashOf "s") "hash key"
                     Expect.isTrue (col.CharEquals 'ß' 's') "LIKE character"
 
+                testCase "LIKE compares printable ASCII as the whole-string comparison does"
+                <| fun _ ->
+                    let printable = [ for code in 0x20..0x7E -> char code ]
+
+                    for name in
+                        [ "utf8mb4_0900_ai_ci"; "utf8mb4_0900_as_ci"; "utf8mb4_0900_as_cs"; "utf8mb4_general_ci"
+                          "utf8mb4_unicode_ci"; "utf8mb4_unicode_520_ci"; "latin1_swedish_ci"; "utf8mb4_da_0900_ai_ci" ] do
+                        let collation = Fsdb.Collation.tryFind name |> Option.get
+                        // A trailing letter keeps PAD SPACE from trimming the space itself.
+                        let same a b = collation.ComparePrimary (string a + "x") (string b + "x") = 0
+
+                        for a in printable do
+                            for b in printable do
+                                if collation.CharEquals a b <> same a b then failtestf "%s: '%c' and '%c'" name a b
+
                 testCase "ASCII shortcuts keep the collation's order and character equality"
                 <| fun _ ->
                     // Recorded from MySQL 8.4.13 with ORDER BY and LIKE.

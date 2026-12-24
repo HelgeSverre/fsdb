@@ -241,7 +241,6 @@ here instead of copying a history of runs.
 |---|---|
 | Recovery | Key indexes are rebuilt from every row at each start, so startup time grows with the dataset ([#211](https://github.com/HelgeSverre/fsdb/issues/211)) |
 | Bulk `INSERT` and `UPDATE` | Per-row index and expression work dominates ([#212](https://github.com/HelgeSverre/fsdb/issues/212), [#213](https://github.com/HelgeSverre/fsdb/issues/213)) |
-| Non-binary `LIKE` | Characters other than ASCII letters and digits are compared one at a time through ICU ([#214](https://github.com/HelgeSverre/fsdb/issues/214)) |
 | Grouping | Rewrites expressions for every group ([#215](https://github.com/HelgeSverre/fsdb/issues/215)) |
 | Durable concurrent writes | About 0.50× MySQL's throughput with one writer and 0.28× with eight ([November 4 durability-matched checkpoint](benchmarks/results/2026-11-04-durable-keyless-current.md)). The cause has not been isolated |
 | Many databases with many writers | Throughput falls below the serial projection at 8 databases × 16 writers. The shared statement-access monitor and live WAL mirror are the leading suspects ([Direct statement-access counters](benchmarks/results/2026-11-06-statement-access-monitor-trial.md), [replay sub-stage control](benchmarks/results/2026-11-06-external-multidb-write-profile.md#replay-sub-stage-and-unchanged-key-control)) |
