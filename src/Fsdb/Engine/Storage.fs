@@ -3655,17 +3655,23 @@ let private insertionLockTargets
                             else secondaryOrderLockName group encoded primaryKey :: secondaryRecordKeys group.Name displaced
                         | _ -> [])
 
-                let encodeRow values =
-                    let provided = List.zip indices values |> Map.ofList
-                    let keyValue index =
-                        match Map.tryFind index provided with
-                        | Some(Some value) ->
-                            Diagnostics.suppress (fun () -> coerceValueWithMode (temporalCoercionMode store) table.Columns.[index] value)
-                            |> Result.map Some
-                        | _ -> Ok omittedKeyValues.[index]
+                let keyColumns = groups @ orderGroups |> List.collect _.Indices |> List.distinct
+                let coercionMode = temporalCoercionMode store
 
+                /// The row's key columns as they would be stored, by position.
+                let coerceKeyValues values =
+                    let coerced = omittedKeyValues |> Array.map Ok
+                    let provide index value =
+                        match value with
+                        | Some value when List.contains index keyColumns ->
+                            coerced.[index] <- coerceValueWithMode coercionMode table.Columns.[index] value |> Result.map Some
+                        | _ -> ()
+                    List.iter2 provide indices values
+                    coerced
+
+                let encodeRow (coerced: Result<Value option, StorageError> array) =
                     let keyParts (group: IndexKeyGroup) =
-                        group.Indices |> traverse keyValue |> Result.map tryAllSome
+                        group.Indices |> traverse (fun index -> coerced.[index]) |> Result.map tryAllSome
                     let uniqueKey group =
                         keyParts group |> Result.map (Option.bind (fun parts ->
                             let candidate = Array.create table.Columns.Length VNull
@@ -3681,7 +3687,7 @@ let private insertionLockTargets
                         | CheckDuplicate | UpdateDuplicate when List.exists (existing >> Option.isSome) keys -> keys, []
                         | _ -> keys, orderClaims keyParts keys)
 
-                rows
+                Diagnostics.suppress (fun () -> rows |> List.map coerceKeyValues)
                 |> traverse encodeRow
                 |> Result.toOption
                 |> Option.map (fun encodedRows ->
@@ -3912,6 +3918,11 @@ let private sameTableSchema (left: Table) (right: Table) =
     && left.Partitioning = right.Partitioning
     && left.CreateTime = right.CreateTime
 
+/// Only index expressions can report diagnostics while a key is encoded.
+let private encodeQuietly (group: IndexKeyGroup) encode =
+    if group.Transforms |> List.exists Option.isSome then withoutIndexExpressionDiagnostics encode
+    else encode ()
+
 let private rowKeyUnchanged (group: IndexKeyGroup) removed added keyOf =
     // Rewritten rows keep the stored value of every column they do not assign.
     let sharesKeyValues (before: Value[]) (after: Value[]) =
@@ -3922,7 +3933,7 @@ let private rowKeyUnchanged (group: IndexKeyGroup) removed added keyOf =
     | Some(removedId: RowId, before), Some(addedId, after) ->
         removedId = addedId
         && (sharesKeyValues before after
-            || withoutIndexExpressionDiagnostics (fun () -> keyOf before) = keyOf after)
+            || encodeQuietly group (fun () -> keyOf before) = keyOf after)
     | _ -> false
 
 /// The owner of a unique key in a published table.
@@ -3943,7 +3954,7 @@ type private UniqueKeyWriter(table: Table, groups: IndexKeyGroup list) =
                 removed
                 |> Option.iter (fun (rowId, row) ->
                     // A row changed earlier in the same event can already hold this key.
-                    withoutIndexExpressionDiagnostics (fun () -> encodeUniqueKey columns group row)
+                    encodeQuietly group (fun () -> encodeUniqueKey columns group row)
                     |> Option.filter (fun key -> keys.TryFind key = Some rowId)
                     |> Option.iter keys.Remove)
 
@@ -3982,11 +3993,11 @@ type private RowIndexWriter(table: Table, uniqueGroups: IndexKeyGroup list, seco
             if not (rowKeyUnchanged group removed added (encodeIndexKey columns group)) then
                 removed
                 |> Option.iter (fun (rowId, row) ->
-                    buckets.Remove(withoutIndexExpressionDiagnostics (fun () -> encodeIndexKey columns group row), rowId))
+                    buckets.Remove(encodeQuietly group (fun () -> encodeIndexKey columns group row), rowId))
                 added |> Option.iter (fun (rowId, row) -> buckets.Add(encodeIndexKey columns group row, rowId))
 
-        withoutIndexExpressionDiagnostics (fun () ->
-            for group, entries in ordered do
+        for group, entries in ordered do
+            encodeQuietly group (fun () ->
                 if not (rowKeyUnchanged group removed added (indexValues columns group)) then
                     let entryOf (rowId, row) = { Values = indexValues columns group row; RowId = rowId }
                     removed |> Option.iter (entryOf >> entries.Remove >> ignore)
@@ -13052,17 +13063,19 @@ let private insertCore
                     Ok { state with IgnoredErrorsRev = error :: state.IgnoredErrorsRev }
                 | Error e -> Error e))
 
-    rowsIn
-    |> List.indexed
-    |> List.fold
-        (fun state (rowNumber, rowValues) ->
-            Diagnostics.withRowNumber (rowNumber + 1) (fun () -> step rowNumber state rowValues))
-        (Ok
-            { AcceptedRev = []
-              IgnoredErrorsRev = []
-              NextAutoId = firstReserved
-              FirstGeneratedId = None
-              LastExplicitId = None })
+    Diagnostics.withRowNumbers (fun announceRow ->
+        rowsIn
+        |> List.indexed
+        |> List.fold
+            (fun state (rowNumber, rowValues) ->
+                announceRow (rowNumber + 1)
+                step rowNumber state rowValues)
+            (Ok
+                { AcceptedRev = []
+                  IgnoredErrorsRev = []
+                  NextAutoId = firstReserved
+                  FirstGeneratedId = None
+                  LastExplicitId = None }))
     |> Result.map (fun state ->
         let accepted = List.rev state.AcceptedRev
         let firstAssigned = Option.orElse state.LastExplicitId state.FirstGeneratedId

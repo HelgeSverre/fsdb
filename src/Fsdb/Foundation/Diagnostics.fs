@@ -32,7 +32,7 @@ type private Collector =
 let private active = AsyncLocal<Collector option>()
 let private deferred = AsyncLocal<Collector option>()
 let private retainedLimit = AsyncLocal<int option>()
-let private rowNumber = AsyncLocal<int option>()
+let private rowNumber = AsyncLocal<int ref>()
 let private divisionByZeroPolicy = AsyncLocal<DivisionByZeroPolicy>()
 let private strictNumericConversion = AsyncLocal<bool>()
 let private suppressed = AsyncLocal<bool>()
@@ -162,10 +162,17 @@ let divisionByZero () : Result<unit, int * string> =
 let withDivisionByZeroPolicy (policy: DivisionByZeroPolicy) (body: unit -> 'a) : 'a =
     DynamicScope.withValue divisionByZeroPolicy policy body
 
-let currentRowNumber () = rowNumber.Value |> Option.defaultValue 1
+let currentRowNumber () =
+    if isNull (box rowNumber.Value) then 1 else rowNumber.Value.Value
 
 let withRowNumber (row: int) (body: unit -> 'a) : 'a =
-    DynamicScope.withValue rowNumber (Some row) body
+    DynamicScope.withValue rowNumber (ref row) body
+
+/// Runs a loop that announces each row it reaches. One scope serves every
+/// row, where nesting `withRowNumber` in the loop would open one per row.
+let withRowNumbers (body: (int -> unit) -> 'a) : 'a =
+    let current = ref 1
+    DynamicScope.withValue rowNumber current (fun () -> body (fun row -> current.Value <- row))
 
 type CapturedConditions =
     { BeforeError: Condition list

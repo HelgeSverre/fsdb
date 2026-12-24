@@ -37375,7 +37375,7 @@ let rec private executeAsWithViewSources
         (candidate: Value[])
         =
         let result = Array.copy candidate
-        let context = contextFactory runStore registry db (columnIndexOf columns) (singleQualifier table columns) None
+        let context = lazy (contextFactory runStore registry db (columnIndexOf columns) (singleQualifier table columns) None)
 
         omitted
         |> Set.toList
@@ -37385,7 +37385,7 @@ let rec private executeAsWithViewSources
                 |> Result.bind (fun () ->
                     match columns.[index].Default with
                     | Some(DExpression expression) ->
-                        evalExpr (context result) expression
+                        evalExpr (context.Value result) expression
                         |> Result.mapError ExpressionError
                         |> Result.bind (coerceValue runStore.ExecutionSettings.SqlMode.Strict columns.[index])
                         |> Result.map (fun value -> result.[index] <- value)
@@ -37422,6 +37422,9 @@ let rec private executeAsWithViewSources
                 |> Result.map ignore
                 |> Result.mapError ExpressionError
 
+        let defaults =
+            lazy (columns |> List.map (evalDefaultWithMode (temporalCoercionMode runStore)) |> Array.ofList)
+
         let evaluateRow (indices: int list) (row: Expr list) =
             row
             |> traverse (fun expression ->
@@ -37430,7 +37433,7 @@ let rec private executeAsWithViewSources
                 else
                     evalExpr context expression |> Result.map Some |> Result.mapError ExpressionError)
             |> Result.bind (fun values ->
-                let candidate = columns |> List.map (evalDefaultWithMode (temporalCoercionMode runStore)) |> Array.ofList
+                let candidate = Array.copy defaults.Value
 
                 List.zip indices values
                 |> List.iter (function

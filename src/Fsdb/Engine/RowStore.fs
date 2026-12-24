@@ -12,64 +12,70 @@ module RowId =
     let internal create value = RowId value
     let internal value (RowId value) = value
 
-type private RowSlot<'T> = RowId * 'T
+/// Which row identity each slot holds. Identities are assigned in slot order,
+/// so only rows relocated by a compaction or a restore are listed. The slots
+/// behind them hold consecutive identities.
+[<Sealed>]
+type internal RowLayout(relocated: int array, firstAppended: int) =
+    static let initial = RowLayout(Array.empty, 0)
 
-[<RequireQualifiedAccess>]
-module private RowLookup =
-    let tryFind rowId (positions: Map<RowId, int>) slotCount slotAt =
-        let naturalPosition = RowId.value rowId
+    static member Initial = initial
 
-        let direct =
-            if naturalPosition >= 0 && naturalPosition < slotCount then
-                match slotAt naturalPosition with
-                | Some(storedId, item) when storedId = rowId -> Some item
-                | _ -> None
-            else
-                None
+    member _.IdAt(slot: int) =
+        RowId.create (
+            if slot < relocated.Length then relocated.[slot]
+            else firstAppended + slot - relocated.Length
+        )
 
-        direct
-        |> Option.orElseWith (fun () ->
-            positions
-            |> Map.tryFind rowId
-            |> Option.bind (slotAt >> Option.map snd))
+    /// The slot of an identity among `slotCount` slots, or a negative number.
+    member _.SlotOf(rowId: RowId, slotCount: int) =
+        let id = RowId.value rowId
+        let slot =
+            if id >= firstAppended then relocated.Length + (id - firstAppended)
+            else Array.BinarySearch(relocated, id)
+        if slot < slotCount then slot else -1
+
+module private RowSlots =
+    let tryFind (layout: RowLayout) slotCount (slotAt: int -> 'T voption) rowId =
+        match layout.SlotOf(rowId, slotCount) with
+        | slot when slot < 0 -> None
+        | slot -> slotAt slot |> ValueOption.toOption
+
+    let missing rowId : exn =
+        KeyNotFoundException(sprintf "Unknown row id %d." (RowId.value rowId))
 
 /// Builds one immutable row-store root without publishing partial changes.
 [<Sealed>]
-type RowStoreBuilder<'T> internal (
-    liveCount: int,
-    nextRowId: int,
-    positions: Map<RowId, int>,
-    slots: PagedVector<RowSlot<'T> option>,
-    layoutIdentity: obj
-) =
+type RowStoreBuilder<'T> internal (liveCount: int, slots: PagedVector<'T voption>, layout: RowLayout) =
     let mutable count = liveCount
-    let mutable nextId = nextRowId
-    let mutable positions = positions
     let slots = slots.ToBuilder()
+
+    let liveSlot rowId =
+        match layout.SlotOf(rowId, slots.Count) with
+        | slot when slot >= 0 && slots.[slot].IsSome -> slot
+        | _ -> -1
 
     member _.Count = count
 
-    member _.TryFind(rowId: RowId) = RowLookup.tryFind rowId positions slots.Count (fun index -> slots.[index])
+    member _.TryFind(rowId: RowId) = RowSlots.tryFind layout slots.Count (fun slot -> slots.[slot]) rowId
 
     member this.Item
         with get (rowId: RowId) : 'T =
             match this.TryFind rowId with
             | Some item -> item
-            | None -> raise (KeyNotFoundException(sprintf "Unknown row id %d." (RowId.value rowId)))
+            | None -> raise (RowSlots.missing rowId)
         and set (rowId: RowId) (item: 'T) =
-            match Map.tryFind rowId positions with
-            | Some index -> slots.[index] <- Some(rowId, item)
-            | None -> raise (KeyNotFoundException(sprintf "Unknown row id %d." (RowId.value rowId)))
+            match liveSlot rowId with
+            | slot when slot >= 0 -> slots.[slot] <- ValueSome item
+            | _ -> raise (RowSlots.missing rowId)
 
     member _.Add(item: 'T) =
-        if nextId = Int32.MaxValue then
+        let rowId = layout.IdAt slots.Count
+
+        if RowId.value rowId = Int32.MaxValue then
             raise (InvalidOperationException "The row identity space is exhausted.")
 
-        let rowId = RowId.create nextId
-        let index = slots.Count
-        slots.Add(Some(rowId, item))
-        positions <- Map.add rowId index positions
-        nextId <- nextId + 1
+        slots.Add(ValueSome item)
         count <- count + 1
         rowId
 
@@ -77,50 +83,44 @@ type RowStoreBuilder<'T> internal (
         items |> Seq.map this.Add |> List.ofSeq
 
     member _.Remove(rowId: RowId) =
-        match Map.tryFind rowId positions with
-        | None -> false
-        | Some index ->
-            slots.[index] <- None
-            positions <- Map.remove rowId positions
+        match liveSlot rowId with
+        | slot when slot >= 0 ->
+            slots.[slot] <- ValueNone
             count <- count - 1
             true
+        | _ -> false
 
-    member internal _.Drain() = count, nextId, positions, slots.DrainToImmutable(), layoutIdentity
+    member internal _.Drain() = count, slots.DrainToImmutable(), layout
 
 /// An insertion-ordered immutable row heap with stable, non-reused identities.
 [<Sealed>]
-type RowStore<'T> internal (
-    liveCount: int,
-    nextRowId: int,
-    positions: Map<RowId, int>,
-    slots: PagedVector<RowSlot<'T> option>,
-    layoutIdentity: obj
-) =
-    static let empty = RowStore<'T>(0, 0, Map.empty, PagedVector.empty, obj ())
+type RowStore<'T> internal (liveCount: int, slots: PagedVector<'T voption>, layout: RowLayout) =
+    static let empty = RowStore<'T>(0, PagedVector.empty, RowLayout.Initial)
 
     member _.Count = liveCount
     member _.Length = liveCount
     member _.IsEmpty = liveCount = 0
     member _.TombstoneCount = slots.Count - liveCount
-    member internal _.NextRowId = nextRowId
+    member internal _.NextRowId = RowId.value (layout.IdAt slots.Count)
 
-    member private _.DrainBuilder(builder: RowStoreBuilder<'T>) =
-        let count, nextRowId, positions, slots, layoutIdentity = builder.Drain()
-        RowStore<'T>(count, nextRowId, positions, slots, layoutIdentity)
+    member private _.DrainBuilder(builder: RowStoreBuilder<'T>) = RowStore<'T>(builder.Drain())
 
-    member _.TryFind(rowId: RowId) = RowLookup.tryFind rowId positions slots.Count (fun index -> slots.[index])
+    member _.TryFind(rowId: RowId) = RowSlots.tryFind layout slots.Count (fun slot -> slots.[slot]) rowId
 
-    member internal _.ScanPosition(rowId: RowId) = Map.find rowId positions
+    member internal this.ScanPosition(rowId: RowId) =
+        match layout.SlotOf(rowId, slots.Count) with
+        | slot when slot >= 0 && slots.[slot].IsSome -> slot
+        | _ -> raise (RowSlots.missing rowId)
 
-    /// Read a bounded prefix of live row identities without traversing tombstones.
-    member this.FirstValues(count: int) =
-        positions.Keys |> Seq.truncate count |> Seq.choose this.TryFind
+    /// Read a bounded prefix of live rows. Compaction bounds the tombstones among them.
+    member _.FirstValues(count: int) =
+        slots |> Seq.choose ValueOption.toOption |> Seq.truncate count
 
     member this.Item
         with get (rowId: RowId) : 'T =
             match this.TryFind rowId with
             | Some item -> item
-            | None -> raise (KeyNotFoundException(sprintf "Unknown row id %d." (RowId.value rowId)))
+            | None -> raise (RowSlots.missing rowId)
 
     member this.Add(item: 'T) =
         let _, rows = this.Append item
@@ -150,25 +150,14 @@ type RowStore<'T> internal (
         builder.Remove rowId |> ignore
         this.DrainBuilder builder
 
-    member _.ToBuilder() : RowStoreBuilder<'T> =
-        RowStoreBuilder<'T>(liveCount, nextRowId, positions, slots, layoutIdentity)
+    member _.ToBuilder() : RowStoreBuilder<'T> = RowStoreBuilder<'T>(liveCount, slots, layout)
 
     member private _.Slots = slots
-    member private _.Positions = positions
-    member private _.LayoutIdentity = layoutIdentity
+    member private _.Layout = layout
 
     member internal this.Compact() =
-        if this.TombstoneCount = 0 then
-            this
-        else
-            let denseSlots = PagedVectorBuilder<RowSlot<'T> option>(0, Map.empty)
-            let mutable densePositions = Map.empty
-
-            for rowId, item in this.Indexed do
-                densePositions <- Map.add rowId denseSlots.Count densePositions
-                denseSlots.Add(Some(rowId, item))
-
-            RowStore<'T>(liveCount, nextRowId, densePositions, denseSlots.DrainToImmutable(), obj ())
+        if this.TombstoneCount = 0 then this
+        else RowStore<'T>.Restore(this.NextRowId, this.Indexed)
 
     member internal this.CompactIfNeeded() =
         let tombstones = this.TombstoneCount
@@ -179,56 +168,37 @@ type RowStore<'T> internal (
             this
 
     member internal this.ChangesFrom(baseline: RowStore<'T>) =
-        let changed rowId before after =
-            if EqualityComparer<'T option>.Default.Equals(before, after) then
-                None
-            else
-                Some(rowId, before, after)
+        let changed rowId (before: 'T voption) (after: 'T voption) =
+            if EqualityComparer<'T voption>.Default.Equals(before, after) then None
+            else Some(rowId, ValueOption.toOption before, ValueOption.toOption after)
 
-        if obj.ReferenceEquals(layoutIdentity, baseline.LayoutIdentity) then
-            seq {
-                for index in slots.ChangedIndices baseline.Slots do
-                    let before =
-                        if index < baseline.Slots.Count then
-                            baseline.Slots.[index]
-                        else
-                            None
+        if obj.ReferenceEquals(layout, baseline.Layout) then
+            let slotOf (store: PagedVector<'T voption>) slot =
+                if slot < store.Count then store.[slot] else ValueNone
 
-                    let after = if index < slots.Count then slots.[index] else None
-
-                    match before, after with
-                    | Some(beforeId, beforeItem), Some(afterId, afterItem) when beforeId = afterId ->
-                        match changed beforeId (Some beforeItem) (Some afterItem) with
-                        | Some change -> yield change
-                        | None -> ()
-                    | Some(beforeId, beforeItem), Some(afterId, afterItem) ->
-                        yield beforeId, Some beforeItem, None
-                        yield afterId, None, Some afterItem
-                    | Some(rowId, item), None -> yield rowId, Some item, None
-                    | None, Some(rowId, item) -> yield rowId, None, Some item
-                    | None, None -> ()
-            }
+            slots.ChangedIndices baseline.Slots
+            |> Seq.choose (fun slot -> changed (layout.IdAt slot) (slotOf baseline.Slots slot) (slotOf slots slot))
         else
-            seq {
-                let rowIds =
-                    Seq.append positions.Keys baseline.Positions.Keys
-                    |> Set.ofSeq
+            Seq.append this.Indexed baseline.Indexed
+            |> Seq.map (fst >> RowId.value)
+            |> Set.ofSeq
+            |> Seq.map RowId.create
+            |> Seq.choose (fun rowId ->
+                changed rowId (ValueOption.ofOption (baseline.TryFind rowId)) (ValueOption.ofOption (this.TryFind rowId)))
 
-                for rowId in rowIds do
-                    match changed rowId (baseline.TryFind rowId) (this.TryFind rowId) with
-                    | Some change -> yield change
-                    | None -> ()
-            }
-
-    member this.Indexed =
+    member _.Indexed =
         seq {
-            for slot in slots do
-                match slot with
-                | Some(rowId, item) -> yield rowId, item
-                | None -> ()
+            let mutable slot = 0
+
+            for item in slots do
+                match item with
+                | ValueSome item -> yield layout.IdAt slot, item
+                | ValueNone -> ()
+
+                slot <- slot + 1
         }
 
-    member private this.Items = this.Indexed |> Seq.map snd
+    member private _.Items = slots |> Seq.choose ValueOption.toOption
 
     interface IEnumerable<'T> with
         member this.GetEnumerator() = this.Items.GetEnumerator()
@@ -238,19 +208,15 @@ type RowStore<'T> internal (
 
     static member Empty = empty
 
-    static member OfSeq(items: seq<'T>) =
-        let builder = RowStoreBuilder<'T>(0, 0, Map.empty, PagedVector.empty, obj ())
-        builder.AddRange items |> ignore
-        let count, nextRowId, positions, slots, layoutIdentity = builder.Drain()
-        RowStore<'T>(count, nextRowId, positions, slots, layoutIdentity)
+    static member OfSeq(items: seq<'T>) = RowStore<'T>.Empty.AddRange items
 
+    /// Packs live rows whose identities ascend and precede `nextRowId`.
     static member internal Restore(nextRowId: int, items: seq<RowId * 'T>) =
         if nextRowId < 0 then
             invalidArg (nameof nextRowId) "The next row identity cannot be negative."
 
-        let slots = PagedVectorBuilder<RowSlot<'T> option>(0, Map.empty)
-        let mutable positions = Map.empty
-        let mutable count = 0
+        let slots = PagedVectorBuilder<'T voption>(0, Map.empty)
+        let relocated = ResizeArray<int>()
 
         for rowId, item in items do
             let value = RowId.value rowId
@@ -258,19 +224,21 @@ type RowStore<'T> internal (
             if value < 0 || value >= nextRowId then
                 invalidArg (nameof items) "A restored row identity must precede the next identity."
 
-            if Map.containsKey rowId positions then
-                invalidArg (nameof items) "Restored row identities must be unique."
+            if relocated.Count > 0 && relocated.[relocated.Count - 1] >= value then
+                invalidArg (nameof items) "Restored row identities must be unique and ascending."
 
-            positions <- Map.add rowId slots.Count positions
-            slots.Add(Some(rowId, item))
-            count <- count + 1
+            relocated.Add value
+            slots.Add(ValueSome item)
 
-        RowStore<'T>(count, nextRowId, positions, slots.DrainToImmutable(), obj ())
+        // A store without gaps needs no list of identities.
+        let layout =
+            if relocated.Count = nextRowId then RowLayout.Initial
+            else RowLayout(relocated.ToArray(), nextRowId)
+
+        RowStore<'T>(slots.Count, slots.DrainToImmutable(), layout)
 
 type RowStoreBuilder<'T> with
-    member this.DrainToImmutable() =
-        let count, nextRowId, positions, slots, layoutIdentity = this.Drain()
-        RowStore<'T>(count, nextRowId, positions, slots, layoutIdentity)
+    member this.DrainToImmutable() = RowStore<'T>(this.Drain())
 
 [<RequireQualifiedAccess>]
 module RowStore =
