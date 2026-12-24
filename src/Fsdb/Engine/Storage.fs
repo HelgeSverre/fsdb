@@ -253,7 +253,8 @@ type OrderedIndex private (collationNames, directions, entries: SortedIndex<Seco
     member _.IsEmpty = entries.IsEmpty
     member _.Item with get position = entries.[position]
     member _.Range(first, afterLast) = entries.Range(first, afterLast)
-    member _.With(entries) = OrderedIndex(collationNames, directions, entries)
+    member this.With(changed: SortedIndex<SecondaryOrderEntry>) =
+        if obj.ReferenceEquals(changed, entries) then this else OrderedIndex(collationNames, directions, changed)
 
     static member internal Create(collationNames, directions, entries: SecondaryOrderEntry seq) =
         let comparer = OrderedEntryComparer(collationNames, directions)
@@ -333,12 +334,12 @@ type Table =
       CreateTime: DateTime
       Statistics: TableStatistics option
       /// Primary and unique keys resolve to stable row identities. Persistent
-      /// maps preserve catalog snapshots; keys containing NULL are absent,
+      /// indexes preserve catalog snapshots; keys containing NULL are absent,
       /// matching MySQL uniqueness semantics.
-      UniqueIndex: Map<string, Map<string, RowId>>
+      UniqueIndex: Map<string, UniqueKeys>
       /// Non-unique B-tree keys map equality keys to stable row
-      /// identities. Buckets avoid per-row tree-position lookup for equality.
-      SecondaryIndex: Map<string, Map<string, Set<RowId>>>
+      /// identities.
+      SecondaryIndex: Map<string, KeyBuckets>
       /// Lexicographic B-tree entries support bounded ordered seeks across
       /// primary, unique, and non-unique keys.
       SecondaryOrder: SecondaryOrder
@@ -3608,7 +3609,7 @@ let private insertionLockTargets
                 let existing (groupName, key, _) =
                     table.UniqueIndex
                     |> Map.tryFind groupName
-                    |> Option.bind (Map.tryFind key)
+                    |> Option.bind (UniqueKeys.tryFind key)
 
                 let groups = uniqueKeyGroups table
                 let orderGroups =
@@ -3728,7 +3729,7 @@ let private constraintLookup columns indices rows =
 /// positions may have shifted — and `Persistence`'s replay/snapshot-load,
 /// which write `Rows` directly, bypassing every checked path below that
 /// otherwise maintains the index incrementally).
-let private rebuildUniqueIndexWith collect (table: Table) : Map<string, Map<string, RowId>> =
+let private rebuildUniqueIndexWith collect (table: Table) : Map<string, UniqueKeys> =
     uniqueKeyGroups table
     |> List.map (fun group ->
         let inner =
@@ -3739,19 +3740,15 @@ let private rebuildUniqueIndexWith collect (table: Table) : Map<string, Map<stri
         group.Name, inner)
     |> Map.ofList
 
-let private rebuildUniqueIndex table = rebuildUniqueIndexWith Map.ofSeq table
+let private rebuildUniqueIndex table = rebuildUniqueIndexWith UniqueKeys.OfSeq table
 
-let private rebuildSecondaryIndex (table: Table) : Map<string, Map<string, Set<RowId>>> =
+let private rebuildSecondaryIndex (table: Table) : Map<string, KeyBuckets> =
     secondaryKeyGroups table
     |> List.map (fun group ->
-        let buckets = Dictionary<string, Set<RowId>>(StringComparer.Ordinal)
-
-        for rowId, row in table.RowsArray.Indexed do
-            let key = encodeIndexKey table.Columns group row
-            let known, rows = buckets.TryGetValue key
-            buckets.[key] <- if known then Set.add rowId rows else Set.singleton rowId
-
-        group.Name, buckets |> Seq.map (|KeyValue|) |> Map.ofSeq)
+        group.Name,
+        table.RowsArray.Indexed
+        |> Seq.map (fun (rowId, row) -> encodeIndexKey table.Columns group row, rowId)
+        |> KeyBuckets.OfSeq)
     |> Map.ofList
 
 let private rebuildSecondaryOrder (table: Table) : SecondaryOrder =
@@ -3915,10 +3912,6 @@ let private sameTableSchema (left: Table) (right: Table) =
     && left.Partitioning = right.Partitioning
     && left.CreateTime = right.CreateTime
 
-let private updateNamedGroup name update groups =
-    let group = groups |> Map.find name |> update
-    Map.add name group groups
-
 let private rowKeyUnchanged (group: IndexKeyGroup) removed added keyOf =
     // Rewritten rows keep the stored value of every column they do not assign.
     let sharesKeyValues (before: Value[]) (after: Value[]) =
@@ -3932,126 +3925,85 @@ let private rowKeyUnchanged (group: IndexKeyGroup) removed added keyOf =
             || withoutIndexExpressionDiagnostics (fun () -> keyOf before) = keyOf after)
     | _ -> false
 
-let private reindexUniqueRow columns (uniqueGroups: IndexKeyGroup list) removed added uniqueIndex =
-    let updateUniqueGroup (keyGroup: IndexKeyGroup) group =
-        if rowKeyUnchanged keyGroup removed added (encodeUniqueKey columns keyGroup) then
-            group
-        else
-            let group =
+/// The owner of a unique key in a published table.
+let private storedKeyOwner (table: Table) (group: IndexKeyGroup) key =
+    table.UniqueIndex |> Map.tryFind group.Name |> Option.bind (UniqueKeys.tryFind key)
+
+/// Changes the unique keys of `table` for the rows of one statement.
+type private UniqueKeyWriter(table: Table, groups: IndexKeyGroup list) =
+    let columns = table.Columns
+    let writers = groups |> List.map (fun group -> group, table.UniqueIndex.[group.Name].ToBuilder())
+
+    member _.FindOwner (group: IndexKeyGroup) key =
+        writers |> List.find (fun (candidate, _) -> candidate.Name = group.Name) |> snd |> _.TryFind(key)
+
+    member _.Replace(removed, added) =
+        for group, keys in writers do
+            if not (rowKeyUnchanged group removed added (encodeUniqueKey columns group)) then
                 removed
-                |> Option.fold
-                    (fun entries (rowId, row) ->
-                        // A row changed earlier in the same event can already hold this key.
-                        withoutIndexExpressionDiagnostics (fun () -> encodeUniqueKey columns keyGroup row)
-                        |> Option.filter (fun key -> Map.tryFind key entries = Some rowId)
-                        |> Option.fold (fun current key -> Map.remove key current) entries)
-                    group
+                |> Option.iter (fun (rowId, row) ->
+                    // A row changed earlier in the same event can already hold this key.
+                    withoutIndexExpressionDiagnostics (fun () -> encodeUniqueKey columns group row)
+                    |> Option.filter (fun key -> keys.TryFind key = Some rowId)
+                    |> Option.iter keys.Remove)
 
-            added
-            |> Option.fold
-                (fun entries (rowId, row) ->
-                    encodeUniqueKey columns keyGroup row
-                    |> Option.fold (fun current key -> Map.add key rowId current) entries)
-                group
+                added
+                |> Option.iter (fun (rowId, row) ->
+                    encodeUniqueKey columns group row |> Option.iter (fun key -> keys.Set(key, rowId)))
 
-    uniqueGroups
-    |> List.fold (fun indexes keyGroup -> updateNamedGroup keyGroup.Name (updateUniqueGroup keyGroup) indexes) uniqueIndex
+    member _.Publish() =
+        writers |> List.fold (fun indexes (group, keys) -> Map.add group.Name (keys.ToImmutable()) indexes) table.UniqueIndex
 
-let private reindexRow
-    (columns: ColumnDef list)
-    (uniqueGroups: IndexKeyGroup list)
-    (secondaryGroups: IndexKeyGroup list)
-    (removed: (RowId * Value[]) option)
-    (added: (RowId * Value[]) option)
-    (uniqueIndex: Map<string, Map<string, RowId>>)
-    (secondaryIndex: Map<string, Map<string, Set<RowId>>>)
-    (secondaryOrder: SecondaryOrder)
-    : Map<string, Map<string, RowId>> * Map<string, Map<string, Set<RowId>>> * SecondaryOrder =
-    let uniqueIndex = reindexUniqueRow columns uniqueGroups removed added uniqueIndex
+/// Changes every row index of `table` for the rows of one statement. Each
+/// index node is copied once however many rows touch it, and nothing is
+/// visible to other readers before `Publish`.
+type private RowIndexWriter(table: Table, uniqueGroups: IndexKeyGroup list, secondaryGroups: IndexKeyGroup list) =
+    let columns = table.Columns
+    let unique = UniqueKeyWriter(table, uniqueGroups)
+    let secondary = secondaryGroups |> List.map (fun group -> group, table.SecondaryIndex.[group.Name].ToBuilder())
 
-    let removeSecondaryRow (keyGroup: IndexKeyGroup) buckets (rowId, row) =
-        let key = withoutIndexExpressionDiagnostics (fun () -> encodeIndexKey columns keyGroup row)
+    let ordered =
+        uniqueGroups @ secondaryGroups
+        |> maintainedOrderGroups columns
+        |> List.filter usesSecondaryOrder
+        |> List.map (fun group -> group, table.SecondaryOrder.[group.Name].Entries.ToBuilder())
 
-        match Map.tryFind key buckets with
-        | None -> buckets
-        | Some rows ->
-            match Set.remove rowId rows with
-            | remaining when remaining.IsEmpty -> Map.remove key buckets
-            | remaining -> Map.add key remaining buckets
+    new(table) = RowIndexWriter(table, uniqueKeyGroups table, secondaryKeyGroups table)
 
-    let addSecondaryRow (keyGroup: IndexKeyGroup) buckets (rowId, row) =
-        let key = encodeIndexKey columns keyGroup row
-        let rows = buckets |> Map.tryFind key |> Option.defaultValue Set.empty
-        Map.add key (Set.add rowId rows) buckets
+    /// The row that holds a unique key after the changes made so far.
+    member _.FindOwner group key = unique.FindOwner group key
 
-    let updateSecondaryGroup (keyGroup: IndexKeyGroup) buckets =
-        if rowKeyUnchanged keyGroup removed added (encodeIndexKey columns keyGroup) then
-            buckets
-        else
-            let buckets = removed |> Option.fold (removeSecondaryRow keyGroup) buckets
-            added |> Option.fold (addSecondaryRow keyGroup) buckets
+    /// Replaces one row's entries. An insert has no `removed` row and a delete
+    /// no `added` one.
+    member _.Replace(removed: (RowId * Value[]) option, added: (RowId * Value[]) option) =
+        unique.Replace(removed, added)
 
-    let secondaryIndex =
-        secondaryGroups
-        |> List.fold (fun indexes keyGroup -> updateNamedGroup keyGroup.Name (updateSecondaryGroup keyGroup) indexes) secondaryIndex
+        for group, buckets in secondary do
+            if not (rowKeyUnchanged group removed added (encodeIndexKey columns group)) then
+                removed
+                |> Option.iter (fun (rowId, row) ->
+                    buckets.Remove(withoutIndexExpressionDiagnostics (fun () -> encodeIndexKey columns group row), rowId))
+                added |> Option.iter (fun (rowId, row) -> buckets.Add(encodeIndexKey columns group row, rowId))
 
-    let updateOrderedGroup (keyGroup: IndexKeyGroup) (ordered: OrderedIndex) =
-        if rowKeyUnchanged keyGroup removed added (indexValues columns keyGroup) then
-            ordered
-        else
-            let entryOf (rowId, row) = { Values = indexValues columns keyGroup row; RowId = rowId }
-            let entries = ordered.Entries.ToBuilder()
-            removed |> Option.iter (entryOf >> entries.Remove >> ignore)
-            added |> Option.iter (entryOf >> entries.Add >> ignore)
-            ordered.With(entries.ToImmutable())
-
-    let secondaryOrder =
         withoutIndexExpressionDiagnostics (fun () ->
-            uniqueGroups @ secondaryGroups
-            |> maintainedOrderGroups columns
-            |> List.filter usesSecondaryOrder
-            |> List.fold (fun indexes keyGroup -> updateNamedGroup keyGroup.Name (updateOrderedGroup keyGroup) indexes) secondaryOrder)
+            for group, entries in ordered do
+                if not (rowKeyUnchanged group removed added (indexValues columns group)) then
+                    let entryOf (rowId, row) = { Values = indexValues columns group row; RowId = rowId }
+                    removed |> Option.iter (entryOf >> entries.Remove >> ignore)
+                    added |> Option.iter (entryOf >> entries.Add >> ignore))
 
-    uniqueIndex, secondaryIndex, secondaryOrder
-
-/// Adds the rows of one statement to the secondary indexes together. Buckets
-/// are rewritten once per key and ordered nodes are copied once per batch.
-let private indexAddedRows
-    (columns: ColumnDef list)
-    (uniqueGroups: IndexKeyGroup list)
-    (secondaryGroups: IndexKeyGroup list)
-    (added: (RowId * Value[]) list)
-    (secondaryIndex: Map<string, Map<string, Set<RowId>>>)
-    (secondaryOrder: SecondaryOrder)
-    : Map<string, Map<string, Set<RowId>>> * SecondaryOrder =
-    let addToBuckets (group: IndexKeyGroup) buckets =
-        let changed = Dictionary<string, Set<RowId>>(StringComparer.Ordinal)
-
-        for rowId, row in added do
-            let key = encodeIndexKey columns group row
-            let rows =
-                match changed.TryGetValue key with
-                | true, rows -> rows
-                | _ -> Map.tryFind key buckets |> Option.defaultValue Set.empty
-            changed.[key] <- Set.add rowId rows
-
-        changed |> Seq.fold (fun buckets (KeyValue(key, rows)) -> Map.add key rows buckets) buckets
-
-    let addToOrder (group: IndexKeyGroup) (ordered: OrderedIndex) =
-        let entries = ordered.Entries.ToBuilder()
-
-        for rowId, row in added do
-            entries.Add { Values = indexValues columns group row; RowId = rowId } |> ignore
-
-        ordered.With(entries.ToImmutable())
-
-    let update change indexes (group: IndexKeyGroup) = updateNamedGroup group.Name (change group) indexes
-
-    secondaryGroups |> List.fold (update addToBuckets) secondaryIndex,
-    uniqueGroups @ secondaryGroups
-    |> maintainedOrderGroups columns
-    |> List.filter usesSecondaryOrder
-    |> List.fold (update addToOrder) secondaryOrder
+    /// `updated` with the changed indexes. Untouched indexes stay the same objects.
+    member _.Publish(updated: Table) =
+        { updated with
+            UniqueIndex = unique.Publish()
+            SecondaryIndex =
+                secondary
+                |> List.fold (fun indexes (group, buckets) -> Map.add group.Name (buckets.ToImmutable()) indexes) table.SecondaryIndex
+            SecondaryOrder =
+                ordered
+                |> List.fold
+                    (fun indexes (group, entries) -> indexes |> Map.change group.Name (Option.map _.With(entries.ToImmutable())))
+                    table.SecondaryOrder }
 
 let private publishRowsWithDocumentRules rulesFor (before: Table) (after: Table) : Table =
     let compactedRows = after.RowsArray.CompactIfNeeded()
@@ -4142,26 +4094,15 @@ let private mergeRowChanges dbName (baseTable: Table) (batchTable: Table) (liveT
     let conflict () = raise (LockWaitTimeout dbName)
     let rows = liveTable.RowsArray.ToBuilder()
     let uniqueGroups = uniqueKeyGroups liveTable
-    let secondaryGroups = secondaryKeyGroups liveTable
-    let mutable uniqueIndex = liveTable.UniqueIndex
-    let mutable secondaryIndex = liveTable.SecondaryIndex
-    let mutable secondaryOrder = liveTable.SecondaryOrder
+    let indexes = RowIndexWriter liveTable
     let mutable sourceRowIds = Map.empty
 
     let collides rowId row =
         uniqueGroups
         |> List.exists (fun group ->
             match encodeUniqueKey liveTable.Columns group row with
-            | Some key -> Map.tryFind key uniqueIndex.[group.Name] |> Option.exists ((<>) rowId)
+            | Some key -> indexes.FindOwner group key |> Option.exists ((<>) rowId)
             | None -> false)
-
-    let publish removed added =
-        let updatedUnique, updatedSecondary, updatedOrder =
-            reindexRow liveTable.Columns uniqueGroups secondaryGroups removed added uniqueIndex secondaryIndex secondaryOrder
-
-        uniqueIndex <- updatedUnique
-        secondaryIndex <- updatedSecondary
-        secondaryOrder <- updatedOrder
 
     let existingRow rowId before =
         if liveTable.RowsArray.TryFind rowId = Some before then Some(rowId, before)
@@ -4179,7 +4120,7 @@ let private mergeRowChanges dbName (baseTable: Table) (batchTable: Table) (liveT
         let rowId, before, after = changes.[iteration]
         match before with
         | Some row when releasesUniqueKey row after ->
-            publish (existingRow rowId row) None
+            indexes.Replace(existingRow rowId row, None)
             released.[iteration] <- true
         | _ -> ()
 
@@ -4194,25 +4135,23 @@ let private mergeRowChanges dbName (baseTable: Table) (batchTable: Table) (liveT
         | Some _, Some row ->
             if collides rowId row then conflict ()
             rows.[rowId] <- row
-            publish removed (Some(rowId, row))
+            indexes.Replace(removed, Some(rowId, row))
         | Some _, None ->
             rows.Remove rowId |> ignore
-            if removed.IsSome then publish removed None
+            if removed.IsSome then indexes.Replace(removed, None)
         | None, Some row ->
             let addedId = rows.Add row
             if collides addedId row then conflict ()
             if addedId <> rowId && not batchTable.FullTextIndexes.IsEmpty then
                 sourceRowIds <- Map.add addedId rowId sourceRowIds
-            publish None (Some(addedId, row))
+            indexes.Replace(None, Some(addedId, row))
         | None, None -> ()
 
     publishRowsWithDocumentRules (documentRulesFrom batchTable sourceRowIds) liveTable
-        { liveTable with
-            RowsArray = rows.DrainToImmutable()
-            NextAutoId = max liveTable.NextAutoId batchTable.NextAutoId
-            UniqueIndex = uniqueIndex
-            SecondaryIndex = secondaryIndex
-            SecondaryOrder = secondaryOrder }
+        (indexes.Publish
+            { liveTable with
+                RowsArray = rows.DrainToImmutable()
+                NextAutoId = max liveTable.NextAutoId batchTable.NextAutoId })
     |> mergeFullTextDocuments sourceRowIds baseTable batchTable liveTable
 
 let private mergeRows dbName (baseTable: Table) (batchTable: Table) liveTable =
@@ -4224,7 +4163,7 @@ let private overlayConsistentRows (pinned: Table) (baseline: Table) (working: Ta
         match primary with
         | Some key ->
             encodeUniqueKey pinned.Columns key row
-            |> Option.bind (fun encoded -> Map.find key.Name pinned.UniqueIndex |> Map.tryFind encoded)
+            |> Option.bind (fun encoded -> storedKeyOwner pinned key encoded)
         | None -> pinned.RowsArray.TryFind rowId |> Option.map (fun _ -> rowId)
 
     let changes = working.RowsArray.ChangesFrom baseline.RowsArray |> Seq.toArray
@@ -4264,9 +4203,10 @@ let private overlayConsistentRows (pinned: Table) (baseline: Table) (working: Ta
                 else previous
 
         let collectUnique entries =
-            entries |> Seq.fold (fun indexes (key, id) ->
-                let first = Map.tryFind key indexes |> Option.map (fun previous -> chooseFirst previous id) |> Option.defaultValue id
-                Map.add key first indexes) Map.empty
+            let keys = UniqueKeys.Empty.ToBuilder()
+            for key, id in entries do
+                keys.TryFind key |> Option.fold chooseFirst id |> fun first -> keys.Set(key, first)
+            keys.ToImmutable()
 
         // A pinned secondary key can coexist with a new own row using that
         // key. A unique point probe returns the first clustered record,
@@ -6412,7 +6352,7 @@ let create () : Store =
 /// MySQL FK references a unique/PK constraint of the parent in matching
 /// column order, so this only misses on stale/malformed FK metadata) —
 /// `checkFkParent` falls back to a full scan in that case.
-let private parentUniqueIndex (parent: Table) (refIdxs: int list) : Map<string, RowId> option =
+let private parentUniqueIndex (parent: Table) (refIdxs: int list) : UniqueKeys option =
     uniqueKeyGroups parent
     |> List.tryPick (fun group ->
         if group.Indices = refIdxs && indexesWholeColumns group then
@@ -6423,12 +6363,12 @@ let private parentUniqueIndex (parent: Table) (refIdxs: int list) : Map<string, 
 /// A self-FK extends `Mutable` row by row; `Fixed` reuses a parent index.
 type private ParentKeySource =
     | Mutable of HashSet<string>
-    | Fixed of Map<string, RowId>
+    | Fixed of UniqueKeys
 
 let private parentKeySourceContains (key: string) (source: ParentKeySource) : bool =
     match source with
     | Mutable set -> set.Contains key
-    | Fixed idx -> Map.containsKey key idx
+    | Fixed keys -> UniqueKeys.containsKey key keys
 
 let private parentKeySourceAdd (key: string) (source: ParentKeySource) : unit =
     match source with
@@ -6659,7 +6599,7 @@ let private tryExactWriteLockTargets (store: Store) (table: Table) name (values:
         exactPrimaryValues store table group.Indices values
         |> Option.map (fun exact ->
             let key = encodeEqualityValues table.Columns group.Indices exact
-            let rowId = table.UniqueIndex |> Map.tryFind group.Name |> Option.bind (Map.tryFind key)
+            let rowId = storedKeyOwner table group key
 
             { RowIds = Option.toList rowId
               Keys = [ uniqueKeyLockName group key ] }))
@@ -6700,7 +6640,7 @@ let private rowAtClaimedUniqueKey (table: Table) (key: string) =
     else
         let group = key.Substring(0, separator)
         let value = key.Substring(separator + 1)
-        Map.tryFind group table.UniqueIndex |> Option.bind (Map.tryFind value)
+        Map.tryFind group table.UniqueIndex |> Option.bind (UniqueKeys.tryFind value)
 
 let internal rowsAtClaimedUniqueKeys store database tableName keys =
     match keys with
@@ -6897,7 +6837,7 @@ let private equalityLookupRowIds
             (match probeValues with
              | ProjectedValues -> encodeConstraintKey table.Columns index.ColumnIndices probeRow
              | StoredValues -> encodeUniqueKey table.Columns (equalityKeyGroup index) probeRow)
-            |> Option.bind (fun key -> table.UniqueIndex |> Map.tryFind index.Name |> Option.bind (Map.tryFind key))
+            |> Option.bind (fun key -> table.UniqueIndex |> Map.tryFind index.Name |> Option.bind (UniqueKeys.tryFind key))
             |> Option.map Set.singleton
             |> Option.defaultValue Set.empty
         else
@@ -6908,7 +6848,7 @@ let private equalityLookupRowIds
 
             table.SecondaryIndex
             |> Map.tryFind index.Name
-            |> Option.bind (Map.tryFind key)
+            |> Option.map (fun buckets -> buckets.RowIds key |> Set.ofSeq)
             |> Option.defaultValue Set.empty)
 
 let internal tryRowWithId (table: Table) rowId =
@@ -7152,12 +7092,12 @@ let internal equalityIndexDistinctKeyCount (table: Table) (index: EqualityIndex)
     if index.Unique then
         table.UniqueIndex
         |> Map.tryFind index.Name
-        |> Option.map Map.count
+        |> Option.map _.Count
         |> Option.defaultValue 0
     else
         table.SecondaryIndex
         |> Map.tryFind index.Name
-        |> Option.map Map.count
+        |> Option.map _.DistinctKeys
         |> Option.defaultValue 0
 
 type private OrderedBoundary =
@@ -7546,7 +7486,7 @@ let private acquirePrimaryGap timeout (live: Store) (snapshot: Store) (database:
                 compareGapKeys (List.take length group.Directions) (List.take length candidate) prefix
             let contains (table: Table) (key: string) =
                 table.UniqueIndex |> Map.tryFind "PRIMARY"
-                |> Option.exists (Map.containsKey (key.Substring(primaryLockKeyPrefix.Length)))
+                |> Option.exists (UniqueKeys.containsKey (key.Substring(primaryLockKeyPrefix.Length)))
             let current () =
                 tableAt live database tableKey |> Option.filter (fun table -> table.SchemaRevision = observed.SchemaRevision)
             let cache = keyLockCache live (lockNamespaceKey database tableKey)
@@ -8433,7 +8373,7 @@ let internal tryNullRowIdsForColumn store table columnName equalities allowed : 
 
             table.SecondaryIndex
             |> Map.tryFind index.Name
-            |> Option.map (Map.tryFind key >> Option.defaultValue Set.empty))
+            |> Option.map (fun buckets -> buckets.RowIds key |> Set.ofSeq))
 
     singleColumnBucket
     |> Option.orElseWith (fun () ->
@@ -9788,7 +9728,7 @@ let private rowsPerKey rows distinct =
 
 let private sampleIndexes (table: Table) =
     table.SecondaryIndex
-    |> Map.map (fun _ buckets -> rowsPerKey table.RowsArray.Count buckets.Count)
+    |> Map.map (fun _ buckets -> rowsPerKey table.RowsArray.Count buckets.DistinctKeys)
     |> RowsPerKey
 
 let internal observeTableOpen connection (table: Table) =
@@ -11202,12 +11142,12 @@ let private formatDuplicateUniqueValue columns group (row: Value[]) =
     |> String.concat "-"
 
 // A replacement may retain its own key; only another row can conflict.
-let private validateUpdatedUniqueKeysWith resolveConflict (table: Table) groups index rowId candidate =
+let private validateUpdatedUniqueKeysWith resolveConflict (table: Table) groups findOwner rowId candidate =
     groups
     |> List.tryPick (fun group ->
         encodeUniqueKey table.Columns group candidate
         |> Option.bind (fun key ->
-            match Map.tryFind key (Map.find group.Name index) with
+            match findOwner group key with
             | Some otherRowId when otherRowId <> rowId && resolveConflict group key otherRowId ->
                 Some(DuplicateKey(table.OriginalName, group.Name, formatDuplicateUniqueValue table.Columns group candidate))
             | _ -> None))
@@ -11215,8 +11155,8 @@ let private validateUpdatedUniqueKeysWith resolveConflict (table: Table) groups 
         | Some error -> Error error
         | None -> Ok candidate
 
-let private validateUpdatedUniqueKeys table groups index rowId candidate =
-    validateUpdatedUniqueKeysWith (fun _ _ _ -> true) table groups index rowId candidate
+let private validateUpdatedUniqueKeys table groups findOwner rowId candidate =
+    validateUpdatedUniqueKeysWith (fun _ _ _ -> true) table groups findOwner rowId candidate
 
 let private tryDuplicateConstraintValue (columns: ColumnDef list) (indices: int list) (rows: Value[] seq) =
     let rec loop seen remaining =
@@ -12896,8 +12836,7 @@ let private replacementPlan store dbName tableName (table: Table) candidate canK
         |> List.choose (fun group ->
             encodeUniqueKey table.Columns group candidate
             |> Option.bind (fun key ->
-                Map.tryFind group.Name table.UniqueIndex
-                |> Option.bind (Map.tryFind key)
+                storedKeyOwner table group key
                 |> Option.map (fun rowId -> rowId, group.Name)))
     let conflicts = matches |> List.distinctBy fst
     let unavailable = lazy (duplicateReadIsUnavailable store dbName tableName table)
@@ -12939,10 +12878,7 @@ type private InsertBatchState =
       IgnoredErrorsRev: StorageError list
       NextAutoId: int64
       FirstGeneratedId: int64 option
-      LastExplicitId: int64 option
-      UniqueIndex: Map<string, Map<string, RowId>>
-      SecondaryIndex: Map<string, Map<string, Set<RowId>>>
-      SecondaryOrder: SecondaryOrder }
+      LastExplicitId: int64 option }
 
 /// Validates rows against indexes updated by earlier candidates in the same
 /// batch. `INSERT IGNORE` skips constraint failures, but malformed row shapes
@@ -13018,13 +12954,7 @@ let private insertCore
 
     let rows = table.RowsArray.ToBuilder()
 
-    // Only unique keys are read while the batch runs. An index expression
-    // reports its diagnostics against the row being inserted, so it cannot wait.
-    let indexesTogether =
-        rowsIn |> List.truncate 2 |> List.length > 1
-        && uniqueGroups @ secondaryGroups |> List.forall (fun group -> group.Transforms |> List.forall Option.isNone)
-
-    let acceptedIds = ResizeArray<RowId * Value[]>()
+    let indexes = RowIndexWriter(table, uniqueGroups, secondaryGroups)
     let step rowNumber stateResult (rowValues: Value list) =
         stateResult
         |> Result.bind (fun state ->
@@ -13051,13 +12981,13 @@ let private insertCore
 
                             (if candidateChanged then finish rowNumber candidate else Ok candidate)
                             |> Result.bind (fun candidate ->
-                                // Each accepted candidate extends the running map,
+                                // Each accepted candidate extends the running index,
                                 // avoiding a full row scan for every unique key.
                                 let uniqueCollision =
                                     uniqueGroups
                                     |> List.tryPick (fun group ->
                                         match encodeUniqueKey table.Columns group candidate with
-                                        | Some key when Map.find group.Name state.UniqueIndex |> Map.containsKey key ->
+                                        | Some key when (indexes.FindOwner group key).IsSome ->
                                             Some(DuplicateKey(table.OriginalName, group.Name, formatDuplicateUniqueValue table.Columns group candidate))
                                         | _ -> None)
 
@@ -13110,33 +13040,14 @@ let private insertCore
                         |> Option.iter (fun key -> parentKeySourceAdd key lookup)
 
                     let rowId = rows.Add candidate
-                    let uniqueIndex, secondaryIndex, secondaryOrder =
-                        if indexesTogether then
-                            reindexUniqueRow table.Columns uniqueGroups None (Some(rowId, candidate)) state.UniqueIndex,
-                            state.SecondaryIndex,
-                            state.SecondaryOrder
-                        else
-                            reindexRow
-                                table.Columns
-                                uniqueGroups
-                                secondaryGroups
-                                None
-                                (Some(rowId, candidate))
-                                state.UniqueIndex
-                                state.SecondaryIndex
-                                state.SecondaryOrder
-
-                    if indexesTogether then acceptedIds.Add(rowId, candidate)
+                    indexes.Replace(None, Some(rowId, candidate))
 
                     Ok
                         { state with
                             AcceptedRev = candidate :: state.AcceptedRev
                             NextAutoId = nextAutoId'
                             FirstGeneratedId = firstGeneratedId
-                            LastExplicitId = lastExplicitId
-                            UniqueIndex = uniqueIndex
-                            SecondaryIndex = secondaryIndex
-                            SecondaryOrder = secondaryOrder }
+                            LastExplicitId = lastExplicitId }
                 | Error error when ignoreErrors ->
                     Ok { state with IgnoredErrorsRev = error :: state.IgnoredErrorsRev }
                 | Error e -> Error e))
@@ -13151,31 +13062,20 @@ let private insertCore
               IgnoredErrorsRev = []
               NextAutoId = firstReserved
               FirstGeneratedId = None
-              LastExplicitId = None
-              UniqueIndex = table.UniqueIndex
-              SecondaryIndex = table.SecondaryIndex
-              SecondaryOrder = table.SecondaryOrder })
+              LastExplicitId = None })
     |> Result.map (fun state ->
         let accepted = List.rev state.AcceptedRev
         let firstAssigned = Option.orElse state.LastExplicitId state.FirstGeneratedId
         let nextAutoId = max state.NextAutoId reservedAutoNext
         let ignoredErrors = List.rev state.IgnoredErrorsRev
 
-        let secondaryIndex, secondaryOrder =
-            if indexesTogether then
-                indexAddedRows table.Columns uniqueGroups secondaryGroups (List.ofSeq acceptedIds) state.SecondaryIndex state.SecondaryOrder
-            else
-                state.SecondaryIndex, state.SecondaryOrder
-
         advanceAutoIncrementCounter store dbName table.OriginalName nextAutoId
         let table' =
-            publishRows table
-                { table with
-                    RowsArray = rows.DrainToImmutable()
-                    NextAutoId = nextAutoId
-                    UniqueIndex = state.UniqueIndex
-                    SecondaryIndex = secondaryIndex
-                    SecondaryOrder = secondaryOrder }
+            { table with
+                RowsArray = rows.DrainToImmutable()
+                NextAutoId = nextAutoId }
+            |> indexes.Publish
+            |> publishRows table
 
         Map.add tableKey table' db,
         { LastInsertId = Option.defaultValue 0L firstAssigned
@@ -13288,22 +13188,9 @@ let private writeInsertCandidate dbName tableName (table: Table) nextAutoId reta
             let rowId, rows = table.RowsArray.Append candidate
             rowId, rows, Some(RowsInserted(dbName, tableName, [ candidate ]))
 
-    let uniqueIndex, secondaryIndex, secondaryOrder =
-        reindexRow
-            table.Columns
-            (uniqueKeyGroups table)
-            (secondaryKeyGroups table)
-            retained
-            (Some(rowId, candidate))
-            table.UniqueIndex
-            table.SecondaryIndex
-            table.SecondaryOrder
-    { table with
-        RowsArray = rows
-        NextAutoId = nextAutoId
-        UniqueIndex = uniqueIndex
-        SecondaryIndex = secondaryIndex
-        SecondaryOrder = secondaryOrder }, event
+    let indexes = RowIndexWriter table
+    indexes.Replace(retained, Some(rowId, candidate))
+    indexes.Publish { table with RowsArray = rows; NextAutoId = nextAutoId }, event
 
 let private insertWeight = function
     | Some(RowsUpdatedById _) -> 2
@@ -13334,8 +13221,7 @@ let private insertPreparedCandidateCore
                     |> List.tryPick (fun group ->
                         encodeUniqueKey table.Columns group prepared.Values
                         |> Option.bind (fun key ->
-                            Map.tryFind group.Name table.UniqueIndex
-                            |> Option.bind (Map.tryFind key)
+                            storedKeyOwner table group key
                             |> Option.filter (fun id -> retained |> Option.forall (fst >> (<>) id))
                             |> Option.map (fun _ ->
                                 DuplicateKey(table.OriginalName, group.Name, formatDuplicateUniqueValue table.Columns group prepared.Values))))
@@ -13544,17 +13430,16 @@ let private referencingChildRows
             |> List.distinct
 
         let covers (group: IndexKeyGroup) = group.Indices = childIndices && indexesWholeColumns group
-        let find (group: IndexKeyGroup) (indexes: Map<string, Map<string, _>>) =
-            Map.tryFind group.Name indexes |> Option.map (fun index -> keys |> List.choose (fun key -> Map.tryFind key index))
-
         let indexed =
             secondaryKeyGroups child
             |> List.tryFind covers
-            |> Option.bind (fun group -> find group child.SecondaryIndex |> Option.map (Seq.concat >> Seq.sort))
+            |> Option.bind (fun group -> Map.tryFind group.Name child.SecondaryIndex)
+            |> Option.map (fun buckets -> keys |> Seq.collect buckets.RowIds |> Seq.sort)
             |> Option.orElseWith (fun () ->
                 uniqueKeyGroups child
                 |> List.tryFind covers
-                |> Option.bind (fun group -> find group child.UniqueIndex |> Option.map Seq.sort))
+                |> Option.bind (fun group -> Map.tryFind group.Name child.UniqueIndex)
+                |> Option.map (fun owners -> keys |> Seq.choose owners.TryFind |> Seq.sort))
 
         match indexed with
         | Some rowIds -> rowIds |> Seq.choose (fun rowId -> child.RowsArray.TryFind rowId |> Option.map (fun row -> rowId, row)) |> List.ofSeq
@@ -13573,29 +13458,19 @@ let private referencingChildRows
 /// Applies one referential action to `rows`, keeping row identities so that
 /// indexes and WAL replay address the changed rows without a rebuild.
 let private rewriteChildRows (child: Table) (rewrite: Value[] -> unit) (rows: (RowId * Value[]) list) : Table * RowUpdate list =
-    let uniqueGroups = uniqueKeyGroups child
-    let secondaryGroups = secondaryKeyGroups child
+    let indexes = RowIndexWriter child
     let builder = child.RowsArray.ToBuilder()
 
-    let changes, (index, secondaryIndex, secondaryOrder) =
+    let changes =
         rows
-        |> List.mapFold
-            (fun (index, secondaryIndex, secondaryOrder) (rowId, before) ->
-                let after = Array.copy before
-                rewrite after
-                builder.[rowId] <- after
-                { RowId = rowId; Before = before; After = after },
-                reindexRow child.Columns uniqueGroups secondaryGroups (Some(rowId, before)) (Some(rowId, after)) index secondaryIndex secondaryOrder)
-            (child.UniqueIndex, child.SecondaryIndex, child.SecondaryOrder)
+        |> List.map (fun (rowId, before) ->
+            let after = Array.copy before
+            rewrite after
+            builder.[rowId] <- after
+            indexes.Replace(Some(rowId, before), Some(rowId, after))
+            { RowId = rowId; Before = before; After = after })
 
-    publishRows
-        child
-        { child with
-            RowsArray = builder.DrainToImmutable()
-            UniqueIndex = index
-            SecondaryIndex = secondaryIndex
-            SecondaryOrder = secondaryOrder },
-    changes
+    { child with RowsArray = builder.DrainToImmutable() } |> indexes.Publish |> publishRows child, changes
 
 /// Whether rewriting `tableKey`'s `oldRow` into `newRow` would orphan a
 /// child row elsewhere in `db`, applying every referencing foreign key's
@@ -13765,9 +13640,6 @@ type private UpsertBatchState =
       Affected: int
       InsertedRev: Value[] list
       UpdatedRev: RowUpdate list
-      UniqueIndex: Map<string, Map<string, RowId>>
-      SecondaryIndex: Map<string, Map<string, Set<RowId>>>
-      SecondaryOrder: SecondaryOrder
       Catalog: Catalog
       Visited: Map<TableAddress, Value[] list>
       Cascaded: Map<TableAddress, RowUpdate list> }
@@ -13839,19 +13711,19 @@ let private upsertRowsInTable
                             first, prepareStandardRow, (fun () -> upper), None
                     let mutable updatedAutoFloor = table.NextAutoId
                     let uniqueGroups = uniqueKeyGroups table
-                    let secondaryGroups = secondaryKeyGroups table
                     let unchangedMatch = if foundRows then 1 else 0
 
                     let rows = table.RowsArray.ToBuilder()
+                    let indexes = RowIndexWriter table
                     // The running index (seeded from `table.UniqueIndex`,
                     // rekeyed after every matched/inserted candidate) finds
                     // the one row (if any) sharing a key with `candidate` in
                     let unavailable = lazy (duplicateReadIsUnavailable store dbName key table)
-                    let findMatch (index: Map<string, Map<string, RowId>>) (candidate: Value[]) =
+                    let findMatch (candidate: Value[]) =
                         uniqueGroups
                         |> List.tryPick (fun group ->
                             encodeUniqueKey table.Columns group candidate
-                            |> Option.bind (fun key -> Map.tryFind key (Map.find group.Name index))
+                            |> Option.bind (indexes.FindOwner group)
                             |> Option.map (fun rowId -> group.Name, rowId))
 
                     let step stateResult (ordinal, rowValues) =
@@ -13863,7 +13735,7 @@ let private upsertRowsInTable
                             |> Result.bind (prepareRow state.NextAutoId)
                             |> Result.bind (fun (candidate, nextAutoId', assigned) ->
                                         // The candidate's generated keys are ready for duplicate lookup.
-                                        match findMatch state.UniqueIndex candidate with
+                                        match findMatch candidate with
                                             | Some(name, _) when unavailable.Value name -> Error duplicateReadError
                                             | Some(_, pos) ->
                                                 let existing = rows.[pos]
@@ -13885,7 +13757,7 @@ let private upsertRowsInTable
                                                     | Some check when applied <> existing -> check candidate applied
                                                     | _ -> Ok applied)
                                                 |> Result.bind (fun applied ->
-                                                    match validateUpdatedUniqueKeysWith resolveConflict table uniqueGroups state.UniqueIndex pos applied with
+                                                    match validateUpdatedUniqueKeysWith resolveConflict table uniqueGroups indexes.FindOwner pos applied with
                                                     | Error(DuplicateKey _ as error) when ignoreDuplicates ->
                                                         warnIgnoredUpsert error
                                                         Ok { state with NextAutoId = skippedCursor; Affected = state.Affected + unchangedMatch }
@@ -13926,16 +13798,7 @@ let private upsertRowsInTable
                                                             // MySQL emits no row event for a no-op;
                                                             // emitting one can make on-commit upsert
                                                             // pipelines re-fire forever.
-                                                            let uniqueIndex, secondaryIndex, secondaryOrder =
-                                                                reindexRow
-                                                                    table.Columns
-                                                                    uniqueGroups
-                                                                    secondaryGroups
-                                                                    (Some(pos, existing))
-                                                                    (Some(pos, applied))
-                                                                    state.UniqueIndex
-                                                                    state.SecondaryIndex
-                                                                    state.SecondaryOrder
+                                                            indexes.Replace(Some(pos, existing), Some(pos, applied))
 
                                                             { state with
                                                                 NextAutoId = nextAfterDuplicate
@@ -13948,9 +13811,6 @@ let private upsertRowsInTable
                                                                         :: state.UpdatedRev
                                                                     else
                                                                         state.UpdatedRev
-                                                                UniqueIndex = uniqueIndex
-                                                                SecondaryIndex = secondaryIndex
-                                                                SecondaryOrder = secondaryOrder
                                                                 Catalog = cascadeCatalog'
                                                                 Visited = visited'
                                                                 Cascaded = cascaded' }))
@@ -13969,26 +13829,14 @@ let private upsertRowsInTable
 
                                                     let rowId = rows.Add candidate
 
-                                                    let uniqueIndex, secondaryIndex, secondaryOrder =
-                                                        reindexRow
-                                                            table.Columns
-                                                            uniqueGroups
-                                                            secondaryGroups
-                                                            None
-                                                            (Some(rowId, candidate))
-                                                            state.UniqueIndex
-                                                            state.SecondaryIndex
-                                                            state.SecondaryOrder
+                                                    indexes.Replace(None, Some(rowId, candidate))
 
                                                     { state with
                                                         NextAutoId = nextAutoId'
                                                         FirstGeneratedId = firstGeneratedId
                                                         LastExplicitId = lastExplicitId
                                                         Affected = state.Affected + 1
-                                                        InsertedRev = candidate :: state.InsertedRev
-                                                        UniqueIndex = uniqueIndex
-                                                        SecondaryIndex = secondaryIndex
-                                                        SecondaryOrder = secondaryOrder }))
+                                                        InsertedRev = candidate :: state.InsertedRev }))
                             |> function
                                 | Error error when ignoreViewCheck && isViewCheckError error ->
                                     warnIgnoredUpsert error
@@ -14006,9 +13854,6 @@ let private upsertRowsInTable
                               Affected = 0
                               InsertedRev = []
                               UpdatedRev = []
-                              UniqueIndex = table.UniqueIndex
-                              SecondaryIndex = table.SecondaryIndex
-                              SecondaryOrder = table.SecondaryOrder
                               Catalog = catalog
                               Visited = Map.empty
                               Cascaded = Map.empty })
@@ -14024,13 +13869,11 @@ let private upsertRowsInTable
                             | _ -> None
 
                         let updatedTable =
-                            publishRows table
-                                { table with
-                                    RowsArray = finalRows
-                                    NextAutoId = nextAutoId
-                                    UniqueIndex = state.UniqueIndex
-                                    SecondaryIndex = state.SecondaryIndex
-                                    SecondaryOrder = state.SecondaryOrder }
+                            { table with
+                                RowsArray = finalRows
+                                NextAutoId = nextAutoId }
+                            |> indexes.Publish
+                            |> publishRows table
 
                         setCatalogTable (tableAddress dbName key) updatedTable state.Catalog,
                         state.Cascaded,
@@ -14092,27 +13935,13 @@ let rec private cascadeDeleteVisited
     let removeFrom currentCatalog =
         let t = tryCatalogTable address currentCatalog |> Option.get
         let rows = t.RowsArray.ToBuilder()
-        let uniqueGroups = uniqueKeyGroups t
-        let secondaryGroups = secondaryKeyGroups t
+        let indexes = RowIndexWriter t
 
-        let index, secondaryIndex, secondaryOrder =
-            removals
-            |> List.fold
-                (fun (index, secondaryIndex, secondaryOrder) removed ->
-                    rows.Remove removed.RowId |> ignore
+        for removed in removals do
+            rows.Remove removed.RowId |> ignore
+            indexes.Replace(Some(removed.RowId, removed.Row), None)
 
-                    reindexRow
-                        t.Columns
-                        uniqueGroups
-                        secondaryGroups
-                        (Some(removed.RowId, removed.Row))
-                        None
-                        index
-                        secondaryIndex
-                        secondaryOrder)
-                (t.UniqueIndex, t.SecondaryIndex, t.SecondaryOrder)
-
-        let updated = publishRows t { t with RowsArray = rows.DrainToImmutable(); UniqueIndex = index; SecondaryIndex = secondaryIndex; SecondaryOrder = secondaryOrder }
+        let updated = { t with RowsArray = rows.DrainToImmutable() } |> indexes.Publish |> publishRows t
         setCatalogTable address updated currentCatalog
 
     if removals.IsEmpty then
@@ -15096,7 +14925,7 @@ let private validateMovedUniqueKeys currentCatalog groups =
             |> List.tryPick (fun move ->
                 current.UniqueIndex
                 |> Map.tryFind move.Group.Name
-                |> Option.bind (Map.tryFind move.Key)
+                |> Option.bind (UniqueKeys.tryFind move.Key)
                 |> Option.bind (fun otherId ->
                     let conflict =
                         match Map.tryFind otherId finalRows, group.Original.RowsArray.TryFind otherId with
@@ -15141,14 +14970,14 @@ let private occupiedSecondaryKeyByOtherOwner (store: Store) (owner: TransactionL
 
 let private recheckOccupiedSecondaryKey owner store database tableName (original: Table) onRecheck
     (group: IndexKeyGroup) encoded otherRow =
-    let originalOwner = Map.find group.Name original.UniqueIndex |> Map.tryFind encoded
+    let originalOwner = storedKeyOwner original group encoded
     if group.Name.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase) || originalOwner <> Some otherRow then true
     else
         let key = uniqueKeyLockName group encoded
         let stillOccupied () =
             match tryCatalogTable (tableAddress database tableName) (currentUpdateCatalog store) with
             | Some current when sameTableSchema original current ->
-                Map.find group.Name current.UniqueIndex |> Map.containsKey encoded
+                (storedKeyOwner current group encoded).IsSome
             | _ -> raise (LockWaitTimeout database)
 
         // The holder may have committed while this row's assignments ran.
@@ -15189,42 +15018,35 @@ let private recheckIgnoredKeyMoves database (original: Table) (current: Table) c
             uniqueGroups
             |> List.tryPick (fun group ->
                 encodeUniqueKey current.Columns group change.Before
-                |> Option.bind (fun key -> current.UniqueIndex |> Map.tryFind group.Name |> Option.bind (Map.tryFind key))
+                |> Option.bind (storedKeyOwner current group)
                 |> Option.filter sameRow)
 
-    let _, kept, rejected =
+    let keys = UniqueKeyWriter(current, uniqueGroups)
+
+    let kept, rejected =
         withoutIndexExpressionDiagnostics (fun () ->
             changes
-            |> foldWithCancellation (fun (index, kept, rejected) change ->
+            |> foldWithCancellation (fun (kept, rejected) change ->
                 match identifyRow change with
                 | None -> raise (LockWaitTimeout database)
                 | Some rowId ->
-                    match validateUpdatedUniqueKeys current uniqueGroups index rowId change.After with
-                    | Error error -> index, kept, (change.RowId, error) :: rejected
+                    match validateUpdatedUniqueKeys current uniqueGroups keys.FindOwner rowId change.After with
+                    | Error error -> kept, (change.RowId, error) :: rejected
                     | Ok row ->
-                        let index = reindexUniqueRow current.Columns uniqueGroups (Some(rowId, change.Before)) (Some(rowId, row)) index
-                        index, change :: kept, rejected)
-                (current.UniqueIndex, [], []))
+                        keys.Replace(Some(rowId, change.Before), Some(rowId, row))
+                        change :: kept, rejected)
+                ([], []))
     List.rev kept, List.rev rejected
 
 let private rebuildAcceptedUpdates (original: Table) changes =
     let rows = original.RowsArray.ToBuilder()
-    let uniqueGroups = uniqueKeyGroups original
-    let secondaryGroups = secondaryKeyGroups original
-    let index, secondary, order =
-        withoutIndexExpressionDiagnostics (fun () ->
-            changes
-            |> foldWithCancellation (fun (index, secondary, order) (change: RowUpdate) ->
-                rows.[change.RowId] <- change.After
-                reindexRow original.Columns uniqueGroups secondaryGroups
-                    (Some(change.RowId, change.Before)) (Some(change.RowId, change.After)) index secondary order)
-                (original.UniqueIndex, original.SecondaryIndex, original.SecondaryOrder))
-    publishRows original
-        { original with
-            RowsArray = rows.DrainToImmutable()
-            UniqueIndex = index
-            SecondaryIndex = secondary
-            SecondaryOrder = order }
+    let indexes = RowIndexWriter original
+    withoutIndexExpressionDiagnostics (fun () ->
+        changes
+        |> foldWithCancellation (fun () (change: RowUpdate) ->
+            rows.[change.RowId] <- change.After
+            indexes.Replace(Some(change.RowId, change.Before), Some(change.RowId, change.After))) ())
+    { original with RowsArray = rows.DrainToImmutable() } |> indexes.Publish |> publishRows original
 
 let private withCheckedUpdateDestinations owner store policy groups replaceTable (batch, result: StagedUpdate) publish =
     withUpdateKeyClaims owner store groups (fun () ->
@@ -15708,17 +15530,15 @@ let private updateRowsCore
                 checkFks
                 && not (table.ForeignKeys.IsEmpty && (referencingForeignKeys catalog address).IsEmpty)
 
-            // Failed statements discard the private builder, keeping
+            // Failed statements discard the private builders, keeping
             // partial page rewrites outside the published catalog.
             let builder = table.RowsArray.ToBuilder()
+            let indexes = RowIndexWriter table
 
             let step acc (rowId, row) =
                 acc
                 |> Result.bind
                     (fun (changesRev: RowUpdate list,
-                          index: Map<string, Map<string, RowId>>,
-                          secondaryIndex: Map<string, Map<string, Set<RowId>>>,
-                          secondaryOrder: SecondaryOrder,
                           cascadeCatalog: Catalog,
                           visited: Map<TableAddress, Value[] list>,
                           cascaded: Map<TableAddress, RowUpdate list>) ->
@@ -15728,16 +15548,16 @@ let private updateRowsCore
                                 | _ -> None
 
                             match rowId with
-                            | None -> Ok(changesRev, index, secondaryIndex, secondaryOrder, cascadeCatalog, visited, cascaded)
+                            | None -> Ok(changesRev, cascadeCatalog, visited, cascaded)
                             | Some rowId ->
                                 predicate rowId row
                                 |> Result.bind (fun keep ->
                                     if not keep then
-                                        Ok(changesRev, index, secondaryIndex, secondaryOrder, cascadeCatalog, visited, cascaded)
+                                        Ok(changesRev, cascadeCatalog, visited, cascaded)
                                     else
                                         withUpdateRow (fun () -> updater row |> Result.bind (coerceRow row))
                                         |> Result.bind (fun newRow ->
-                                            validateUpdatedUniqueKeysWith (resolveConflict table) table uniqueGroups index rowId newRow
+                                            validateUpdatedUniqueKeysWith (resolveConflict table) table uniqueGroups indexes.FindOwner rowId newRow
                                             |> Result.bind (fun newRow ->
                                                 (if participatesInForeignKeys then
                                                      let currentDatabase = tryCatalogDatabase address.Database cascadeCatalog |> Option.get
@@ -15747,15 +15567,15 @@ let private updateRowsCore
                                                  else
                                                      Ok(cascadeCatalog, visited, cascaded))
                                                 |> Result.map (fun (cascadeCatalog', visited', cascaded') ->
-                                                    let index, secondaryIndex, secondaryOrder = reindexRow table.Columns uniqueGroups secondaryGroups (Some(rowId, row)) (Some(rowId, newRow)) index secondaryIndex secondaryOrder
-                                                    newRow, index, secondaryIndex, secondaryOrder, cascadeCatalog', visited', cascaded'))
+                                                    indexes.Replace(Some(rowId, row), Some(rowId, newRow))
+                                                    newRow, cascadeCatalog', visited', cascaded'))
                                             |> function
                                                 | Ok accepted -> Ok(Some accepted)
                                                 | Error error when constraintPolicy = SkipConstraintViolation && tryIgnoreUpdateConstraintError error -> Ok None
                                                 | Error error -> Error error)
                                         |> Result.map (function
-                                        | None -> changesRev, index, secondaryIndex, secondaryOrder, cascadeCatalog, visited, cascaded
-                                        | Some(newRow, index', secondaryIndex', secondaryOrder', cascadeCatalog', visited', cascaded') ->
+                                        | None -> changesRev, cascadeCatalog, visited, cascaded
+                                        | Some(newRow, cascadeCatalog', visited', cascaded') ->
                                             builder.[rowId] <- newRow
                                             (if newRow <> row then
                                                  match warningPositions with
@@ -15770,18 +15590,15 @@ let private updateRowsCore
                                                  :: changesRev
                                              else
                                                  changesRev),
-                                            index',
-                                            secondaryIndex',
-                                            secondaryOrder',
                                             cascadeCatalog',
                                             visited',
                                             cascaded')))
 
             candidateRows
             |> Option.defaultWith (fun () -> table.RowsArray.Indexed |> List.ofSeq)
-            |> foldWithCancellation step (Ok([], table.UniqueIndex, table.SecondaryIndex, table.SecondaryOrder, catalog, Map.empty, Map.empty))
-            |> Result.map (fun (changesRev, index, secondaryIndex, secondaryOrder, cascadeCatalog, _visited, cascaded) ->
-                let updated = publishRows table { table with RowsArray = builder.DrainToImmutable(); UniqueIndex = index; SecondaryIndex = secondaryIndex; SecondaryOrder = secondaryOrder }
+            |> foldWithCancellation step (Ok([], catalog, Map.empty, Map.empty))
+            |> Result.map (fun (changesRev, cascadeCatalog, _visited, cascaded) ->
+                let updated = { table with RowsArray = builder.DrainToImmutable() } |> indexes.Publish |> publishRows table
                 let batch =
                     { Changes = List.rev changesRev
                       Cascaded = cascaded
@@ -16092,7 +15909,7 @@ let private replayRowIds (table: Table) (targets: Value[] list) : RowId option l
         uniqueGroups
         |> List.tryPick (fun group ->
             encodeUniqueKey table.Columns group target
-            |> Option.bind (fun key -> table.UniqueIndex |> Map.tryFind group.Name |> Option.bind (Map.tryFind key)))
+            |> Option.bind (storedKeyOwner table group))
         |> Option.filter (fun rowId -> table.RowsArray.TryFind rowId = Some target)
 
     let indexed = targets |> List.map tryIndexed
@@ -16110,70 +15927,31 @@ let private replayRowIds (table: Table) (targets: Value[] list) : RowId option l
 
         locate [] (List.ofSeq table.RowsArray.Indexed) targets
 
-let private reindexReplayRow
-    (table: Table)
-    uniqueGroups
-    secondaryGroups
-    removed
-    added
-    uniqueIndex
-    secondaryIndex
-    secondaryOrder
-    =
-    reindexRow
-        table.Columns
-        uniqueGroups
-        secondaryGroups
-        removed
-        added
-        uniqueIndex
-        secondaryIndex
-        secondaryOrder
-
 type private ReplayMutation =
     { RowId: RowId
       Before: Value[]
       After: Value[] option }
 
-let private replayedKeyGroups (store: Store) table =
-    if store.MaintainsRowIndexes then uniqueKeyGroups table, secondaryKeyGroups table else [], []
+let private replayIndexWriter (store: Store) table =
+    if store.MaintainsRowIndexes then RowIndexWriter table else RowIndexWriter(table, [], [])
 
 let private applyReplayMutations (store: Store) (table: Table) (mutations: ReplayMutation list) =
     if mutations.IsEmpty then
         table
     else
         let rows = table.RowsArray.ToBuilder()
-        let uniqueGroups, secondaryGroups = replayedKeyGroups store table
-        let mutable uniqueIndex = table.UniqueIndex
-        let mutable secondaryIndex = table.SecondaryIndex
-        let mutable secondaryOrder = table.SecondaryOrder
+        let indexes = replayIndexWriter store table
 
         for mutation in mutations do
             match mutation.After with
             | Some after -> rows.[mutation.RowId] <- after
             | None -> rows.Remove mutation.RowId |> ignore
 
-            let nextUnique, nextSecondary, nextOrder =
-                reindexReplayRow
-                    table
-                    uniqueGroups
-                    secondaryGroups
-                    (Some(mutation.RowId, mutation.Before))
-                    (mutation.After |> Option.map (fun after -> mutation.RowId, after))
-                    uniqueIndex
-                    secondaryIndex
-                    secondaryOrder
+            indexes.Replace(
+                Some(mutation.RowId, mutation.Before),
+                mutation.After |> Option.map (fun after -> mutation.RowId, after))
 
-            uniqueIndex <- nextUnique
-            secondaryIndex <- nextSecondary
-            secondaryOrder <- nextOrder
-
-        publishRows table
-            { table with
-                RowsArray = rows.DrainToImmutable()
-                UniqueIndex = uniqueIndex
-                SecondaryIndex = secondaryIndex
-                SecondaryOrder = secondaryOrder }
+        { table with RowsArray = rows.DrainToImmutable() } |> indexes.Publish |> publishRows table
 
 let private replayMutations store dbName tableName mutationsFor onMissing =
     changeTableForReplay store dbName tableName (fun table -> mutationsFor table |> applyReplayMutations store table) onMissing
@@ -16342,28 +16120,18 @@ let appendRowsForReplay (store: Store) (dbName: string) (tableName: string) (row
                     table.NextAutoId
 
         let builder = table.RowsArray.ToBuilder()
-        let uniqueGroups, secondaryGroups = replayedKeyGroups store table
-        let mutable uniqueIndex = table.UniqueIndex
-        let mutable secondaryIndex = table.SecondaryIndex
-        let mutable secondaryOrder = table.SecondaryOrder
+        let indexes = replayIndexWriter store table
 
         for row in rows do
             let rowId = builder.Add row
 
-            let nextUnique, nextSecondary, nextOrder =
-                reindexReplayRow table uniqueGroups secondaryGroups None (Some(rowId, row)) uniqueIndex secondaryIndex secondaryOrder
+            indexes.Replace(None, Some(rowId, row))
 
-            uniqueIndex <- nextUnique
-            secondaryIndex <- nextSecondary
-            secondaryOrder <- nextOrder
-
-        publishRows table
-            { table with
-                RowsArray = builder.DrainToImmutable()
-                NextAutoId = nextAutoId
-                UniqueIndex = uniqueIndex
-                SecondaryIndex = secondaryIndex
-                SecondaryOrder = secondaryOrder }
+        { table with
+            RowsArray = builder.DrainToImmutable()
+            NextAutoId = nextAutoId }
+        |> indexes.Publish
+        |> publishRows table
 
     changeTableForReplay store dbName tableName append onMissing
 

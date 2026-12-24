@@ -114,8 +114,8 @@ module private Search =
 
 /// Applies a batch of changes, copying each node of the source at most once.
 [<Sealed>]
-type SortedIndexBuilder<'T> internal (comparer: IComparer<'T>, initialRoot: Node<'T>) =
-    let mutable root = initialRoot
+type SortedIndexBuilder<'T> internal (comparer: IComparer<'T>, sourceRoot: Node<'T>, source: SortedIndex<'T>) =
+    let mutable root = sourceRoot
     let mutable token = obj ()
     // Set by a recursive change and consumed by the levels above it.
     let mutable changedSize = 0
@@ -397,10 +397,14 @@ type SortedIndexBuilder<'T> internal (comparer: IComparer<'T>, initialRoot: Node
             if changedSize <> 0 then root <- withoutEmptyLevels changed
         changedSize <> 0
 
-    /// Publishes the current contents. Later changes copy nodes again.
+    /// Publishes the current contents. Later changes copy nodes again. The
+    /// source itself is returned when nothing changed.
     member _.ToImmutable() : SortedIndex<'T> =
-        token <- obj ()
-        SortedIndex<'T>(comparer, root)
+        if obj.ReferenceEquals(root, sourceRoot) then
+            source
+        else
+            token <- obj ()
+            SortedIndex<'T>(comparer, root)
 
 /// An immutable sorted set stored as a B+-tree with subtree counts, so items
 /// can be found both by order and by position. Changes share untouched nodes.
@@ -425,19 +429,18 @@ and [<Sealed>] SortedIndex<'T> internal (comparer: IComparer<'T>, root: Node<'T>
     member _.TryFind(item: 'T) = Search.tryFind comparer root item
     member this.Contains(item: 'T) = (this.TryFind item).IsSome
 
-    member _.ToBuilder() = SortedIndexBuilder<'T>(comparer, root)
-
-    member private this.Edited(changed: bool, builder: SortedIndexBuilder<'T>) =
-        if changed then builder.ToImmutable() else this
+    member this.ToBuilder() = SortedIndexBuilder<'T>(comparer, root, this)
 
     /// Adds an item unless an equal one is stored.
     member this.Add(item: 'T) =
         let builder = this.ToBuilder()
-        this.Edited(builder.Add item, builder)
+        builder.Add item |> ignore
+        builder.ToImmutable()
 
     member this.Remove(item: 'T) =
         let builder = this.ToBuilder()
-        this.Edited(builder.Remove item, builder)
+        builder.Remove item |> ignore
+        builder.ToImmutable()
 
     /// The items at positions `first` up to but excluding `afterLast`.
     member _.Range(first: int, afterLast: int) : 'T seq =

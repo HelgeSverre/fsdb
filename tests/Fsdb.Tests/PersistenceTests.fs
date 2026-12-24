@@ -5311,7 +5311,9 @@ let tests =
                       | Err(code, message) -> failtestf "%s failed (%d): %s" sql code message
                       | _ -> ()
                   let table = db.Store.Catalog.[defaultDatabase].["t"]
-                  table.UniqueIndex, table.SecondaryIndex, table.SecondaryOrder |> Map.map (fun _ index -> List.ofSeq index.Entries)
+                  table.UniqueIndex |> Map.map (fun _ index -> List.ofSeq index.Entries),
+                  table.SecondaryIndex |> Map.map (fun _ index -> index.DistinctKeys, List.ofSeq index.Entries),
+                  table.SecondaryOrder |> Map.map (fun _ index -> List.ofSeq index.Entries)
 
               let rows = [ "(3,1,'b')"; "(1,2,'B')"; "(2,NULL,NULL)"; "(3,9,'dup')"; "(4,1,'dup')"; "(5,3,'a')"; "(6,NULL,'b')" ]
               Expect.equal
@@ -5340,8 +5342,14 @@ let tests =
 
               let table = (load dir).Catalog.[defaultDatabase].["t"]
               let rebuilt = reindexTable table
-              Expect.equal table.UniqueIndex rebuilt.UniqueIndex "unique keys"
-              Expect.equal table.SecondaryIndex rebuilt.SecondaryIndex "secondary keys"
+              Expect.equal
+                  (table.UniqueIndex |> Map.map (fun _ index -> List.ofSeq index.Entries))
+                  (rebuilt.UniqueIndex |> Map.map (fun _ index -> List.ofSeq index.Entries))
+                  "unique keys"
+              Expect.equal
+                  (table.SecondaryIndex |> Map.map (fun _ index -> index.DistinctKeys, List.ofSeq index.Entries))
+                  (rebuilt.SecondaryIndex |> Map.map (fun _ index -> index.DistinctKeys, List.ofSeq index.Entries))
+                  "secondary keys"
               Expect.equal
                   (table.SecondaryOrder |> Map.map (fun _ index -> List.ofSeq index.Entries))
                   (rebuilt.SecondaryOrder |> Map.map (fun _ index -> List.ofSeq index.Entries))
