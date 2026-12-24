@@ -240,9 +240,9 @@ here instead of copying a history of runs.
 | Area | Current state |
 |---|---|
 | Recovery | Key indexes are rebuilt from every row at each start, so startup time grows with the dataset ([#211](https://github.com/HelgeSverre/fsdb/issues/211)) |
-| Bulk `INSERT` and `UPDATE` | Per-row index and expression work dominates ([#212](https://github.com/HelgeSverre/fsdb/issues/212), [#213](https://github.com/HelgeSverre/fsdb/issues/213)) |
+| Bulk `INSERT` and `UPDATE` | Persistent index maps copy nodes for every key, so bulk writes run at roughly a tenth of MySQL's rate ([#212](https://github.com/HelgeSverre/fsdb/issues/212), [#213](https://github.com/HelgeSverre/fsdb/issues/213)) |
 | Grouping | Rewrites expressions for every group ([#215](https://github.com/HelgeSverre/fsdb/issues/215)) |
-| Durable concurrent writes | About 0.50× MySQL's throughput with one writer and 0.28× with eight ([November 4 durability-matched checkpoint](benchmarks/results/2026-11-04-durable-keyless-current.md)). The cause has not been isolated |
+| Durable concurrent writes | Just under half of MySQL's throughput with one and with eight writers on a two-core host. Per-statement CPU work limits it, not the WAL: the in-memory server is only slightly faster ([November 4 durability-matched checkpoint](benchmarks/results/2026-11-04-durable-keyless-current.md)) |
 | Many databases with many writers | Throughput falls below the serial projection at 8 databases × 16 writers. The shared statement-access monitor and live WAL mirror are the leading suspects ([Direct statement-access counters](benchmarks/results/2026-11-06-statement-access-monitor-trial.md), [replay sub-stage control](benchmarks/results/2026-11-06-external-multidb-write-profile.md#replay-sub-stage-and-unchanged-key-control)) |
 | Point queries | Fixed statement setup costs several times MySQL's whole lookup |
 | Correlated subqueries | General multi-scope correlation, computed projections and filtered scalar subqueries still do per-row work |

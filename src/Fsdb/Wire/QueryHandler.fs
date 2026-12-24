@@ -756,7 +756,8 @@ type private RegistryInputs =
       GeometryPointOverride: int option }
 
 type private RegistryCache =
-    { mutable Entry: (RegistryInputs * Functions.Registry) option }
+    { /// The inputs, the registry without statement counters, and the whole one.
+      mutable Entry: (RegistryInputs * Functions.Registry * Functions.Registry) option }
 
 let private registryCaches = ConditionalWeakTable<StatusCounters, RegistryCache>()
 
@@ -771,10 +772,12 @@ let private sameRegistryInputs left right =
     && left.LoginIdentity = right.LoginIdentity
     && left.PeerHost = right.PeerHost
     && left.ConnectionIdentity = right.ConnectionIdentity
-    && left.GeneratedId = right.GeneratedId
+    && left.GeometryPointOverride = right.GeometryPointOverride
+
+let private sameStatementCounters left right =
+    left.GeneratedId = right.GeneratedId
     && left.AffectedRows = right.AffectedRows
     && left.FoundRowCount = right.FoundRowCount
-    && left.GeometryPointOverride = right.GeometryPointOverride
 
 let private buildRegistryFor (session: Session) : Functions.Registry =
     let databaseName = session.Database
@@ -837,9 +840,6 @@ let private buildRegistryFor (session: Session) : Functions.Registry =
     let version = sessionValue session "version" |> Option.map VString |> Option.defaultValue VNull
     let currentUser = Auth.formatAccount (accountOf session)
     let currentRole = Auth.formatCurrentRoles session.ActiveRoles
-    let lastGeneratedId = session.LastGeneratedId
-    let lastRowCount = session.LastRowCount
-    let foundRows = session.FoundRows
 
     registry
     |> Functions.registerStringScalar
@@ -874,9 +874,6 @@ let private buildRegistryFor (session: Session) : Functions.Registry =
         (Functions.geometryBufferStrategyFn maxPointsInGeometry)
     |> Functions.registerScalar "DATABASE" database
     |> Functions.registerScalar "SCHEMA" database
-    |> Functions.registerScalar "LAST_INSERT_ID" (fun _ -> VInt lastGeneratedId)
-    |> Functions.registerScalar "ROW_COUNT" (fun _ -> VInt lastRowCount)
-    |> Functions.registerScalar "FOUND_ROWS" (fun _ -> VUInt foundRows)
     |> Functions.registerScalar "VERSION" (fun _ -> version)
     |> Functions.registerScalar "CONNECTION_ID" (fun _ -> VInt(int64 connectionId))
     |> Functions.registerScalar "GET_LOCK" (getAdvisoryLock store connectionId)
@@ -895,6 +892,17 @@ let private buildRegistryFor (session: Session) : Functions.Registry =
     |> Functions.markScalarsStable
         [ "AES_ENCRYPT"; "AES_DECRYPT"; "DATE_FORMAT"; "DAYNAME"; "MONTHNAME"
           "TIMESTAMP"; "FROM_UNIXTIME"; "CONVERT_TZ"; "WEEK"; "ST_BUFFER_STRATEGY" ]
+
+/// Adds the functions whose results every write changes.
+let private withStatementCounters (session: Session) registry =
+    let lastGeneratedId = session.LastGeneratedId
+    let lastRowCount = session.LastRowCount
+    let foundRows = session.FoundRows
+
+    registry
+    |> Functions.registerScalar "LAST_INSERT_ID" (fun _ -> VInt lastGeneratedId)
+    |> Functions.registerScalar "ROW_COUNT" (fun _ -> VInt lastRowCount)
+    |> Functions.registerScalar "FOUND_ROWS" (fun _ -> VUInt foundRows)
 
 let private registryFor (session: Session) : Functions.Registry =
     let inputs =
@@ -916,10 +924,15 @@ let private registryFor (session: Session) : Functions.Registry =
     let cache = registryCaches.GetValue(session.StatusCounters, fun _ -> { Entry = None })
     lock cache (fun () ->
         match cache.Entry with
-        | Some(previous, registry) when sameRegistryInputs previous inputs -> registry
-        | _ ->
-            let registry = buildRegistryFor session
-            cache.Entry <- Some(inputs, registry)
+        | Some(previous, _, registry) when sameRegistryInputs previous inputs && sameStatementCounters previous inputs -> registry
+        | entry ->
+            let sessionRegistry =
+                match entry with
+                | Some(previous, sessionRegistry, _) when sameRegistryInputs previous inputs -> sessionRegistry
+                | _ -> buildRegistryFor session
+
+            let registry = withStatementCounters session sessionRegistry
+            cache.Entry <- Some(inputs, sessionRegistry, registry)
             registry)
 
 let internal viewColumnsForSession (session: Session) database table =
