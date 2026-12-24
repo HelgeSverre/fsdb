@@ -562,7 +562,9 @@ different access pattern:
 
 Equality buckets and ordered entries remain separate derived structures. That
 trade spends memory and incremental write work to keep point probes direct and
-range seeks bounded.
+range seeks bounded. Both are immutable B+-trees that share unchanged nodes
+between versions. A statement edits private copies, touches each node once
+however many rows reach it, and publishes the new roots together.
 
 ### Collations & charsets
 

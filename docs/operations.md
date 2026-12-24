@@ -6,6 +6,18 @@ unit, restrict write access to the FSDB process account, and keep a separate
 copy before upgrades. The storage format has recovery tests, but no supported
 online backup or cross-version migration guarantee yet.
 
+## Plan memory
+
+Every row and index entry stays in memory, with or without `--data-dir`. A
+table with 200,000 small rows (an integer key, a 25-byte unique text column
+and two indexed integers) holds about 180 MB of live objects, or 900 bytes per
+row with its four indexes. The process grew from 130 MB to 590 MB while
+loading it, because the runtime keeps freed memory for reuse.
+
+Load a representative sample, measure the process, and scale from there. Text
+columns count twice when they are indexed for equality, since the encoded key
+is stored beside the value.
+
 ## Back up and restore
 
 For a physical backup, stop the listener and all embedded connections cleanly,

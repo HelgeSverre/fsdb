@@ -162,7 +162,7 @@ Ranked by expected disruption, not by effort:
 | Gap | Difference from MySQL 8.4 | Impact | Class |
 |---|---|---|---|
 | Durability default | Data is in memory unless `--data-dir` is set | medium (deployment) | divergence |
-| Dataset size | All rows and indexes must fit in memory ([#216](https://github.com/HelgeSverre/fsdb/issues/216)) | high (scale) | divergence |
+| Dataset size | All rows and indexes must fit in memory. The [operations guide](docs/operations.md#plan-memory) has a sizing estimate ([#216](https://github.com/HelgeSverre/fsdb/issues/216)) | high (scale) | divergence |
 | Physical backup | The server must be stopped to copy the data directory | medium | refusal |
 | Space reclamation | Deleted rows are compacted in the foreground and can scan one table root. MySQL purges in the background | low | divergence |
 | Old WAL files | Records written before `ALLOW_INVALID_DATES` was stored can replay invalid-date DDL differently. Take a snapshot before upgrading | low | divergence |
@@ -240,7 +240,7 @@ here instead of copying a history of runs.
 | Area | Current state |
 |---|---|
 | Recovery | Key indexes are rebuilt from every row at each start, so startup time grows with the dataset ([#211](https://github.com/HelgeSverre/fsdb/issues/211)) |
-| Bulk `INSERT` and `UPDATE` | Persistent index maps copy nodes for every key, so bulk writes run at roughly a tenth of MySQL's rate ([#212](https://github.com/HelgeSverre/fsdb/issues/212), [#213](https://github.com/HelgeSverre/fsdb/issues/213)) |
+| Bulk `INSERT` and `UPDATE` | Bulk inserts run at about a sixth to a third of MySQL's rate and updates at about a quarter. The remaining cost is the short-lived objects each row creates while it is parsed, checked and locked, not index maintenance ([#212](https://github.com/HelgeSverre/fsdb/issues/212), [#213](https://github.com/HelgeSverre/fsdb/issues/213)) |
 | Grouping | Rewrites expressions for every group ([#215](https://github.com/HelgeSverre/fsdb/issues/215)) |
 | Durable concurrent writes | Just under half of MySQL's throughput with one and with eight writers on a two-core host. Per-statement CPU work limits it, not the WAL: the in-memory server is only slightly faster ([November 4 durability-matched checkpoint](benchmarks/results/2026-11-04-durable-keyless-current.md)) |
 | Many databases with many writers | Throughput falls below the serial projection at 8 databases × 16 writers. The shared statement-access monitor and live WAL mirror are the leading suspects ([Direct statement-access counters](benchmarks/results/2026-11-06-statement-access-monitor-trial.md), [replay sub-stage control](benchmarks/results/2026-11-06-external-multidb-write-profile.md#replay-sub-stage-and-unchanged-key-control)) |
