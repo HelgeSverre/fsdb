@@ -5,6 +5,22 @@ open Fsdb.Ast
 
 let private sameName left right = String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
 
+/// The first free name in MySQL's `base`, `base_2`, `base_3` sequence.
+let private availableName (indexes: IndexDef list) baseName =
+    Seq.initInfinite (fun index -> if index = 0 then baseName else $"{baseName}_{index + 1}")
+    |> Seq.find (fun candidate -> indexes |> List.forall (fun index -> not (sameName index.Name candidate)))
+
+/// Names an index declared without a name after its first key part.
+let named (indexes: IndexDef list) (index: IndexDef) =
+    if index.Name <> "" then index
+    else
+        let baseName =
+            match index.KeyColumns with
+            | { Transform = None; Name = column } :: _ -> column
+            | _ -> "functional_index"
+
+        { index with Name = availableName indexes baseName }
+
 let private hasPrefix columns candidate =
     List.length candidate >= List.length columns
     && List.forall2 sameName columns (List.take columns.Length candidate)
@@ -31,13 +47,7 @@ let complete (indexes: IndexDef list) (declarations: (string option * string lis
     |> List.fold (fun (indexes: IndexDef list) (_, (requestedName, columns)) ->
         let name =
             requestedName
-            |> Option.defaultWith (fun () ->
-                let baseName = List.head columns
-                let rec available suffix =
-                    let candidate = if suffix = 1 then baseName else baseName + "_" + string suffix
-                    if indexes |> List.exists (fun index -> sameName index.Name candidate) then available (suffix + 1)
-                    else candidate
-                available 1)
+            |> Option.defaultWith (fun () -> availableName indexes (List.head columns))
         indexes @
             [ { Name = name
                 GeneratedForForeignKey = true

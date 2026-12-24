@@ -2961,7 +2961,7 @@ let private indexItem: Parser<IndexDef, unit> =
         let kind = if algorithm = Some SpatialIndex then SpatialIndex else kind
         indexOptions kind
         |>> fun (kind, visible) ->
-            { Name = name |> Option.defaultValue (List.head cols).Name
+            { Name = name |> Option.defaultValue ""
               GeneratedForForeignKey = false
               KeyColumns = cols
               Unique = unique
@@ -3326,6 +3326,10 @@ let private createTable: Parser<Statement, unit> =
                   Visible = true
                   Kind = BTree })
 
+        let explicitIndexes =
+            explicitIndexes
+            |> List.fold (fun named index -> named @ [ ForeignKeyIndexes.named (uniqueColumnIndexes @ named) index ]) []
+
         let primaryColumns =
             if primaryKeyParts.IsEmpty then
                 columns
@@ -3349,7 +3353,7 @@ let private createTable: Parser<Statement, unit> =
             declaredForeignKeys
             |> List.map (fun foreignKey ->
                 foreignKey.Name.ConstraintName |> Option.orElse foreignKey.Name.IndexName, foreignKey.Columns)
-            |> ForeignKeyIndexes.complete (primaryIndex @ explicitIndexes @ uniqueColumnIndexes)
+            |> ForeignKeyIndexes.complete (primaryIndex @ uniqueColumnIndexes @ explicitIndexes)
 
         CreateTable
             { Name = name

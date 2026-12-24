@@ -12063,7 +12063,22 @@ let private retargetAlterForeignKeyColumns
             else Ok())
     validation |> Result.map (fun () -> updated, candidate)
 
+let private nameAddedIndexes (table: Table) actions =
+    actions
+    |> List.mapFold
+        (fun (indexes: IndexDef list) action ->
+            match action with
+            | AddIndex index ->
+                let index = ForeignKeyIndexes.named indexes index
+                AddIndex index, indexes @ [ index ]
+            | DropIndexAction name ->
+                action, indexes |> List.filter (fun index -> not (String.Equals(index.Name, name, StringComparison.OrdinalIgnoreCase)))
+            | _ -> action, indexes)
+        table.Indexes
+    |> fst
+
 let private resolveAlterForeignKeys (table: Table) actions =
+    let actions = nameAddedIndexes table actions
     let prefix = normalizeTableName table.OriginalName + "_ibfk_"
     let sequenceOf (foreignKey: ForeignKeyDef) =
         if foreignKey.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) then

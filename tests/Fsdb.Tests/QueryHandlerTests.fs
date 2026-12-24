@@ -19290,6 +19290,30 @@ let tests =
                     "SELECT COUNT(*) FROM fc", rows [ [ "2" ] ]
                     "SELECT * FROM fg", rows [ [ "4"; "1" ] ] ]
 
+          testCase "unnamed indexes take the first free generated name"
+          <| fun _ ->
+              let keyNames sql run =
+                  match run sql with
+                  | Affected _ -> ()
+                  | other -> failtestf "%s returned %A" sql other
+                  match run "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME='i' ORDER BY INDEX_NAME" with
+                  | ResultSet(_, names) -> names |> List.concat |> List.choose id
+                  | other -> failtestf "expected index names, got %A" other
+
+              let run = queryFixture []
+              Expect.equal
+                  (keyNames "CREATE TABLE i(u INT UNIQUE, s INT, KEY(s), KEY(u,s), KEY(s,u), INDEX((s+1)), INDEX((u+1)))" run)
+                  [ "functional_index"; "functional_index_2"; "s"; "s_2"; "u"; "u_2" ]
+                  "CREATE TABLE"
+              Expect.equal
+                  (keyNames "ALTER TABLE i DROP INDEX s, ADD KEY(s), ADD UNIQUE(u,s), DROP INDEX functional_index" run)
+                  [ "functional_index_2"; "s"; "s_2"; "u"; "u_2"; "u_3" ]
+                  "ALTER TABLE"
+
+              match run "ALTER TABLE i ADD KEY s_2(u)" with
+              | Err(1061, "Duplicate key name 's_2'") -> ()
+              | other -> failtestf "expected 1061, got %A" other
+
           testCase "SHOW filters evaluate WHERE over the displayed columns"
           <| fun _ ->
               let run =
