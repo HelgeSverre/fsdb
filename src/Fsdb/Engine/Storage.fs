@@ -7152,13 +7152,21 @@ let private orderedPrefixBounds (entries: OrderedIndex) prefix =
     if List.isEmpty prefix then
         0, entries.Count
     else
-        let length = prefix.Length
-
-        let collations = List.take length entries.CollationNames
-        let directions = List.take length entries.Directions
+        // Every search step compares an entry, so none of them builds a key list.
+        let prefix = List.toArray prefix
+        let collations = entries.CollationNames |> List.truncate prefix.Length |> List.toArray
+        let directions = entries.Directions |> List.truncate prefix.Length |> List.toArray
 
         let comparePrefix (entry: SecondaryOrderEntry) =
-            compareIndexedKeys collations directions (List.take length entry.Values) prefix
+            let mutable comparison = 0
+            let mutable position = 0
+
+            while comparison = 0 && position < prefix.Length do
+                let order = compareIndexedValues collations.[position] (entry.ValueAt position) prefix.[position]
+                comparison <- if directions.[position] = Desc then -order else order
+                position <- position + 1
+
+            comparison
 
         let insertionIndex boundary =
             sortedInsertionPoint boundary entries.Count (fun current -> comparePrefix entries.[current])
@@ -8781,15 +8789,15 @@ let private indexedValuesEqual collationName left right =
     | _ -> left = right
 
 let private indexedPrefixesEqual collationNames length (left: SecondaryOrderEntry) (right: SecondaryOrderEntry) =
-    let rec loop remaining collations leftValues rightValues =
-        match remaining, collations, leftValues, rightValues with
-        | 0, _, _, _ -> true
-        | _, collation :: restCollations, leftValue :: restLeft, rightValue :: restRight ->
-            indexedValuesEqual collation leftValue rightValue
-            && loop (remaining - 1) restCollations restLeft restRight
-        | _ -> false
+    let rec loop position collations =
+        match collations with
+        | _ when position = length -> true
+        | collation :: rest ->
+            indexedValuesEqual collation (left.ValueAt position) (right.ValueAt position)
+            && loop (position + 1) rest
+        | [] -> false
 
-    loop length collationNames left.Values right.Values
+    loop 0 collationNames
 
 let private orderedGroupCounts collationNames keyLength (entries: SecondaryOrderEntry seq) : (Value list * int) seq =
     seq {
