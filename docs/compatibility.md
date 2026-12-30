@@ -206,6 +206,12 @@ No single lane is treated as proof of complete MySQL compatibility.
   secondary index on a decimal column can exclude a neighboring key
   that a scan would round to the same `DOUBLE`. The [interval examples](../torture/findings/2026-12-16-correlated-numeric-intervals.md)
   show which rows match and when the plan changes the warning count.
+- In `EXISTS`, a redundant `DISTINCT` or `GROUP BY` drops out before
+  `OFFSET` counts rows. Two identical matches can therefore satisfy
+  `EXISTS(SELECT DISTINCT 1 FROM child c WHERE c.k = p.k LIMIT 1 OFFSET 1)`.
+  Adding `GROUP BY c.k HAVING 1` leaves a single group, so the same
+  offset exhausts it. A complete index count can answer the first form.
+  See [the worked example and binding rules](../torture/findings/2026-12-30-exists-offset.md).
 - Indexed correlated lookups include audited scalar aggregates and ordered
   `LIMIT` queries over numeric, text, and temporal keys. Composite seeks can
   use an equality prefix followed by a range. Direct projections and selected
