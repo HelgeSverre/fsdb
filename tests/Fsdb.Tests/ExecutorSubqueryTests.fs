@@ -1680,6 +1680,16 @@ let tests =
               let aliases = offsetQuery "c.n AS x,c.n AS x" "" "GROUP BY x LIMIT 1 OFFSET 1"
               expectOffsetHits store aliases [ 2; 3; 4 ]
 
+          testCase "EXISTS validates GREATEST and LEAST even when an index can answer by count"
+          <| fun _ ->
+              let session = Fsdb.Session.create 1 (offsetTables ())
+              for name in [ "GREATEST"; "LEAST" ] do
+                  let expected = Err(1582, $"Incorrect parameter count in the call to native function '{name}'")
+                  for hint in [ ""; "IGNORE INDEX (by_key, by_key_n)" ] do
+                      for projection, clause in [ name + "()", ""; "1", "GROUP BY " + name + "(1)"; "1", "ORDER BY " + name + "(NULL)" ] do
+                          let sql = offsetQuery projection hint (clause + " LIMIT 1 OFFSET 1")
+                          Expect.equal (Fsdb.QueryHandler.handle session sql |> snd) expected sql
+
           testCase "EXISTS offset compares a complete key or interval count with the literal skip"
           <| fun _ ->
               let store = offsetTables ()

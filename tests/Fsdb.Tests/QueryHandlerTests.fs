@@ -19123,6 +19123,16 @@ let tests =
               Expect.stringEnds bounded "..." "truncation is visible"
               Expect.equal (Fsdb.Log.redactSql "SELECT raw\nforged") "SELECT raw?forged" "control characters cannot forge log lines"
 
+          testCase "GREATEST and LEAST require at least two arguments before execution"
+          <| fun _ ->
+              let session = create 1 (Fsdb.Storage.create ())
+              for name in [ "GREATEST"; "LEAST" ] do
+                  let message = $"Incorrect parameter count in the call to native function '{name}'"
+                  for args in [ ""; "1"; "NULL" ] do
+                      let sql = $"SELECT {name}({args})"
+                      Expect.equal (handle session sql |> snd) (Err(1582, message)) sql
+                      Expect.equal (prepareStatementForSession session sql) (Error(1582, message)) sql
+
           testCase "GREATEST, LEAST and BETWEEN choose one domain for mixed text and numbers"
           <| fun _ ->
               expectMySqlResults

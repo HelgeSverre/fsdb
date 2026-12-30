@@ -7859,8 +7859,8 @@ let private registerNumericBuiltins registry =
     |> registerFunctionalScalar Signum
     |> registerScalar "TRUNCATE" (exactArity "TRUNCATE" 2 truncateFn)
     |> registerScalar "RAND" (arityRange "RAND" 0 1 randFn)
-    |> registerScalarResult "GREATEST" (CombineArguments everyArgument) (minimumArity "GREATEST" 1 greatestFn)
-    |> registerScalarResult "LEAST" (CombineArguments everyArgument) (minimumArity "LEAST" 1 leastFn)
+    |> registerScalarResult "GREATEST" (CombineArguments everyArgument) (minimumArity "GREATEST" 2 greatestFn)
+    |> registerScalarResult "LEAST" (CombineArguments everyArgument) (minimumArity "LEAST" 2 leastFn)
     |> registerScalarResult "NULLIF" (InheritArgument 0) (exactArity "NULLIF" 2 nullIfFn)
     |> registerScalarResult "ANY_VALUE" (InheritArgument 0) anyValueFn
     |> registerFunctionalScalar IsNullResult

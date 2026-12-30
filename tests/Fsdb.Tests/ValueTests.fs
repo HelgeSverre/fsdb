@@ -24,6 +24,13 @@ let private callAgg (name: string) (args: Value list) : Value =
     | Some fn -> fn args
     | None -> failwithf "no such aggregate: %s" name
 
+let private expectArityError name arguments =
+    Expect.throwsC
+        (fun () -> call name arguments |> ignore)
+        (function
+        | Fsdb.Functions.SqlError(1582, _) -> ()
+        | other -> failtestf "expected 1582 for %s, got %A" name other)
+
 let private expectGeographicPair expected first second =
     for a, b in [ first, second; second, first ] do
         let wkt = $"MULTIPOLYGON(({a}),({b}))"
@@ -5052,8 +5059,9 @@ let tests =
                           Expect.equal (call "LEAST" [ VInt 1L; VInt 5L; VInt 3L ]) (VInt 1L) "least"
                           Expect.equal (call "GREATEST" [ VInt 1L; VNull ]) VNull "null propagates greatest"
                           Expect.equal (call "LEAST" [ VInt 1L; VNull ]) VNull "null propagates least"
-                          Expect.equal (call "GREATEST" [ VNull ]) VNull "single null greatest"
-                          Expect.equal (call "LEAST" [ VNull ]) VNull "single null least"
+                          for name in [ "GREATEST"; "LEAST" ] do
+                              for args in [ []; [ VNull ]; [ VInt 1L ] ] do
+                                  expectArityError name args
 
                       testCase "NULLIF nulls out equal arguments, passes through unequal ones"
                       <| fun _ ->
@@ -5192,21 +5200,14 @@ let tests =
 
                       testCase "REGEXP functions reject invalid arities before NULL propagation"
                       <| fun _ ->
-                          let expects name arguments =
-                              Expect.throwsC
-                                  (fun () -> call name arguments |> ignore)
-                                  (function
-                                  | Fsdb.Functions.SqlError(1582, _) -> ()
-                                  | other -> failtestf "expected 1582, got %A" other)
-
-                          expects "REGEXP_LIKE" [ VNull ]
-                          expects "REGEXP_LIKE" [ VNull; VNull; VNull; VNull ]
-                          expects "REGEXP_INSTR" [ VNull ]
-                          expects "REGEXP_INSTR" [ VNull; VNull; VNull; VNull; VNull; VNull; VNull ]
-                          expects "REGEXP_SUBSTR" [ VNull ]
-                          expects "REGEXP_SUBSTR" [ VNull; VNull; VNull; VNull; VNull; VNull ]
-                          expects "REGEXP_REPLACE" [ VNull; VNull ]
-                          expects "REGEXP_REPLACE" [ VNull; VNull; VNull; VNull; VNull; VNull; VNull ]
+                          expectArityError "REGEXP_LIKE" [ VNull ]
+                          expectArityError "REGEXP_LIKE" [ VNull; VNull; VNull; VNull ]
+                          expectArityError "REGEXP_INSTR" [ VNull ]
+                          expectArityError "REGEXP_INSTR" [ VNull; VNull; VNull; VNull; VNull; VNull; VNull ]
+                          expectArityError "REGEXP_SUBSTR" [ VNull ]
+                          expectArityError "REGEXP_SUBSTR" [ VNull; VNull; VNull; VNull; VNull; VNull ]
+                          expectArityError "REGEXP_REPLACE" [ VNull; VNull ]
+                          expectArityError "REGEXP_REPLACE" [ VNull; VNull; VNull; VNull; VNull; VNull; VNull ]
 
                       testCase "REGEXP functions support ICU character classes and line modes"
                       <| fun _ ->

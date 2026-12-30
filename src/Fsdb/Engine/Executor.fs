@@ -8976,7 +8976,8 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
         eval argument |> Result.map (Functions.weightString (keyCollation ctx source))
     | NamedFunction "IF" [ condition; whenTrue; whenFalse ] when Functions.isUnmodifiedBuiltinScalar "IF" ctx.Registry ->
         evalIfResult ctx expr condition whenTrue whenFalse eval
-    | FuncCall((ExtremumFunction extremum as name), arguments) when Functions.isUnmodifiedBuiltinScalar name ctx.Registry ->
+    | FuncCall((ExtremumFunction extremum as name), (_ :: _ :: _ as arguments))
+        when Functions.isUnmodifiedBuiltinScalar name ctx.Registry ->
         arguments
         |> traverse eval
         |> Result.bind (fun values ->
@@ -12004,6 +12005,11 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                 |> Option.exists (fun sourceQualifier ->
                     equalsIgnoreCase qualifier sourceQualifier && uniqueInnerColumn column)
             | _ -> Expression.children expression |> List.forall innerOnly
+        let canSkipExpression expression =
+            not (containsAggregateOrWindow outer.Registry expression)
+            && (Expression.collectSubqueries expression).IsEmpty
+            && (sourceContext.Value
+                |> Option.exists (fun context -> validateUnevaluatedExpression false context expression |> Result.isOk))
         let projectionIsSafe projection =
             if plainExistsProjection projection then true
             else
@@ -12013,11 +12019,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                     when equalsIgnoreCase qualifier sourceQualifier ->
                     uniqueInnerColumn column
                 | Col column, _ -> uniqueInnerColumn column
-                | expression, _ when not (containsAggregateOrWindow outer.Registry expression)
-                                     && (Expression.collectSubqueries expression).IsEmpty ->
-                    sourceContext.Value
-                    |> Option.exists (fun context -> validateExpressionInContext context expression |> Result.isOk)
-                | _ -> false
+                | expression, _ -> canSkipExpression expression
         let orderIsSafe (expression, _) =
             let aliases =
                 select.Projections
@@ -12031,13 +12033,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
             | QualifiedCol(qualifier, column), Some sourceQualifier
                 when equalsIgnoreCase qualifier sourceQualifier && uniqueInnerColumn column -> true
             | Col column, _ when uniqueInnerColumn column && not (shadowsAlias expression) -> true
-            | _ when not (shadowsAlias expression)
-                     && innerOnly expression
-                     && not (containsAggregateOrWindow outer.Registry expression)
-                     && (Expression.collectSubqueries expression).IsEmpty ->
-                sourceContext.Value
-                |> Option.exists (fun context -> validateExpressionInContext context expression |> Result.isOk)
-            | _ -> false
+            | _ -> not (shadowsAlias expression) && innerOnly expression && canSkipExpression expression
         let groupIsSafe expression =
             let aliases = select.Projections |> List.choose (fun projection -> projection.Alias)
             let groupExpression =
