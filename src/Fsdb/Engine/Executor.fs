@@ -11286,8 +11286,20 @@ and private canDiscardExistsGrouping registry (select: SelectStmt) =
     && not (select.OrderBy |> List.exists (fst >> usesGroups))
     && not (List.exists needsValidation select.GroupBy)
 
+// Without HAVING a wildcard in EXISTS occupies one position, even for
+// qualified stars. With HAVING the individual columns remain visible.
+and private existsScanInput (select: SelectStmt) =
+    let replaceStar (projection: Projection) =
+        match projection.Expression with
+        | Star _ -> Projection.withExpression (Lit(VInt 1L)) projection
+        | _ -> projection
+    if select.Having.IsNone && Projection.hasStar select.Projections then
+        { select with Distinct = false; Projections = List.map replaceStar select.Projections }
+    elif select.Distinct then { select with Distinct = false }
+    else select
+
 and private prepareExistsScan (outer: EvalContext) (select: SelectStmt) =
-    let input = if select.Distinct then { select with Distinct = false } else select
+    let input = existsScanInput select
     let positional = function Lit(VInt _ | VUInt _) -> true | _ -> false
     let needsBinding = not select.GroupBy.IsEmpty || List.exists (fst >> positional) select.OrderBy
     if not needsBinding || not select.Ctes.IsEmpty then Ok input
@@ -11295,7 +11307,7 @@ and private prepareExistsScan (outer: EvalContext) (select: SelectStmt) =
         match tryExpressionSourceContext outer select with
         | None -> Ok input
         | Some(columns, context) ->
-            let projections = expandOrderProjections columns context.Qualifiers select.Projections
+            let projections = expandOrderProjections columns context.Qualifiers input.Projections
             let checkPosition clause expression =
                 if positional expression && (tryProjectionAtPosition projections expression).IsNone then
                     Error(unknownColumnIn clause (SqlText.expression expression))
@@ -12016,7 +12028,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                 | Col column when aliases |> List.exists (equalsIgnoreCase column) -> true
                 | _ -> Expression.children expression |> List.exists shadowsAlias
             match expression, FromItem.tryQualifier source with
-            | Lit(VInt _ | VUInt _), _ -> false // Validate ordinals against the expanded projection.
+            | Lit(VInt _ | VUInt _), _ -> false // Validate positions against the EXISTS select list.
             | QualifiedCol(qualifier, column), Some sourceQualifier
                 when equalsIgnoreCase qualifier sourceQualifier && uniqueInnerColumn column -> true
             | Col column, _ when uniqueInnerColumn column && not (shadowsAlias expression) -> true

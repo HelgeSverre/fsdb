@@ -1651,7 +1651,17 @@ let tests =
                     "GROUP BY c.k ORDER BY c.missing", "c.missing", "order clause" ] do
                   let sql = offsetQuery "1" "" (clause + " LIMIT 1 OFFSET 1")
                   Expect.equal (runDefault store sql) (Err(1054, $"Unknown column '{name}' in '{location}'")) sql
-              expectOffsetHits store (offsetQuery "c.*" "" "GROUP BY 2 LIMIT 1 OFFSET 1") [ 2; 3; 4 ]
+
+          testCase "EXISTS counts each wildcard as one position unless HAVING needs its columns"
+          <| fun _ ->
+              let store = offsetTables ()
+              for projection in [ "*"; "c.*"; "other.*" ] do
+                  for clause, location in [ "GROUP BY", "group statement"; "ORDER BY", "order clause" ] do
+                      let sql = offsetQuery projection "" $"{clause} 2 LIMIT 1 OFFSET 1"
+                      Expect.equal (runDefault store sql) (Err(1054, $"Unknown column '2' in '{location}'")) sql
+                      expectOffsetHits store (offsetQuery projection "" $"{clause} 1 LIMIT 1 OFFSET 1") [ 2; 3; 4 ]
+              expectOffsetHits store (offsetQuery "c.*,c.id" "" "GROUP BY 2 LIMIT 1 OFFSET 1") [ 2; 3; 4 ]
+              expectOffsetHits store (offsetQuery "c.*" "" "HAVING 1 ORDER BY 2 LIMIT 1 OFFSET 1") [ 2; 3; 4 ]
 
           testCase "EXISTS binds grouping keys before dropping them or checking ORDER BY positions"
           <| fun _ ->
