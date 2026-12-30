@@ -158,11 +158,16 @@ type private CorrelatedSourceCandidate =
       SourceRows: Value[] list
       RangeAccesses: CorrelatedRangeAccess list }
 
+/// A range size is a match count only when the index covers every predicate.
+type private CorrelatedRangeCoverage =
+    | NeedsWhere
+    | FilteredRange
+    | CountedRange of int
+
 type private CorrelatedIntegerRangeLookup =
     { Columns: ColumnDef list
       Rows: Value[] seq
-      RowCount: int option
-      CoversWhere: bool }
+      Coverage: CorrelatedRangeCoverage }
 
 type private CorrelatedAggregateRange =
     { Lookup: CorrelatedIntegerRangeLookup
@@ -11681,13 +11686,11 @@ and private tryCorrelatedCount (outer: EvalContext) (select: SelectStmt) : Resul
             | Some count -> Some(Ok(VInt(int64 count)))
             | None ->
                 match rangeAccess () with
-                | Some lookup when lookup.CoversWhere ->
-                    let count =
-                        lookup.RowCount
-                        |> Option.map int64
-                        |> Option.defaultWith (fun () -> countRangeRows (fun _ -> true) lookup)
-                    Some(Ok(VInt count))
-                | Some lookup -> countRangeCandidates (fun _ -> true) lookup
+                | Some lookup ->
+                    match lookup.Coverage with
+                    | CountedRange count -> Some(Ok(VInt(int64 count)))
+                    | FilteredRange -> Some(Ok(VInt(countRangeRows (fun _ -> true) lookup)))
+                    | NeedsWhere -> countRangeCandidates (fun _ -> true) lookup
                 | None ->
                     tryCorrelatedSourceAccess IncludeTransientEquality outer.Store outer.Registry outer.DbName source select.Where (Some outer)
                     |> countCandidates (fun _ -> true)
@@ -11709,8 +11712,9 @@ and private tryCorrelatedCount (outer: EvalContext) (select: SelectStmt) : Resul
                     match rangeAccess (), source with
                     | Some lookup, _ ->
                         counter lookup.Columns |> Option.bind (fun countsRow ->
-                            if lookup.CoversWhere then Some(Ok(VInt(countRangeRows countsRow lookup)))
-                            else countRangeCandidates countsRow lookup)
+                            match lookup.Coverage with
+                            | CountedRange _ | FilteredRange -> Some(Ok(VInt(countRangeRows countsRow lookup)))
+                            | NeedsWhere -> countRangeCandidates countsRow lookup)
                     | None, FromTable table ->
                         // Grouping by owner first would discard the stored range
                         // cuts that COUNT(*) and other aggregates use.
@@ -11741,8 +11745,9 @@ and private tryFoldCorrelatedRangeAggregate (outer: EvalContext) (select: Select
 
                 let rows = range.Lookup.Rows
                 let filtered =
-                    if range.Lookup.CoversWhere then Ok(Seq.toList rows)
-                    else
+                    match range.Lookup.Coverage with
+                    | CountedRange _ | FilteredRange -> Ok(Seq.toList rows)
+                    | NeedsWhere ->
                         let matches = prepareWhereMatches context select.Where
                         rows
                         |> traverseSeq (fun row ->
@@ -12158,7 +12163,10 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                 tryCorrelatedEqualityCount outer source select.Where
                 |> Option.orElseWith (fun () ->
                     tryCorrelatedIntegerRangeAccess outer source select.Where
-                    |> Option.bind (fun lookup -> if lookup.CoversWhere then lookup.RowCount else None))
+                    |> Option.bind (fun lookup ->
+                        match lookup.Coverage with
+                        | CountedRange count -> Some count
+                        | FilteredRange | NeedsWhere -> None))
                 |> Option.map (fun count ->
                     let exists =
                         match countHaving with
@@ -23451,10 +23459,11 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
                         else
                             filtered
                             |> Seq.map (fun row -> Array.map (readProjectionColumn row) projection.PhysicalOutputs)
-                    { Columns = projection.OutputColumns
-                      Rows = rows
-                      RowCount = if filters.IsEmpty then Some count else None
-                      CoversWhere = covered })
+                    let coverage =
+                        if not covered then NeedsWhere
+                        elif filters.IsEmpty then CountedRange count
+                        else FilteredRange
+                    { Columns = projection.OutputColumns; Rows = rows; Coverage = coverage })
             | _ -> None)
     | _ -> None
 
