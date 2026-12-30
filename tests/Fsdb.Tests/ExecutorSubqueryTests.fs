@@ -1691,7 +1691,9 @@ let tests =
                     "LIMIT 0 OFFSET 1", []
                     "AND c.active=1 LIMIT 1 OFFSET 1", [ 3 ] ] do
                   expectOffsetHits store (offsetQuery "1" "" clause) hits
-              runDefault store ("INSERT INTO child VALUES " + ([ 100..399 ] |> List.map (sprintf "(%d,2,2,1)") |> String.concat ",")) |> ignore
+              let duplicates = [ 100..399 ] |> List.map (sprintf "(%d,2,2,1)") |> String.concat ","
+              let insert = "INSERT INTO child VALUES " + duplicates
+              TestSupport.Sql.expectOk (runDefault store insert) insert
               for clause in [ ""; "AND c.n BETWEEN 2 AND 3" ] do
                   let sql = offsetQuery "1" "" (clause + " LIMIT 1 OFFSET 301")
                   let _, examined = withExaminedRows (fun () -> expectOffsetHits store sql [ 2; 4 ])

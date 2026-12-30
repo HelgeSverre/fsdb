@@ -3812,6 +3812,12 @@ let private collectWindowFuncs (expr: Expr) : Expr list =
         expr
     |> List.rev
 
+let private containsAggregateOrWindow registry =
+    Expression.exists (function WindowOver _ -> true | node -> isAggregateCall registry node)
+
+let private hasAggregateOrWindowProjection registry (select: SelectStmt) =
+    select.Projections |> List.exists (_.Expression >> containsAggregateOrWindow registry)
+
 let private selectedWindows (select: SelectStmt) =
     (select.Projections |> List.collect (_.Expression >> collectWindowFuncs))
     @ (select.OrderBy |> List.collect (fst >> collectWindowFuncs))
@@ -5398,19 +5404,16 @@ let private scalarSubqueryMaterializes registry (select: SelectStmt) =
     || not select.Joins.IsEmpty
     || select.Having.IsSome
     || select.Rollup
-    || (select.Projections |> List.exists (fun { Expression = expression } ->
-        containsAggregate registry expression || not (collectWindowFuncs expression).IsEmpty))
+    || hasAggregateOrWindowProjection registry select
 
 let private selectHasMergeableShape registry (select: SelectStmt) =
     let hasInput =
         match select.From with
         | Some(FromTable table) when table.Database.IsNone && equalsIgnoreCase table.Table "DUAL" -> not select.Joins.IsEmpty
         | from -> from.IsSome
-    let groupedOrWindowed expression =
-        containsAggregate registry expression || not (collectWindowFuncs expression).IsEmpty
     hasInput && not select.Distinct && select.GroupBy.IsEmpty
     && select.Having.IsNone && select.Limit.IsNone && select.Windows.IsEmpty
-    && not (select.Projections |> List.exists (_.Expression >> groupedOrWindowed))
+    && not (hasAggregateOrWindowProjection registry select)
 
 let private projectionPreventsMerge registry expression =
     Expression.exists (function AssignUserVariable _ -> true | _ -> false) expression
@@ -5743,8 +5746,7 @@ and private selectProjectionColumns (store: Store) (dbName: string) (select: Sel
 let private selectRequiresMaterialization (body: SelectStmt) =
     body.Limit.IsSome || body.Offset.IsSome || body.Distinct
     || not body.GroupBy.IsEmpty || body.Having.IsSome || body.Rollup
-    || body.Projections |> List.exists (fun { Expression = expression } ->
-        containsAggregate Functions.builtins expression || not (collectWindowFuncs expression).IsEmpty)
+    || hasAggregateOrWindowProjection Functions.builtins body
 
 let private sourceForBody (body: SelectStmt) (source: ColumnSource) =
     match source with
@@ -11272,18 +11274,16 @@ and private validateExistsGroupingKey (context: EvalContext) projections key =
             resolveNamedProjection GroupStatement context.ColumnIndex context.Qualifiers projections name
             |> Result.map (function Some(_, projection) -> projection.Expression | None -> key)
         | _ -> resolveGroupByRef context.ColumnIndex projections key
-    resolved |> Result.bind (validateSkippedComparisonOperand { context with Clause = GroupStatement })
+    resolved |> Result.bind (validateUnevaluatedOperand { context with Clause = GroupStatement })
 
 // EXISTS discards DISTINCT and unused grouping. OFFSET then counts input
 // rows, including duplicates. Let the ordinary group validator diagnose
 // window functions and row constructors in a grouping key.
 and private canDiscardExistsGrouping registry (select: SelectStmt) =
-    let usesGroups expression =
-        containsAggregate registry expression || not (collectWindowFuncs expression).IsEmpty
     let needsValidation = Expression.exists (function Row _ | WindowOver _ -> true | _ -> false)
     not select.GroupBy.IsEmpty && select.Having.IsNone && not select.Rollup && select.Windows.IsEmpty
-    && not (select.Projections |> List.exists (_.Expression >> usesGroups))
-    && not (select.OrderBy |> List.exists (fst >> usesGroups))
+    && not (hasAggregateOrWindowProjection registry select)
+    && not (select.OrderBy |> List.exists (fst >> containsAggregateOrWindow registry))
     && not (List.exists needsValidation select.GroupBy)
 
 // Without HAVING a wildcard in EXISTS occupies one position, even for
@@ -12013,8 +12013,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                     when equalsIgnoreCase qualifier sourceQualifier ->
                     uniqueInnerColumn column
                 | Col column, _ -> uniqueInnerColumn column
-                | expression, _ when not (containsAggregate outer.Registry expression)
-                                     && (collectWindowFuncs expression).IsEmpty
+                | expression, _ when not (containsAggregateOrWindow outer.Registry expression)
                                      && (Expression.collectSubqueries expression).IsEmpty ->
                     sourceContext.Value
                     |> Option.exists (fun context -> validateExpressionInContext context expression |> Result.isOk)
@@ -12034,8 +12033,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
             | Col column, _ when uniqueInnerColumn column && not (shadowsAlias expression) -> true
             | _ when not (shadowsAlias expression)
                      && innerOnly expression
-                     && not (containsAggregate outer.Registry expression)
-                     && (collectWindowFuncs expression).IsEmpty
+                     && not (containsAggregateOrWindow outer.Registry expression)
                      && (Expression.collectSubqueries expression).IsEmpty ->
                 sourceContext.Value
                 |> Option.exists (fun context -> validateExpressionInContext context expression |> Result.isOk)
@@ -14212,7 +14210,7 @@ and private validateUnevaluatedExpression allowAggregates (context: EvalContext)
     |> Result.bind (fun () ->
         firstBindingError expression |> Option.map Error |> Option.defaultValue (Ok()))
 
-and private validateSkippedComparisonOperand context expression =
+and private validateUnevaluatedOperand context expression =
     let validateSubqueryWidth expected select =
         let scope = expressionSubqueryContext context select
         let validateFunction = validateFunctionName context.Registry context.DbName >> Result.mapError (Err >> InvalidDescription)
@@ -14287,7 +14285,7 @@ and private compareScalarOperands context op left leftValue right rightValue =
     | _ -> compare leftValue rightValue
 
 and private evalNullLeftComparison context operator left right =
-    validateSkippedComparisonOperand context right
+    validateUnevaluatedOperand context right
     |> Result.bind (fun () ->
         let leftColumn = tryDirectColumnForExpr context left |> Option.map snd
         let closedBound =
@@ -14728,12 +14726,6 @@ and private tryFullTextDrivenJoinOrder
     (select: SelectStmt)
     (matchingRows: unit -> int option)
     : (SelectStmt * string) option =
-    let projectionsAreScalar =
-        select.Projections
-        |> List.forall (fun { Expression = expression } ->
-            not (containsAggregate registry expression)
-            && (collectWindowFuncs expression).IsEmpty)
-
     let shapeAllowsReordering =
         not select.StraightJoin
         && not select.CalculateFoundRows
@@ -14745,7 +14737,7 @@ and private tryFullTextDrivenJoinOrder
         && select.Having.IsNone
         && select.Locking.IsEmpty
         && not select.Distinct
-        && projectionsAreScalar
+        && not (hasAggregateOrWindowProjection registry select)
         && selectJoinExpressions select |> List.forall (hasUnqualifiedReference >> not)
 
     match select.From, select.Joins, ownedNodes with
@@ -17116,8 +17108,7 @@ and private pushMaterializedCteCondition store registry dbName cte condition =
             forUnion && simpleScope && not select.Distinct && select.GroupBy.IsEmpty && select.Having.IsNone
             && select.Limit.IsNone && select.Offset.IsNone && select.Windows.IsEmpty
             && (select.Projections |> List.forall (fun projection ->
-                not (containsAggregate registry projection.Expression || projectionPreventsMerge registry projection.Expression)
-                && (collectWindowFuncs projection.Expression).IsEmpty))
+                not (containsAggregateOrWindow registry projection.Expression || projectionPreventsMerge registry projection.Expression)))
         match select.From with
         | None when constantBranch -> Some(false, inspectBranch true false select "" [])
         | Some(FromTable source) when constantBranch && source.Database.IsNone && equalsIgnoreCase source.Table "DUAL"
@@ -17587,9 +17578,7 @@ and private prepareRecursiveBranch
         && not select.Rollup
 
     let requiresGeneralEvaluation expression =
-        containsAggregate registry expression
-        || not (collectWindowFuncs expression).IsEmpty
-        || not (collectMatchAgainst expression).IsEmpty
+        containsAggregateOrWindow registry expression || not (collectMatchAgainst expression).IsEmpty
 
     let canPrepareRowLocal =
         hasDirectRecursiveSource
@@ -29300,12 +29289,6 @@ and private runFullTextSelect
                     | _ -> None
 
                 let streamedScoreColumn =
-                    let projectionsAreScalar =
-                        select.Projections
-                        |> List.forall (fun { Expression = expression } ->
-                            not (containsAggregate registry expression)
-                            && (collectWindowFuncs expression).IsEmpty)
-
                     let onlyBasePredicate =
                         sourcePredicates
                         |> Map.forall (fun qualifier _ -> qualifier = baseKey)
@@ -29317,7 +29300,7 @@ and private runFullTextSelect
                         && select.Having.IsNone
                         && select.Locking.IsEmpty
                         && not select.Distinct
-                        && projectionsAreScalar
+                        && not (hasAggregateOrWindowProjection registry select)
                         && onlyBasePredicate
                         && (select.Joins.IsEmpty
                             || innerJoinChainPreservesLeftOrder store sources fromItem select.Joins)
@@ -34622,8 +34605,7 @@ let private joinedDeleteViewReads store registry canMerge schema select =
                 hasSource query && not query.StraightJoin && not query.Rollup
                 && query.Having.IsNone && query.Windows.IsEmpty && query.Limit.IsNone && query.Offset.IsNone
                 && (query.Where |> Option.forall canBeTrue)
-                && (selectJoinExpressions query |> List.forall (fun value ->
-                    not (containsAggregate registry value) && (collectWindowFuncs value).IsEmpty))
+                && not (selectJoinExpressions query |> List.exists (containsAggregateOrWindow registry))
         let admit query =
             flattened.Add query |> ignore
         let admitsMembership value query =
