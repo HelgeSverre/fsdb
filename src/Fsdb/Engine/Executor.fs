@@ -1032,6 +1032,10 @@ type private CorrelatedNumericWarningState =
     | Pending of target: string * texts: string list
     | Reported
 
+type private CountCondition =
+    { StableAt: int
+      Matches: int * int -> bool }
+
 type private HavingCountSelects =
     { Nullable: SelectStmt
       Matched: SelectStmt
@@ -11862,69 +11866,55 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
         | Lit(VInt value) -> Some(decimal value)
         | Lit(VUInt value) -> Some(decimal value)
         | _ -> None
-    let countComparison = function
-        | Eq -> Some(fun (left: decimal) right -> left = right)
-        | Neq -> Some(fun (left: decimal) right -> left <> right)
-        | Lt -> Some(fun (left: decimal) right -> left < right)
-        | Lte -> Some(fun (left: decimal) right -> left <= right)
-        | Gt -> Some(fun (left: decimal) right -> left > right)
-        | Gte -> Some(fun (left: decimal) right -> left >= right)
-        | _ -> None
-    // Across multiple groups, a total count is valid only when every
-    // positive group size gives the same HAVING result.
+    // Once both counts reach StableAt, further matches cannot change
+    // the predicate. Keep one row to distinguish an absent group.
+    let condition threshold predicate =
+        { StableAt = int (max 1M (min threshold (decimal System.Int32.MaxValue)))
+          Matches = predicate }
+    let comparison operator count literal =
+        integerLiteral literal
+        |> Option.bind (fun bound ->
+            let compare threshold test =
+                condition threshold (fun counts -> test (decimal (countValue count counts)) bound) |> Some
+            match operator with
+            | Eq -> compare (bound + 1M) (=)
+            | Neq -> compare (bound + 1M) (<>)
+            | Lt -> compare bound (<)
+            | Lte -> compare (bound + 1M) (<=)
+            | Gt -> compare (bound + 1M) (>)
+            | Gte -> compare bound (>=)
+            | _ -> None)
     let rec countHaving = function
         | Not expression ->
             countHaving expression
-            |> Option.map (fun (predicate, groupedSafe) -> (fun counts -> not (predicate counts)), groupedSafe)
+            |> Option.map (fun test -> { test with Matches = test.Matches >> not })
         | IsTrue count when supportedCount count ->
-            Some((fun counts -> countValue count counts > 0), not (isNullableCount count))
+            Some(condition 1M (fun counts -> countValue count counts > 0))
         | IsFalse count when supportedCount count ->
-            Some((fun counts -> countValue count counts = 0), not (isNullableCount count))
+            Some(condition 1M (fun counts -> countValue count counts = 0))
         | Between(count, lower, upper) when supportedCount count ->
             match integerLiteral lower, integerLiteral upper with
             | Some lower, Some upper ->
                 let predicate counts =
                     let value = decimal (countValue count counts)
                     value >= lower && value <= upper
-                Some(predicate, not (isNullableCount count) && (upper < 1M || lower > upper))
+                Some(condition (if lower > upper then 1M else upper + 1M) predicate)
             | _ -> None
         | In(count, candidates) when supportedCount count ->
-            let bounds = candidates |> List.map integerLiteral
-            if bounds |> List.exists Option.isNone then None
-            else
-                let bounds = bounds |> List.choose id
-                let predicate counts = bounds |> List.contains (decimal (countValue count counts))
-                Some(predicate, not (isNullableCount count) && (bounds |> List.forall (fun bound -> bound < 1M)))
-        | BinOp(And, left, right) ->
+            candidates |> List.map integerLiteral |> tryAllSome
+            |> Option.map (fun bounds ->
+                let largest = List.fold max 0M bounds
+                condition (largest + 1M) (fun counts -> List.contains (decimal (countValue count counts)) bounds))
+        | BinOp((And | Or) as op, left, right) ->
             match countHaving left, countHaving right with
-            | Some(leftPredicate, leftGroupedSafe), Some(rightPredicate, rightGroupedSafe) ->
-                Some((fun counts -> leftPredicate counts && rightPredicate counts), leftGroupedSafe && rightGroupedSafe)
+            | Some a, Some b ->
+                let predicate counts =
+                    if op = And then a.Matches counts && b.Matches counts
+                    else a.Matches counts || b.Matches counts
+                Some { StableAt = max a.StableAt b.StableAt; Matches = predicate }
             | _ -> None
-        | BinOp(Or, left, right) ->
-            match countHaving left, countHaving right with
-            | Some(leftPredicate, leftGroupedSafe), Some(rightPredicate, rightGroupedSafe) ->
-                Some((fun counts -> leftPredicate counts || rightPredicate counts), leftGroupedSafe && rightGroupedSafe)
-            | _ -> None
-        | BinOp(operator, count, bound) when supportedCount count ->
-            countComparison operator
-            |> Option.bind (fun compare ->
-                integerLiteral bound
-                |> Option.map (fun bound ->
-                    let predicate counts = compare (decimal (countValue count counts)) bound
-                    predicate,
-                    (not (isNullableCount count)
-                     && bound <= 1M
-                     && predicate (1, 1) = predicate (2, 2))))
-        | BinOp(operator, bound, count) when supportedCount count ->
-            countComparison operator
-            |> Option.bind (fun compare ->
-                integerLiteral bound
-                |> Option.map (fun bound ->
-                    let predicate counts = compare bound (decimal (countValue count counts))
-                    predicate,
-                    (not (isNullableCount count)
-                     && bound <= 1M
-                     && predicate (1, 1) = predicate (2, 2))))
+        | BinOp(operator, count, bound) when supportedCount count -> comparison operator count bound
+        | BinOp(operator, bound, count) when supportedCount count -> comparison (reverseComparison operator) count bound
         | _ -> None
     let countHaving = select.Having |> Option.bind countHaving
     let membershipHaving = select.Having.IsNone || countHaving.IsSome
@@ -12003,10 +11993,10 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                         when matched <= int64 System.Int32.MaxValue
                              && nonNull <= int64 System.Int32.MaxValue ->
                         countHaving
-                        |> Option.map (fun (predicate, _) ->
+                        |> Option.map (fun condition ->
                             Ok(boolToValue
                                 ((select.GroupBy.IsEmpty || matched > 0L)
-                                 && predicate (int matched, int nonNull))))
+                                 && condition.Matches (int matched, int nonNull))))
                     | _ -> None))
 
     match select.From with
@@ -12115,7 +12105,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                     | expression -> groupIsSafe expression))
         let groupedCountIsSafe () =
             select.GroupBy.IsEmpty
-            || (nullableCountArgument.IsNone && (countHaving |> Option.forall snd))
+            || (nullableCountArgument.IsNone && (countHaving |> Option.forall (fun test -> test.StableAt = 1)))
             || (match FromItem.tryQualifier source with
                 | None -> false
                 | Some qualifier ->
@@ -12198,8 +12188,8 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
             | None ->
                 let fromCount count =
                     match countHaving with
-                    | Some(predicate, _) ->
-                        (select.GroupBy.IsEmpty || count > 0) && predicate (count, count)
+                    | Some condition ->
+                        (select.GroupBy.IsEmpty || count > 0) && condition.Matches (count, count)
                     | None -> count > offset
 
                 tryCorrelatedEqualityCount outer source select.Where
@@ -12209,11 +12199,12 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                     |> Option.bind (fun lookup ->
                         match lookup.Coverage with
                         | CountedRange count -> Some(fromCount count)
-                        | FilteredRange when select.Having.IsNone ->
-                            // OFFSET skips qualifying rows, including duplicates. Only
-                            // the next match matters, regardless of its sort position.
-                            Some(Seq.tryItem offset lookup.Rows |> Option.isSome)
-                        | FilteredRange | NeedsWhere -> None))
+                        | FilteredRange ->
+                            match countHaving with
+                            | Some condition ->
+                                lookup.Rows |> Seq.truncate condition.StableAt |> Seq.length |> fromCount |> Some
+                            | None -> Some(Seq.tryItem offset lookup.Rows |> Option.isSome)
+                        | NeedsWhere -> None))
                 |> Option.map (boolToValue >> Ok)
     | Some _ when not select.Joins.IsEmpty && membershipShape ->
         nullableCountArgument |> Option.bind tryNullableHavingMembership
@@ -23353,15 +23344,17 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
                 Option.map2 (fun lower upper -> { Column = name; Lower = lower; Upper = upper })
                     (translate range.Lower) (translate range.Upper)
 
-            let bound = function
+            let equalityBound = function
                 | LiteralValue((VInt _ | VUInt _) as value) -> Some value
                 | (Col _ | QualifiedCol _) as expression ->
                     tryCorrelatedOuterValue scope outer expression
-                    |> Option.filter (function VInt _ | VUInt _ -> true | _ -> false)
+                    |> Option.filter (function VInt _ | VUInt _ | VNull -> true | _ -> false)
                 | BinOp((Add | Sub), (Col _ | QualifiedCol _), LiteralValue(VInt _)) as expression ->
                     tryCorrelatedOuterValue scope outer expression
                     |> Option.filter (function VInt _ -> true | _ -> false)
                 | _ -> None
+
+            let rangeBound expression = equalityBound expression |> Option.filter ((<>) VNull)
 
             let outerInteger expression =
                 tryCorrelatedOuterValue scope outer expression
@@ -23411,7 +23404,7 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
                 equalities
                 |> List.map (fun expr ->
                     let pin =
-                        tryEqualityPredicate innerKey bound expr
+                        tryEqualityPredicate innerKey equalityBound expr
                         |> Option.bind (fun ((name, offset), value) -> storedBound offset value |> Option.map (fun value -> name, value))
                         |> Option.orElseWith (fun () -> textPin expr)
                     expr, pin)
@@ -23430,7 +23423,7 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
             let classified =
                 ranges @ unpinned
                 |> List.map (fun predicate ->
-                    match rangePredicatesFor innerKey bound predicate |> List.map storedInterval |> tryAllSome with
+                    match rangePredicatesFor innerKey rangeBound predicate |> List.map storedInterval |> tryAllSome with
                     | None | Some [] ->
                         trySilentIntegerFilter readFilterColumn filterBound predicate
                         |> Option.map (fun keep -> [], Some keep)

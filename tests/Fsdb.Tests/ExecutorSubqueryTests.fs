@@ -20,6 +20,16 @@ let private offsetTables () =
     execute "INSERT INTO child VALUES(10,1,1,1),(20,2,2,1),(21,2,2,0),(30,3,1,1),(31,3,2,1),(32,3,3,1),(40,NULL,1,0),(41,NULL,2,1)"
     store
 
+let private filteredOffsetTables () =
+    let store = offsetTables ()
+    let children =
+        [ 100..399 ]
+        |> List.map (fun id -> $"({id},2,{id},{1 - id % 2})")
+        |> String.concat ","
+    let insert = "INSERT INTO child VALUES " + children
+    TestSupport.Sql.expectOk (runDefault store insert) insert
+    store
+
 let private offsetQuery projection hint clause =
     $"SELECT p.id,EXISTS(SELECT {projection} FROM child c {hint} WHERE c.k=p.k {clause}) AS hit FROM parent p ORDER BY p.id"
 
@@ -1737,14 +1747,7 @@ let tests =
 
           testCase "filtered EXISTS stops after the first match past the offset"
           <| fun _ ->
-              let store = offsetTables ()
-              let children =
-                  [ 100..399 ]
-                  |> List.map (fun id -> $"({id},2,{id},{1 - id % 2})")
-                  |> String.concat ","
-              let insert = "INSERT INTO child VALUES " + children
-              TestSupport.Sql.expectOk (runDefault store insert) insert
-
+              let store = filteredOffsetTables ()
               let query filter skip =
                   offsetQuery "1" "" $"AND c.n>=2 AND {filter} ORDER BY c.id DESC LIMIT 1 OFFSET {skip}"
               for filter in [ "c.active=1"; "c.active IN (1)"; "c.active>0"; "c.active=p.k-1" ] do
@@ -1754,6 +1757,28 @@ let tests =
                   let _, examined = withExaminedRows (fun () -> expectOffsetHits store sql [ 2; 4 ])
                   Expect.isGreaterThan examined 6L "the slow log includes the inner candidates"
                   Expect.isLessThan examined 60L sql
+
+          testCase "filtered EXISTS stops once more rows cannot change HAVING COUNT"
+          <| fun _ ->
+              let store = filteredOffsetTables ()
+              let query grouping predicate =
+                  offsetQuery "1" "" $"AND c.n>=2 AND c.active=1 {grouping} HAVING {predicate}"
+              for grouping in [ ""; "GROUP BY c.k" ] do
+                  for predicate, hits in
+                      [ "COUNT(*)>=3", [ 2; 4 ]
+                        "3<=COUNT(*)", [ 2; 4 ]
+                        "COUNT(*)=2", [ 3 ]
+                        "COUNT(*) BETWEEN 2 AND 4", [ 3 ]
+                        "COUNT(*)=2 AND COUNT(*)<=3", [ 3 ]
+                        "COUNT(*) IN (0,1,3)", (if grouping = "" then [ 0; 1; 5 ] else [])
+                        "COUNT(*)=0", (if grouping = "" then [ 0; 1; 5 ] else []) ] do
+                      let sql = query grouping predicate
+                      let _, examined = withExaminedRows (fun () -> expectOffsetHits store sql hits)
+                      Expect.isGreaterThan examined 6L "count the candidates examined before the cutoff"
+                      Expect.isLessThan examined 60L sql
+                  expectOffsetHits store (query grouping "COUNT(*)=151") [ 2; 4 ]
+                  expectOffsetHits store (query grouping "COUNT(*)=150") []
+              expectOffsetHits store (query "GROUP BY c.n" "COUNT(*)>=3") []
 
           testCase "filtered EXISTS preserves a collated text prefix and skips NULL equality keys"
           <| fun _ ->
