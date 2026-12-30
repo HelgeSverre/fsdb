@@ -4300,7 +4300,7 @@ let private withSystemViewLabels dbName columnIndex qualifiers (select: SelectSt
         { select with Projections = List.map label select.Projections }
 
 /// A computed match ends the search; different source columns encountered earlier are ambiguous.
-let private resolveOrderProjection columnIndex qualifiers (projections: Projection list) name =
+let private resolveNamedProjection clause columnIndex qualifiers (projections: Projection list) name =
     let rec choose position candidate = function
         | [] -> Ok candidate
         | projection :: rest when not (equalsIgnoreCase (projectionLabel projection) name) -> choose (position + 1) candidate rest
@@ -4310,8 +4310,10 @@ let private resolveOrderProjection columnIndex qualifiers (projections: Projecti
             | Some _, None -> choose (position + 1) (Some(position, projection)) rest
             | Some identity, Some(_, previous) when projectionColumnIdentity columnIndex qualifiers previous = Some identity ->
                 choose (position + 1) candidate rest
-            | _ -> Error(1052, sprintf "Column '%s' in order clause is ambiguous" name)
+            | _ -> Error(1052, sprintf "Column '%s' in %s is ambiguous" name (clauseLabel clause))
     choose 0 None projections
+
+let private resolveOrderProjection = resolveNamedProjection OrderClause
 
 // MySQL's window alias diagnostic ends with a stray apostrophe.
 let private windowAliasError name =
@@ -11261,9 +11263,29 @@ and private evalRowOperand (ctx: EvalContext) (expr: Expr) : Result<RowOperand, 
         evalExpr ctx expr
         |> Result.map (fun value -> RowScalar(expr, tryColumnDefForExpr ctx expr, value))
 
-// EXISTS discards DISTINCT and grouping that no aggregate, HAVING, window
-// or rollup needs. OFFSET counts the input rows in these cases. Bind the
-// grouping keys first so an invalid reference still reaches the normal error.
+// GROUP BY resolves input columns before aliases. Aliases still need the
+// same ambiguity checks as ORDER BY, even when a group will be discarded.
+and private validateExistsGroupingKey (context: EvalContext) projections key =
+    let resolved =
+        match key with
+        | Col name when not (Map.containsKey (name.ToLowerInvariant()) context.ColumnIndex) ->
+            resolveNamedProjection GroupStatement context.ColumnIndex context.Qualifiers projections name
+            |> Result.map (function Some(_, projection) -> projection.Expression | None -> key)
+        | _ -> resolveGroupByRef context.ColumnIndex projections key
+    resolved |> Result.bind (validateSkippedComparisonOperand { context with Clause = GroupStatement })
+
+// EXISTS discards DISTINCT and unused grouping. OFFSET then counts input
+// rows, including duplicates. Let the ordinary group validator diagnose
+// window functions and row constructors in a grouping key.
+and private canDiscardExistsGrouping registry (select: SelectStmt) =
+    let usesGroups expression =
+        containsAggregate registry expression || not (collectWindowFuncs expression).IsEmpty
+    let needsValidation = Expression.exists (function Row _ | WindowOver _ -> true | _ -> false)
+    not select.GroupBy.IsEmpty && select.Having.IsNone && not select.Rollup && select.Windows.IsEmpty
+    && not (select.Projections |> List.exists (_.Expression >> usesGroups))
+    && not (select.OrderBy |> List.exists (fst >> usesGroups))
+    && not (List.exists needsValidation select.GroupBy)
+
 and private prepareExistsScan (outer: EvalContext) (select: SelectStmt) =
     let input = if select.Distinct then { select with Distinct = false } else select
     let positional = function Lit(VInt _ | VUInt _) -> true | _ -> false
@@ -11274,29 +11296,20 @@ and private prepareExistsScan (outer: EvalContext) (select: SelectStmt) =
         | None -> Ok input
         | Some(columns, context) ->
             let projections = expandOrderProjections columns context.Qualifiers select.Projections
-            let invalidPosition clause expression =
+            let checkPosition clause expression =
                 if positional expression && (tryProjectionAtPosition projections expression).IsNone then
-                    Some(unknownColumnIn clause (SqlText.expression expression))
-                else None
-            let error =
-                select.GroupBy |> List.tryPick (invalidPosition GroupStatement)
-                |> Option.orElseWith (fun () -> select.OrderBy |> List.tryPick (fst >> invalidPosition OrderClause))
-            match error with
-            | Some error -> Error error
-            | None ->
-                let usesGroups expression =
-                    containsAggregate outer.Registry expression || not (collectWindowFuncs expression).IsEmpty
-                let validKey key =
-                    resolveGroupByRef context.ColumnIndex projections key
-                    |> Result.bind (validateUnevaluatedExpression false { context with Clause = GroupStatement })
-                    |> Result.isOk
-                let discardGroups =
-                    not select.GroupBy.IsEmpty && select.Having.IsNone && not select.Rollup && select.Windows.IsEmpty
-                    && not (select.Projections |> List.exists (_.Expression >> usesGroups))
-                    && not (select.OrderBy |> List.exists (fst >> usesGroups))
-                    && List.forall validKey select.GroupBy
-                if discardGroups then Ok { input with GroupBy = [] }
-                else Ok input
+                    Error(unknownColumnIn clause (SqlText.expression expression))
+                else Ok()
+            let discardGroups = canDiscardExistsGrouping outer.Registry select
+            let checkKey key =
+                checkPosition GroupStatement key
+                |> Result.bind (fun () ->
+                    if discardGroups then validateExistsGroupingKey context projections key else Ok())
+            projections
+            |> traverse (_.Expression >> validateExpressionInContext { context with Clause = FieldList })
+            |> Result.bind (fun _ -> traverse checkKey select.GroupBy)
+            |> Result.bind (fun _ -> traverse (fst >> checkPosition OrderClause) select.OrderBy)
+            |> Result.map (fun _ -> if discardGroups then { input with GroupBy = [] } else input)
 
 and private existsScan (ctx: EvalContext) (select: SelectStmt) =
     let memo = (currentStatementMemo ()).ExistsScans

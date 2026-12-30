@@ -1653,6 +1653,23 @@ let tests =
                   Expect.equal (runDefault store sql) (Err(1054, $"Unknown column '{name}' in '{location}'")) sql
               expectOffsetHits store (offsetQuery "c.*" "" "GROUP BY 2 LIMIT 1 OFFSET 1") [ 2; 3; 4 ]
 
+          testCase "EXISTS binds grouping keys before dropping them or checking ORDER BY positions"
+          <| fun _ ->
+              let store = offsetTables ()
+              for projection, clause, expected in
+                  [ "1", "ROW_NUMBER() OVER (ORDER BY c.n)", Err(3593, "You cannot use the window function 'row_number' in this context.'")
+                    "1", "(c.n,p.id)", Err(1241, "Operand should contain 1 column(s)")
+                    "1", "(SELECT c.n,c.id)", Err(1241, "Operand should contain 1 column(s)")
+                    "1", "MAX(c.n)", Err(1111, "Invalid use of group function")
+                    "1", "c.missing ORDER BY 2", Err(1054, "Unknown column 'c.missing' in 'group statement'")
+                    "1", "c.missing,2", Err(1054, "Unknown column 'c.missing' in 'group statement'")
+                    "missing", "2", Err(1054, "Unknown column 'missing' in 'field list'")
+                    "c.n AS x,c.id AS x", "x", Err(1052, "Column 'x' in group statement is ambiguous") ] do
+                  let sql = offsetQuery projection "" $"GROUP BY {clause} LIMIT 1 OFFSET 1"
+                  Expect.equal (runDefault store sql) expected sql
+              let aliases = offsetQuery "c.n AS x,c.n AS x" "" "GROUP BY x LIMIT 1 OFFSET 1"
+              expectOffsetHits store aliases [ 2; 3; 4 ]
+
           testCase "EXISTS offset compares a complete key or interval count with the literal skip"
           <| fun _ ->
               let store = offsetTables ()
