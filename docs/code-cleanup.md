@@ -507,3 +507,44 @@ and its tests. They leave the embedding API and disk format unchanged.
 | Allocations | The existing renamed composite range test kept its 4,000,000-byte limit. In a fresh Debug F# Interactive process the first call allocated 3,960,416 bytes, followed by five calls at 3,932,248 bytes. Each returned 300. |
 | Local regression suite | `just check` passed all 4,482 tests with no skips or build warnings. The final engine replayed the earlier result and concurrency fixtures in memory and with a fresh WAL directory. |
 | Packages and contracts | The local package consumer returned 42. All four torture scenarios passed. The contracts command exited 2 on both builds with the same nine identifier-case differences in 19,207 steps after generated schema names were normalized. |
+
+## Grouped EXISTS and filtered counts
+
+This review starts at clean `d8282649`. It covers the private SQL
+executor in `src/Fsdb/Engine/Executor.fs` and the SQL regressions in
+`tests/Fsdb.Tests/ExecutorSubqueryTests.fs`. The observable interfaces
+are SQL rows, errors, warnings and rows examined. Transactions, index
+storage, other aggregates, wire metadata and public .NET APIs are
+unchanged. The [baseline checks](https://github.com/HelgeSverre/fsdb/actions/runs/52858855514)
+passed. A clean local build passed the correlated tests before edits.
+
+### Binding and membership
+
+| State and owner | Input and guard | Effect and next state | Evidence |
+| --- | --- | --- | --- |
+| B1. Group validation | A conjunct equates a local column to a constant or an expression with an outer reference | The column can appear outside an aggregate. A variable or volatile function alone cannot establish the dependency. A disjunction or null-safe equality cannot establish it either. | Projected key regression |
+| B2. Scan binding | A correlated EXISTS with HAVING needs the general executor | Resolve projections and WHERE before the group checks. Bind sort keys and match nested operands before removing an irrelevant grouped sort. Keep windows and rollups on the general path. Only a successful preparation enters the statement memo. | Grouped sort regression |
+| C1. Count planning | A supported integer comparison over COUNT has a literal bound | At the cutoff, adding rows cannot change the result. Strict and inclusive comparisons differ by one. Negation preserves the cutoff and a compound predicate takes the larger cutoff. | Count boundary matrix |
+| C2. Range evaluation | A probe for this outer row supplies an exact count, silently filtered candidates or a predicate requiring ordinary evaluation | Use the exact count, consume qualifying rows up to C1's cutoff, or fall back respectively. A null equality key cannot match. Range endpoints retain their separate null rule. | Filtered count regression and slow log |
+| C3. Group existence | The positive group sizes agree, or an equality pins the grouping key | An empty grouped input never passes. An ungrouped aggregate tests zero. Nullable counts still need the separate non-null count. Multiple variable groups keep full evaluation. | Grouped and ungrouped predicates, nullable and varying-key controls |
+
+Each iterator belongs to one probe. It counts examined candidates before
+filtering, checks cancellation while reading and releases the enumerator
+on completion or early exit. No partial count enters the statement memo.
+A repeated key receives a new iterator. Existing read-view and locking
+guards still select the ordinary executor.
+
+### Findings and checks
+
+| Case | Reproduction and impact | Resolution |
+| --- | --- | --- |
+| B1 | A projected `c.k` with `c.k=p.k` and `HAVING COUNT(*)>0` raised 1140 or 1055. A comparison to RAND() incorrectly passed. | `eb4d465c` corrects grouping eligibility. The first regression failed with 1140 before the change. |
+| B2 | Grouping by `c.n` and sorting on `c.id` raised 1055. The query can test membership without ordering. | `de236ecd` validates before dropping the sort. The regression failed with 1055 before the change. |
+| C1–C3 | `HAVING COUNT(*)>=3` examined 614 rows. Even after bounding the count, a null integer key and a metadata probe each scanned all 308 children for the grouped variant. | `524fea48` cuts both queries to 18 reads. `77671f07` also handles boolean and null-safe tests on COUNT. |
+| B2, operand shape | `ORDER BY (c.n,c.id)=(1,2)` raised 1055. Comparing nested tuples with different inner widths requires 1241. | `2ab01bf2` matches MySQL on 25 flat and 24 nested cases and 162 commands checking effects. Division, casts, assignments and multirow scalar subqueries in discarded sort keys are not executed. |
+
+The correctness review covered binding, range execution and SQL consumers
+at `d8282649`. Checks at `524fea48` prompted the sort-effect and operand
+shape comparisons. At `2ab01bf2`, `just test --filter-test-list 'correlated subqueries' --sequenced --no-spinner`
+passed all 127 cases in Debug on macOS arm64, SDK 10.0.401. The compiled
+`Fsdb.dll` had SHA-256 `80865ed98935cfe6c4e6fc6ef192080bcc6de981097521f63f1edf6692ddf99c`.
