@@ -1738,10 +1738,19 @@ let tests =
               let store = offsetTables ()
               let ordered order =
                   offsetQuery "1" "" $"AND c.n>=2 AND c.active=1 GROUP BY c.n HAVING COUNT(*)>0 ORDER BY {order} LIMIT 1 OFFSET 1"
-              for key in [ "c.id DESC"; "c.id+SUM(c.n)"; "c.id DESC,c.k" ] do
+              for key in
+                  [ "c.id DESC"; "c.id+SUM(c.n)"; "c.id DESC,c.k"
+                    "(SELECT x.id FROM child x)"; "(c.n,c.id)=(1,2)"; "(c.n,c.id) IN ((1,2),(3,4))"
+                    "((c.n,c.id),c.n)=((1,2),3)" ] do
                   expectOffsetHits store (ordered key) [ 3 ]
-              for key, code in [ "c.missing", 1054; "2", 1054; "(c.id,c.n)", 1241; "bad_func(c.id)", 1305 ] do
+              let _, warnings = Fsdb.Diagnostics.capture (fun () -> expectOffsetHits store (ordered "1/0") [ 3 ])
+              Expect.isEmpty warnings "MySQL does not evaluate the discarded sort key"
+              for key, code in
+                  [ "c.missing", 1054; "2", 1054; "bad_func(c.id)", 1305; "SUM(SUM(c.id))", 1111
+                    "(c.id,c.n)", 1241; "(c.n,c.id)+1", 1241; "(SELECT x.id,x.n FROM child x)", 1241 ] do
                   TestSupport.Sql.expectError code (runDefault store (ordered key)) key
+              for key in [ "(c.n,c.id)=(1,2,3)"; "(c.n,c.id) IN (1,2)"; "((c.n,c.id),1)=(1,2)" ] do
+                  Expect.equal (runDefault store (ordered key)) (Err(1241, "Operand should contain 2 column(s)")) key
               let missing = offsetQuery "c.active" "" "AND c.k=p.missing GROUP BY c.n HAVING COUNT(*)>0"
               TestSupport.Sql.expectError 1054 (runDefault store missing) missing
 
@@ -1776,6 +1785,7 @@ let tests =
                         "COUNT(*) IS NOT NULL", List.sort (emptyHits @ [ 2; 3; 4 ])
                         "COUNT(*) BETWEEN 2 AND 4", [ 3 ]
                         "COUNT(*)=2 AND COUNT(*)<=3", [ 3 ]
+                        "COUNT(*)=0 OR COUNT(*)>=3", List.sort (emptyHits @ [ 2; 4 ])
                         "COUNT(*) IN (0,1,3)", emptyHits
                         "COUNT(*)=0", emptyHits ] do
                       let sql = query grouping predicate

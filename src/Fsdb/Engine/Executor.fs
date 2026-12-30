@@ -7654,6 +7654,11 @@ type private RowOperand =
     | RowScalar of expression: Expr * column: ColumnDef option * value: Value
     | RowValues of RowOperand list
 
+type private OperandShape =
+    | ScalarShape
+    | TupleShape of OperandShape list
+    | UnknownShape
+
 let private rowOperandWidth = function
     | RowScalar _ -> 1
     | RowValues values -> values.Length
@@ -11311,12 +11316,8 @@ and private existsScanInput (select: SelectStmt) =
 // A sort cannot change how many groups survive HAVING and OFFSET. MySQL
 // binds its keys before removing it, so the names and widths still matter.
 and private discardGroupedExistsOrder (context: EvalContext) projections (select: SelectStmt) =
-    let requiresRows (key, _) =
-        match key with
-        | Row _ -> false
-        | _ -> Expression.exists (function Row _ | WindowOver _ -> true | _ -> false) key
     if select.OrderBy.IsEmpty || select.GroupBy.IsEmpty || select.Having.IsNone
-       || select.Rollup || not select.Windows.IsEmpty || List.exists requiresRows select.OrderBy then
+       || select.Rollup || not select.Windows.IsEmpty || not (selectedWindows select).IsEmpty then
         Ok select
     else
         let columns, qualifiers = context.ColumnIndex, context.Qualifiers
@@ -11330,10 +11331,7 @@ and private discardGroupedExistsOrder (context: EvalContext) projections (select
                     |> Option.defaultValue column
                 | key -> bindOrderExpression columns qualifiers projections key
             validateUnevaluatedOperand { context with Clause = OrderClause } bound
-            |> Result.bind (fun () ->
-                match bound with
-                | Row _ -> Error(1241, "Operand should contain 1 column(s)")
-                | _ -> validateAggregate (index, bound))
+            |> Result.bind (fun () -> validateAggregate (index, bound))
         validateOrderAliases columns qualifiers projections select.OrderBy
         |> Result.bind (fun () -> select.OrderBy |> List.indexed |> traverse checkKey)
         |> Result.map (fun _ -> { select with OrderBy = [] })
@@ -14249,29 +14247,45 @@ and private validateUnevaluatedExpression allowAggregates (context: EvalContext)
         firstBindingError expression |> Option.map Error |> Option.defaultValue (Ok()))
 
 and private validateUnevaluatedOperand context expression =
-    let validateSubqueryWidth expected select =
+    let subqueryShape select =
         let scope = expressionSubqueryContext context select
         let validateFunction = validateFunctionName context.Registry context.DbName >> Result.mapError (Err >> InvalidDescription)
         match describeQueryColumnsInScope context.Store context.Registry context.DbName (QueryBody(PlainSelect select)) (Some scope) validateFunction with
-        | Ok columns when columns.Length <> expected -> Error(1241, sprintf "Operand should contain %d column(s)" expected)
+        | Ok [ _ ] -> Ok ScalarShape
+        | Ok columns -> Ok(TupleShape(List.replicate columns.Length ScalarShape))
         | Error(InvalidDescription(Err(code, message))) -> Error(code, message)
-        | _ -> Ok()
+        | _ -> Ok UnknownShape
 
-    let rec validateNestedWidths = function
-        | Subquery select -> validateSubqueryWidth 1 select
-        | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq), (Row items as row), Subquery select)
-        | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq), Subquery select, (Row items as row)) ->
-            validateSubqueryWidth items.Length select |> Result.bind (fun () -> validateNestedWidths row)
-        | nested -> Expression.children nested |> traverse validateNestedWidths |> Result.map ignore
+    // Comparisons and IN take their expected shape from the left operand.
+    // Describing a subquery here must never execute it to check cardinality.
+    let rec requireShape expected actual =
+        match expected, actual with
+        | UnknownShape, _ | _, UnknownShape | ScalarShape, ScalarShape -> Ok()
+        | TupleShape xs, TupleShape ys when sameLength xs ys ->
+            List.zip xs ys |> traverse (fun (x, y) -> requireShape x y) |> Result.map ignore
+        | TupleShape xs, _ -> Error(1241, sprintf "Operand should contain %d column(s)" xs.Length)
+        | ScalarShape, _ -> Error(1241, "Operand should contain 1 column(s)")
+    let rec shape = function
+        | Subquery select -> subqueryShape select
+        | Row items -> items |> traverse shape |> Result.map TupleShape
+        | BinOp((Eq | Neq | Lt | Lte | Gt | Gte | NullSafeEq), left, right) -> compareShapes left [ right ]
+        | In(left, candidates) -> compareShapes left candidates
+        | InSubquery(left, select) -> compareShapes left [ Subquery select ]
+        | nested -> Expression.children nested |> traverse (check ScalarShape) |> Result.map (fun _ -> ScalarShape)
+    and check expected operand = shape operand |> Result.bind (requireShape expected)
+    and compareShapes left others =
+        shape left
+        |> Result.bind (fun expected -> others |> traverse (check expected))
+        |> Result.map (fun _ -> ScalarShape)
 
     match expression with
     | Star _ -> Error(1054, "Invalid use of '*'")
     | Placeholder _ -> Error(1064, "unbound prepared-statement placeholder")
-    | Subquery select -> validateSubqueryWidth 1 select
+    | Subquery _ -> check ScalarShape expression
     | _ ->
         let allowAggregates = context.Clause <> WhereClause && context.Clause <> OnClause && context.Clause <> GroupStatement
         validateUnevaluatedExpression allowAggregates context expression
-        |> Result.bind (fun () -> validateNestedWidths expression)
+        |> Result.bind (fun () -> check ScalarShape expression)
 
 and private tryNumericStringDomain context expression : NumericStringDomain option =
     match expression with
