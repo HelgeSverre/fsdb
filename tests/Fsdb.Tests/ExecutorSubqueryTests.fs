@@ -1709,6 +1709,26 @@ let tests =
                   let _, examined = withExaminedRows (fun () -> expectOffsetHits store sql [ 2; 4 ])
                   Expect.isLessThan examined 60L sql
 
+          testCase "filtered EXISTS stops after the first match past the offset"
+          <| fun _ ->
+              let store = offsetTables ()
+              let children =
+                  [ 100..399 ]
+                  |> List.map (fun id -> $"({id},2,{id},{1 - id % 2})")
+                  |> String.concat ","
+              let insert = "INSERT INTO child VALUES " + children
+              TestSupport.Sql.expectOk (runDefault store insert) insert
+
+              let query filter skip =
+                  offsetQuery "1" "" $"AND c.n>=2 AND {filter} ORDER BY c.id DESC LIMIT 1 OFFSET {skip}"
+              for filter in [ "c.active=1"; "c.active IN (1)"; "c.active>0"; "c.active=p.k-1" ] do
+                  expectOffsetHits store (query filter 150) [ 2; 4 ]
+                  expectOffsetHits store (query filter 151) []
+                  let sql = query filter 2
+                  let _, examined = withExaminedRows (fun () -> expectOffsetHits store sql [ 2; 4 ])
+                  Expect.isGreaterThan examined 6L "the slow log includes the inner candidates"
+                  Expect.isLessThan examined 60L sql
+
           testCase "correlated EXISTS uses a complete inner equality key"
           <| fun _ ->
               let store = newStore ()

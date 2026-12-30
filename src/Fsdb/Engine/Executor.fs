@@ -12160,21 +12160,25 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
             match nullableCountArgument with
             | Some argument -> tryNullableHavingMembership argument
             | None ->
+                let fromCount count =
+                    match countHaving with
+                    | Some(predicate, _) ->
+                        (select.GroupBy.IsEmpty || count > 0) && predicate (count, count)
+                    | None -> count > offset
+
                 tryCorrelatedEqualityCount outer source select.Where
+                |> Option.map fromCount
                 |> Option.orElseWith (fun () ->
                     tryCorrelatedIntegerRangeAccess outer source select.Where
                     |> Option.bind (fun lookup ->
                         match lookup.Coverage with
-                        | CountedRange count -> Some count
+                        | CountedRange count -> Some(fromCount count)
+                        | FilteredRange when select.Having.IsNone ->
+                            // OFFSET skips qualifying rows, including duplicates. Only
+                            // the next match matters, regardless of its sort position.
+                            Some(Seq.tryItem offset lookup.Rows |> Option.isSome)
                         | FilteredRange | NeedsWhere -> None))
-                |> Option.map (fun count ->
-                    let exists =
-                        match countHaving with
-                        | Some(predicate, _) ->
-                            (select.GroupBy.IsEmpty || count > 0)
-                            && predicate (count, count)
-                        | None -> count > offset
-                    Ok(boolToValue exists))
+                |> Option.map (boolToValue >> Ok)
     | Some _ when not select.Joins.IsEmpty && membershipShape ->
         nullableCountArgument |> Option.bind tryNullableHavingMembership
     | _ -> None
@@ -23445,11 +23449,21 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
                 |> List.sortBy (fun (count, _, covered) -> count, not covered)
                 |> List.tryHead
                 |> Option.map (fun (count, orderedRows, covered) ->
-                    let filters = if covered then sourceFilters @ residualFilters else sourceFilters
+                    // An extra equality or second range may fall outside the
+                    // chosen index. Recheck the full predicate only when every
+                    // comparison can run without conversions or side effects.
+                    let whereFilters =
+                        if covered then Some residualFilters
+                        else
+                            whereExpr
+                            |> Option.bind (trySilentIntegerFilter readFilterColumn filterBound)
+                            |> Option.map List.singleton
+                    let filters = sourceFilters @ Option.defaultValue [] whereFilters
                     let filtered =
                         if filters.IsEmpty then orderedRows
                         else
                             orderedRows
+                            |> trackExaminedRows
                             |> Seq.mapi (fun index row ->
                                 Limits.checkQueryCancellation index
                                 row)
@@ -23460,7 +23474,7 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
                             filtered
                             |> Seq.map (fun row -> Array.map (readProjectionColumn row) projection.PhysicalOutputs)
                     let coverage =
-                        if not covered then NeedsWhere
+                        if whereFilters.IsNone then NeedsWhere
                         elif filters.IsEmpty then CountedRange count
                         else FilteredRange
                     { Columns = projection.OutputColumns; Rows = rows; Coverage = coverage })
