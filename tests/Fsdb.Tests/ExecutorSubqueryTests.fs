@@ -1723,6 +1723,18 @@ let tests =
                   let missing = query "c.k" "c.k=p.missing" grouping
                   TestSupport.Sql.expectError 1054 (runDefault store missing) missing
 
+          testCase "grouped EXISTS binds WHERE and ORDER BY before discarding the sort"
+          <| fun _ ->
+              let store = offsetTables ()
+              let ordered order =
+                  offsetQuery "1" "" $"AND c.n>=2 AND c.active=1 GROUP BY c.n HAVING COUNT(*)>0 ORDER BY {order} LIMIT 1 OFFSET 1"
+              for key in [ "c.id DESC"; "c.id+SUM(c.n)"; "c.id DESC,c.k" ] do
+                  expectOffsetHits store (ordered key) [ 3 ]
+              for key, code in [ "c.missing", 1054; "2", 1054; "(c.id,c.n)", 1241; "bad_func(c.id)", 1305 ] do
+                  TestSupport.Sql.expectError code (runDefault store (ordered key)) key
+              let missing = offsetQuery "c.active" "" "AND c.k=p.missing GROUP BY c.n HAVING COUNT(*)>0"
+              TestSupport.Sql.expectError 1054 (runDefault store missing) missing
+
           testCase "filtered EXISTS stops after the first match past the offset"
           <| fun _ ->
               let store = offsetTables ()

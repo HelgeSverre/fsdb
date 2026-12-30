@@ -11304,10 +11304,40 @@ and private existsScanInput (select: SelectStmt) =
     elif select.Distinct then { select with Distinct = false }
     else select
 
+// A sort cannot change how many groups survive HAVING and OFFSET. MySQL
+// binds its keys before removing it, so the names and widths still matter.
+and private discardGroupedExistsOrder (context: EvalContext) projections (select: SelectStmt) =
+    let requiresRows (key, _) =
+        match key with
+        | Row _ -> false
+        | _ -> Expression.exists (function Row _ | WindowOver _ -> true | _ -> false) key
+    if select.OrderBy.IsEmpty || select.GroupBy.IsEmpty || select.Having.IsNone
+       || select.Rollup || not select.Windows.IsEmpty || List.exists requiresRows select.OrderBy then
+        Ok select
+    else
+        let columns, qualifiers = context.ColumnIndex, context.Qualifiers
+        let validateAggregate = orderAggregateValidator context.Store context.Registry context.DbName columns qualifiers select
+        let checkKey (index, (expression, _)) =
+            let bound =
+                match resolveOrderPosition projections expression with
+                | Col name as column ->
+                    tryOrderProjectionNamed columns qualifiers projections name
+                    |> Option.map _.Expression
+                    |> Option.defaultValue column
+                | key -> bindOrderExpression columns qualifiers projections key
+            validateUnevaluatedOperand { context with Clause = OrderClause } bound
+            |> Result.bind (fun () ->
+                match bound with
+                | Row _ -> Error(1241, "Operand should contain 1 column(s)")
+                | _ -> validateAggregate (index, bound))
+        validateOrderAliases columns qualifiers projections select.OrderBy
+        |> Result.bind (fun () -> select.OrderBy |> List.indexed |> traverse checkKey)
+        |> Result.map (fun _ -> { select with OrderBy = [] })
+
 and private prepareExistsScan (outer: EvalContext) (select: SelectStmt) =
     let input = existsScanInput select
     let positional = function Lit(VInt _ | VUInt _) -> true | _ -> false
-    let needsBinding = not select.GroupBy.IsEmpty || List.exists (fst >> positional) select.OrderBy
+    let needsBinding = select.Having.IsSome || not select.GroupBy.IsEmpty || List.exists (fst >> positional) select.OrderBy
     if not needsBinding || not select.Ctes.IsEmpty then Ok input
     else
         match tryExpressionSourceContext outer select with
@@ -11325,9 +11355,15 @@ and private prepareExistsScan (outer: EvalContext) (select: SelectStmt) =
                     if discardGroups then validateExistsGroupingKey context projections key else Ok())
             projections
             |> traverse (_.Expression >> validateExpressionInContext { context with Clause = FieldList })
+            |> Result.bind (fun _ ->
+                match select.Having, select.Where with
+                | Some _, Some predicate -> validateExpressionInContext { context with Clause = WhereClause } predicate
+                | _ -> Ok())
             |> Result.bind (fun _ -> traverse checkKey select.GroupBy)
             |> Result.bind (fun _ -> traverse (fst >> checkPosition OrderClause) select.OrderBy)
-            |> Result.map (fun _ -> if discardGroups then { input with GroupBy = [] } else input)
+            |> Result.bind (fun _ ->
+                if discardGroups then Ok { input with GroupBy = [] }
+                else discardGroupedExistsOrder context projections input)
 
 and private existsScan (ctx: EvalContext) (select: SelectStmt) =
     let memo = (currentStatementMemo ()).ExistsScans
