@@ -1763,15 +1763,21 @@ let tests =
               let store = filteredOffsetTables ()
               let query grouping predicate =
                   offsetQuery "1" "" $"AND c.n>=2 AND c.active=1 {grouping} HAVING {predicate}"
-              for grouping in [ ""; "GROUP BY c.k" ] do
+              for grouping, emptyHits in [ "", [ 0; 1; 5 ]; "GROUP BY c.k", [] ] do
                   for predicate, hits in
                       [ "COUNT(*)>=3", [ 2; 4 ]
                         "3<=COUNT(*)", [ 2; 4 ]
                         "COUNT(*)=2", [ 3 ]
+                        "COUNT(*)<=>2", [ 3 ]
+                        "2<=>COUNT(*)", [ 3 ]
+                        "COUNT(*)", [ 2; 3; 4 ]
+                        "NOT COUNT(*)", emptyHits
+                        "COUNT(*) IS NULL", []
+                        "COUNT(*) IS NOT NULL", List.sort (emptyHits @ [ 2; 3; 4 ])
                         "COUNT(*) BETWEEN 2 AND 4", [ 3 ]
                         "COUNT(*)=2 AND COUNT(*)<=3", [ 3 ]
-                        "COUNT(*) IN (0,1,3)", (if grouping = "" then [ 0; 1; 5 ] else [])
-                        "COUNT(*)=0", (if grouping = "" then [ 0; 1; 5 ] else []) ] do
+                        "COUNT(*) IN (0,1,3)", emptyHits
+                        "COUNT(*)=0", emptyHits ] do
                       let sql = query grouping predicate
                       let _, examined = withExaminedRows (fun () -> expectOffsetHits store sql hits)
                       Expect.isGreaterThan examined 6L "count the candidates examined before the cutoff"

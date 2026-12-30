@@ -11877,7 +11877,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
             let compare threshold test =
                 condition threshold (fun counts -> test (decimal (countValue count counts)) bound) |> Some
             match operator with
-            | Eq -> compare (bound + 1M) (=)
+            | Eq | NullSafeEq -> compare (bound + 1M) (=)
             | Neq -> compare (bound + 1M) (<>)
             | Lt -> compare bound (<)
             | Lte -> compare (bound + 1M) (<=)
@@ -11888,10 +11888,13 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
         | Not expression ->
             countHaving expression
             |> Option.map (fun test -> { test with Matches = test.Matches >> not })
-        | IsTrue count when supportedCount count ->
+        | IsTrue count
+        | (FuncCall _ as count) when supportedCount count ->
             Some(condition 1M (fun counts -> countValue count counts > 0))
         | IsFalse count when supportedCount count ->
             Some(condition 1M (fun counts -> countValue count counts = 0))
+        | IsNull count when supportedCount count -> Some(condition 1M (fun _ -> false))
+        | IsNotNull count when supportedCount count -> Some(condition 1M (fun _ -> true))
         | Between(count, lower, upper) when supportedCount count ->
             match integerLiteral lower, integerLiteral upper with
             | Some lower, Some upper ->
