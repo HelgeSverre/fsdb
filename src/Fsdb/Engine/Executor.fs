@@ -1091,6 +1091,7 @@ type private StatementMemo =
       HavingCountSelects: Dictionary<SelectStmt, HavingCountSelects>
       CountColumnPresence: Dictionary<SelectStmt, Dictionary<string * Expr, bool>>
       AggregateBindings: Dictionary<SelectStmt, AggregateBindingScope>
+      OffsetExistsSelects: Dictionary<SelectStmt, SelectStmt>
       InnerExistsProjections: Dictionary<SelectStmt, bool>
       ScopedExistsProjections: Dictionary<SelectStmt, Dictionary<obj, HashSet<obj>>>
       SourceFreeScalarShapes: Dictionary<SelectStmt, bool>
@@ -1148,6 +1149,7 @@ let private freshStatementMemo () =
       HavingCountSelects = Dictionary<SelectStmt, HavingCountSelects>(HashIdentity.Reference)
       CountColumnPresence = Dictionary<SelectStmt, Dictionary<string * Expr, bool>>(HashIdentity.Reference)
       AggregateBindings = Dictionary<SelectStmt, AggregateBindingScope>(HashIdentity.Reference)
+      OffsetExistsSelects = Dictionary<SelectStmt, SelectStmt>(HashIdentity.Reference)
       InnerExistsProjections = Dictionary<SelectStmt, bool>(HashIdentity.Reference)
       ScopedExistsProjections = Dictionary<SelectStmt, Dictionary<obj, HashSet<obj>>>(HashIdentity.Reference)
       SourceFreeScalarShapes = Dictionary<SelectStmt, bool>(HashIdentity.Reference)
@@ -9385,21 +9387,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
                 |> Result.mapError Storage.toMySqlError)
     | Exists select ->
         let ctx = expressionSubqueryContext ctx select
-        let indexed =
-            if canProbeCorrelatedRows ctx select then
-                tryCorrelatedExists ctx select |> Option.orElseWith (fun () -> tryDecorrelatedExists ctx select)
-            else None
-        match indexed with
-        | Some result -> result
-        | None ->
-            match (runExpressionSubquery ctx select (existsEarlyExitSelect select)).Result with
-            | ResultSet(_, rows) -> Ok(boolToValue (not (List.isEmpty rows)))
-            | Err(code, message) -> Error(code, message)
-            // A `SELECT` under `EXISTS (...)` is never an `INSERT`/`UPDATE`/
-            // `DELETE` (the parser's `selectStmtRecord` only builds `SelectStmt`
-            // records, nothing else reaches here), so `Affected` can't occur.
-            | Affected _ -> Ok VNull
-            | MultipleResults _ -> Error nestedSubqueryResultsError
+        existsInput ctx select |> Result.bind (evalExists ctx)
     | Subquery select ->
         let ctx = expressionSubqueryContext ctx select
         let shortcut =
@@ -11275,10 +11263,68 @@ and private evalRowOperand (ctx: EvalContext) (expr: Expr) : Result<RowOperand, 
         evalExpr ctx expr
         |> Result.map (fun value -> RowScalar(expr, tryColumnDefForExpr ctx expr, value))
 
-/// Evaluates an ORDER BY expression and applies the column-type-specific
-/// sort representation. Expressions such as CAST(enum_col AS CHAR) remain
-/// ordinary lexical strings; only a direct ENUM column reference uses its
-/// declaration ordinal, matching MySQL.
+// With OFFSET, removing duplicate rows can change EXISTS. MySQL discards
+// DISTINCT and a GROUP BY with no aggregate, HAVING, window or rollup.
+// Do this before choosing an access path so a scan sees the same rows.
+and private prepareOffsetExists (outer: EvalContext) (select: SelectStmt) =
+    let positional = function Lit(VInt _ | VUInt _) -> true | _ -> false
+    let needsBinding = not select.GroupBy.IsEmpty || List.exists (fst >> positional) select.OrderBy
+    if not needsBinding then Ok { select with Distinct = false }
+    else
+        match if select.Ctes.IsEmpty then tryExpressionSourceContext outer select else None with
+        | None -> Ok { select with Distinct = false }
+        | Some(columns, context) ->
+            let projections = expandOrderProjections columns context.Qualifiers select.Projections
+            let invalidPosition clause expression =
+                if positional expression && (tryProjectionAtPosition projections expression).IsNone then
+                    Some(unknownColumnIn clause (SqlText.expression expression))
+                else None
+            let error =
+                select.GroupBy |> List.tryPick (invalidPosition GroupStatement)
+                |> Option.orElseWith (fun () -> select.OrderBy |> List.tryPick (fst >> invalidPosition OrderClause))
+            match error with
+            | Some error -> Error error
+            | None ->
+                let usesGroups expression =
+                    containsAggregate outer.Registry expression || not (collectWindowFuncs expression).IsEmpty
+                let validKey key =
+                    resolveGroupByRef context.ColumnIndex projections key
+                    |> Result.bind (validateUnevaluatedExpression false { context with Clause = GroupStatement })
+                    |> Result.isOk
+                let discardGroups =
+                    select.Having.IsNone && not select.Rollup && select.Windows.IsEmpty
+                    && not (select.Projections |> List.exists (_.Expression >> usesGroups))
+                    && not (select.OrderBy |> List.exists (fst >> usesGroups))
+                    && List.forall validKey select.GroupBy
+                Ok { select with Distinct = false; GroupBy = if discardGroups then [] else select.GroupBy }
+
+and private existsInput (ctx: EvalContext) (select: SelectStmt) =
+    match tryLiteralOffset select.Offset with
+    | Some offset when offset > 0 && (select.Distinct || not select.GroupBy.IsEmpty || not select.OrderBy.IsEmpty) ->
+        let memo = (currentStatementMemo ()).OffsetExistsSelects
+        match memo.TryGetValue select with
+        | true, prepared -> Ok prepared
+        | _ ->
+            prepareOffsetExists ctx select
+            |> Result.map (fun prepared ->
+                memo.[select] <- prepared
+                prepared)
+    | _ -> Ok select
+
+and private evalExists (ctx: EvalContext) (select: SelectStmt) =
+    let indexed =
+        if canProbeCorrelatedRows ctx select then
+            tryCorrelatedExists ctx select |> Option.orElseWith (fun () -> tryDecorrelatedExists ctx select)
+        else None
+    match indexed with
+    | Some result -> result
+    | None ->
+        match (runExpressionSubquery ctx select (existsEarlyExitSelect select)).Result with
+        | ResultSet(_, rows) -> Ok(boolToValue (not (List.isEmpty rows)))
+        | Err(code, message) -> Error(code, message)
+        | Affected _ -> Ok VNull
+        | MultipleResults _ -> Error nestedSubqueryResultsError
+
 and private existsEarlyExitSelect (select: SelectStmt) : SelectStmt =
     if select.Limit.IsNone
        && select.Offset.IsNone
@@ -11689,19 +11735,16 @@ and private plainExistsProjection (projection: Projection) =
     | _ -> false
 
 and private tryCorrelatedExists (outer: EvalContext) (select: SelectStmt) : Result<Value, EvalError> option =
-    // A positive literal LIMIT and a literal zero OFFSET cannot change EXISTS
-    // membership. Keep other limits and offsets on the ordinary path.
-    let membershipLimit =
-        match select.Limit with
-        | None -> true
-        | Some(Lit(VInt limit)) -> limit > 0L
-        | Some(Lit(VUInt limit)) -> limit > 0UL
-        | _ -> false
+    // OFFSET skips result rows. Once grouping has survived preparation,
+    // counting the underlying index entries cannot answer a nonzero skip.
+    let positiveLimit expression = tryLiteralRowCount expression |> Option.exists (fun limit -> limit > 0)
+    match tryLiteralOffset select.Offset with
+    | Some offset when Option.forall positiveLimit select.Limit
+                       && (offset = 0 || (select.GroupBy.IsEmpty && select.Having.IsNone)) ->
+        tryCountedExists outer select offset
+    | _ -> None
 
-    let membershipOffset =
-        match select.Offset with
-        | None | Some(Lit(VInt 0L)) | Some(Lit(VUInt 0UL)) -> true
-        | _ -> false
+and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : Result<Value, EvalError> option =
 
     // A nullable COUNT needs the grouped COUNT(column) result, not the number
     // of matching index entries. Grouped HAVING additionally needs the matched
@@ -11832,8 +11875,6 @@ and private tryCorrelatedExists (outer: EvalContext) (select: SelectStmt) : Resu
         membershipHaving
         && havingProjectionsAreSafe
         && (not select.Distinct || select.OrderBy.IsEmpty)
-        && membershipLimit
-        && membershipOffset
         && select.Windows.IsEmpty
         && select.Ctes.IsEmpty
         && select.Locking.IsEmpty
@@ -12096,13 +12137,16 @@ and private tryCorrelatedExists (outer: EvalContext) (select: SelectStmt) : Resu
             | Some argument -> tryNullableHavingMembership argument
             | None ->
                 tryCorrelatedEqualityCount outer source select.Where
+                |> Option.orElseWith (fun () ->
+                    tryCorrelatedIntegerRangeAccess outer source select.Where
+                    |> Option.bind (fun lookup -> if lookup.CoversWhere then lookup.RowCount else None))
                 |> Option.map (fun count ->
                     let exists =
                         match countHaving with
                         | Some(predicate, _) ->
                             (select.GroupBy.IsEmpty || count > 0)
                             && predicate (count, count)
-                        | None -> count > 0
+                        | None -> count > offset
                     Ok(boolToValue exists))
     | Some _ when not select.Joins.IsEmpty && membershipShape ->
         nullableCountArgument |> Option.bind tryNullableHavingMembership
@@ -12372,6 +12416,8 @@ and private tryDecorrelatedExists (outer: EvalContext) (select: SelectStmt) : Re
     else
         None
 
+/// A direct ENUM column sorts by declaration order. Casting it to CHAR
+/// instead uses the expression's ordinary string ordering.
 and private evalOrderKey input (ctx: EvalContext) (expr: Expr) : Result<Value * Collation.Collation option, EvalError> =
     let orderCtx = { ctx with Clause = OrderClause }
     match storedTimestampSortKey input orderCtx expr with

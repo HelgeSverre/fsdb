@@ -11,6 +11,24 @@ let private run = TestSupport.Sql.execute
 let private runDefault = TestSupport.Sql.executeDefault
 let private newStore () = create ()
 
+let private offsetTables () =
+    let store = newStore ()
+    let execute sql = TestSupport.Sql.expectOk (runDefault store sql) sql
+    execute "CREATE TABLE parent(id INT PRIMARY KEY,k INT)"
+    execute "CREATE TABLE child(id INT PRIMARY KEY,k INT,n INT,active INT,KEY by_key(k),KEY by_key_n(k,n))"
+    execute "INSERT INTO parent VALUES(0,0),(1,1),(2,2),(3,3),(4,2),(5,NULL)"
+    execute "INSERT INTO child VALUES(10,1,1,1),(20,2,2,1),(21,2,2,0),(30,3,1,1),(31,3,2,1),(32,3,3,1),(40,NULL,1,0),(41,NULL,2,1)"
+    store
+
+let private offsetQuery projection hint clause =
+    $"SELECT p.id,EXISTS(SELECT {projection} FROM child c {hint} WHERE c.k=p.k {clause}) AS hit FROM parent p ORDER BY p.id"
+
+let private expectOffsetHits store sql matchingIds =
+    let rows =
+        [ 0..5 ]
+        |> List.map (fun id -> [ Some(string id); Some(if List.contains id matchingIds then "1" else "0") ])
+    Expect.equal (runDefault store sql) (ResultSet([ "id"; "hit" ], rows)) sql
+
 let private decimalPrices () =
     let store = newStore ()
     let execute sql = TestSupport.Sql.expectOk (runDefault store sql) sql
@@ -1584,6 +1602,65 @@ let tests =
                       match runDefault store sql with
                       | ResultSet(_, rows) -> Expect.equal rows expected sql
                       | other -> failtestf "%s returned %A" sql other
+
+          testCase "EXISTS offset counts input rows before redundant DISTINCT and grouping"
+          <| fun _ ->
+              let store = offsetTables ()
+              for hint in [ ""; "IGNORE INDEX (by_key, by_key_n)" ] do
+                  for projection, clause in
+                      [ "DISTINCT 1", ""
+                        "DISTINCT c.n", "ORDER BY c.n"
+                        "1", "GROUP BY c.k"
+                        "c.id", "GROUP BY c.n"
+                        "c.n AS item", "GROUP BY item"
+                        "1", "GROUP BY c.n+0"
+                        "1", "GROUP BY 1" ] do
+                      let query tail = offsetQuery projection hint (clause + " " + tail)
+                      expectOffsetHits store (query "LIMIT 1 OFFSET 1") [ 2; 3; 4 ]
+                      expectOffsetHits store (query "LIMIT 2,3") [ 3 ]
+
+          testCase "EXISTS offset retains grouping required by aggregates, HAVING, windows and rollup"
+          <| fun _ ->
+              let store = offsetTables ()
+              for projection, clause, hits in
+                  [ "COUNT(*)", "", []
+                    "COUNT(*)", "GROUP BY c.n", [ 3 ]
+                    "1", "GROUP BY c.k ORDER BY MAX(c.n)", []
+                    "1", "GROUP BY c.n HAVING 1", [ 3 ]
+                    "DISTINCT 1", "GROUP BY c.n HAVING COUNT(*)>0", [ 3 ]
+                    "ROW_NUMBER() OVER (ORDER BY c.k)", "GROUP BY c.k", []
+                    "1", "GROUP BY c.k WITH ROLLUP", [ 1; 2; 3; 4 ] ] do
+                  expectOffsetHits store (offsetQuery projection "" (clause + " LIMIT 1 OFFSET 1")) hits
+
+          testCase "EXISTS offset validates discarded column references and positions"
+          <| fun _ ->
+              let store = offsetTables ()
+              for clause, name, location in
+                  [ "GROUP BY c.missing", "c.missing", "group statement"
+                    "GROUP BY 0", "0", "group statement"
+                    "GROUP BY 2", "2", "group statement"
+                    "ORDER BY 2", "2", "order clause"
+                    "GROUP BY c.k ORDER BY c.missing", "c.missing", "order clause" ] do
+                  let sql = offsetQuery "1" "" (clause + " LIMIT 1 OFFSET 1")
+                  Expect.equal (runDefault store sql) (Err(1054, $"Unknown column '{name}' in '{location}'")) sql
+              expectOffsetHits store (offsetQuery "c.*" "" "GROUP BY 2 LIMIT 1 OFFSET 1") [ 2; 3; 4 ]
+
+          testCase "EXISTS offset compares a complete key or interval count with the literal skip"
+          <| fun _ ->
+              let store = offsetTables ()
+              for clause, hits in
+                  [ "LIMIT 1 OFFSET 1", [ 2; 3; 4 ]
+                    "ORDER BY c.n DESC LIMIT 2,1", [ 3 ]
+                    "AND c.n BETWEEN 2 AND 3 LIMIT 1 OFFSET 1", [ 2; 3; 4 ]
+                    "LIMIT 18446744073709551615 OFFSET 18446744073709551615", []
+                    "LIMIT 0 OFFSET 1", []
+                    "AND c.active=1 LIMIT 1 OFFSET 1", [ 3 ] ] do
+                  expectOffsetHits store (offsetQuery "1" "" clause) hits
+              runDefault store ("INSERT INTO child VALUES " + ([ 100..399 ] |> List.map (sprintf "(%d,2,2,1)") |> String.concat ",")) |> ignore
+              for clause in [ ""; "AND c.n BETWEEN 2 AND 3" ] do
+                  let sql = offsetQuery "1" "" (clause + " LIMIT 1 OFFSET 301")
+                  let _, examined = withExaminedRows (fun () -> expectOffsetHits store sql [ 2; 4 ])
+                  Expect.isLessThan examined 60L sql
 
           testCase "correlated EXISTS uses a complete inner equality key"
           <| fun _ ->
