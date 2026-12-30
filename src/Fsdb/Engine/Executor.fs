@@ -372,6 +372,17 @@ type private JoinConsumption =
     | MayStopEarly
     | ConsumesAllRows
 
+// Index counts and in-memory row positions are bounded by Int32.MaxValue.
+// A larger unsigned literal still skips every row without wrapping around.
+let private tryLiteralRowCount = function
+    | Lit(VInt count) when count >= 0L -> Some(int (min count (int64 System.Int32.MaxValue)))
+    | Lit(VUInt count) -> Some(int (min count (uint64 System.Int32.MaxValue)))
+    | _ -> None
+
+let private tryLiteralOffset = function
+    | None -> Some 0
+    | Some expression -> tryLiteralRowCount expression
+
 let private joinConsumptionFor limit =
     if Option.isSome limit then MayStopEarly else ConsumesAllRows
 
@@ -9806,7 +9817,7 @@ and private metadataOfExpr (ctx: EvalContext) (expr: Expr) : ColumnMetadata opti
     finally
         if ownsCache then metadataInferenceCache.Value <- null
 
-and private scalarAggregateSource (ctx: EvalContext) source =
+and private expressionSubquerySource (ctx: EvalContext) source =
     let describeSource () =
         let merged =
             match source with
@@ -9851,6 +9862,18 @@ and private scalarAggregateSource (ctx: EvalContext) source =
                 | None -> column)
         qualifier, columns)
 
+and private tryExpressionSourceContext (outer: EvalContext) (select: SelectStmt) =
+    SelectStmt.sourceLeaves select
+    |> List.map (expressionSubquerySource outer)
+    |> tryAllSome
+    |> Option.map (fun sources ->
+        let columns = List.collect snd sources
+        let qualifiers = qualifierRanges sources
+        let context =
+            contextFactory outer.Store outer.Registry outer.DbName (columnIndexOf columns) qualifiers (Some outer) (probeRow columns)
+            |> joinOutputScope qualifiers select.From select.Joins
+        columns, context)
+
 and private tryScalarNumericAggregateMetadata (ctx: EvalContext) (select: SelectStmt) =
     match select.From, select.Projections with
     | _, [ { Expression = FuncCall(name, _) } ]
@@ -9867,20 +9890,12 @@ and private tryScalarNumericAggregateMetadata (ctx: EvalContext) (select: Select
             && (select.Where |> Option.forall (fun predicate ->
                 possibleConditionTruths ctx predicate = Set.singleton (Some true)))
         Some(if unconditionallyPresent then countResultMetadata else { countResultMetadata with Flags = BinaryFlag })
-    | Some source, [ { Expression = FuncCall(name, [ _ ]) as projection } ]
+    | Some _, [ { Expression = FuncCall(name, [ _ ]) as projection } ]
         when (equalsIgnoreCase name "SUM" || equalsIgnoreCase name "AVG" || equalsIgnoreCase name "MIN" || equalsIgnoreCase name "MAX")
              && Functions.isUnmodifiedBuiltinAggregate name ctx.Registry
              && select.Ctes.IsEmpty ->
-        FromItem.joinedLeaves source select.Joins
-        |> List.map (scalarAggregateSource ctx)
-        |> tryAllSome
-        |> Option.bind (fun sources ->
-            let columns = List.collect snd sources
-            let qualifiers = qualifierRanges sources
-            let inner =
-                contextFactory ctx.Store ctx.Registry ctx.DbName (columnIndexOf columns) qualifiers (Some ctx) (probeRow columns)
-                |> joinOutputScope qualifiers select.From select.Joins
-            metadataOfExpr inner projection)
+        tryExpressionSourceContext ctx select
+        |> Option.bind (fun (_, inner) -> metadataOfExpr inner projection)
         |> Option.filter isNumericResultMetadata
         |> Option.map (fun metadata ->
             { metadata with Flags = BinaryFlag ||| (metadata.Flags &&& UnsignedFlag) })
@@ -17702,11 +17717,6 @@ and private secondaryLockOrder table pinned requested physical (declared: IndexO
             | _ -> None))
 
 and private tryOrderedSecondaryLockingRead store registry dbName (select: SelectStmt) (source: LockingReadSource) (locking: LockingRead) checkIndex =
-    let literalCount = function
-        | Lit(VInt value) when value >= 0L -> Some(min value (int64 System.Int32.MaxValue) |> int)
-        | Lit(VUInt value) -> Some(min value (uint64 System.Int32.MaxValue) |> int)
-        | _ -> None
-
     let simpleProjection (projection: Projection) =
         match projection.Expression with
         | Lit _ | Star None -> true
@@ -17715,7 +17725,7 @@ and private tryOrderedSecondaryLockingRead store registry dbName (select: Select
             tryCorrelatedInnerColumn (correlatedProbeSource source.Qualifier source.Table.Columns) expression |> Option.isSome
 
     let tref = source.Reference
-    match select.Limit |> Option.bind literalCount with
+    match select.Limit |> Option.bind tryLiteralRowCount with
     | Some limit
         when limit > 0
              && store.TransactionLocks.IsSome && not select.OrderBy.IsEmpty
@@ -17727,7 +17737,7 @@ and private tryOrderedSecondaryLockingRead store registry dbName (select: Select
         let qualifiers = singleQualifier source.Qualifier source.Table.Columns
         let projections = expandOrderProjections source.Table.Columns qualifiers select.Projections
         let columns = columnIndexOf source.Table.Columns
-        let offset = select.Offset |> Option.map literalCount |> Option.defaultValue (Some 0)
+        let offset = tryLiteralOffset select.Offset
         let live, refresh = lockingReadStore.Value |> Option.defaultValue (None, fun () -> store)
         // Identical numeric BETWEEN endpoints can become a ref lookup.
         // Separate inequalities and different literal types remain ranges.
@@ -41593,14 +41603,9 @@ let internal tryLockingRead protectGaps wait (store: Store) registry dbName (out
                 columnName expression
                 |> Option.exists (fun column -> resolveColumn table.Columns column |> Result.isOk)
 
-            let literalRowCount = function
-                | Lit(VInt count) -> count >= 0L
-                | Lit(VUInt _) -> true
-                | _ -> false
-
             let literalRowCounts =
-                Option.forall literalRowCount select.Limit
-                && Option.forall literalRowCount select.Offset
+                Option.forall (tryLiteralRowCount >> Option.isSome) select.Limit
+                && (tryLiteralOffset select.Offset).IsSome
 
             let seeksPoint =
                 List.forall (fst >> isSourceColumn) select.OrderBy
