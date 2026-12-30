@@ -1709,6 +1709,20 @@ let tests =
                   let _, examined = withExaminedRows (fun () -> expectOffsetHits store sql [ 2; 4 ])
                   Expect.isLessThan examined 60L sql
 
+          testCase "COUNT in HAVING accepts a projected key fixed by the outer row"
+          <| fun _ ->
+              let store = offsetTables ()
+              let query projection condition grouping =
+                  $"SELECT p.id,EXISTS(SELECT {projection} FROM child c WHERE {condition} {grouping} HAVING COUNT(*)>0) AS hit FROM parent p ORDER BY p.id"
+              for grouping, code in [ "", 1140; "GROUP BY c.n", 1055 ] do
+                  for condition in [ "c.k=p.k"; "p.k=c.k"; "c.k=p.k+0" ] do
+                      expectOffsetHits store (query "c.k" condition grouping) [ 1; 2; 3; 4 ]
+                  for condition in [ "c.k=c.active"; "c.k=RAND()"; "c.k=p.k OR c.k=1"; "c.k<=>p.k" ] do
+                      let sql = query "c.k" condition grouping
+                      TestSupport.Sql.expectError code (runDefault store sql) sql
+                  let missing = query "c.k" "c.k=p.missing" grouping
+                  TestSupport.Sql.expectError 1054 (runDefault store missing) missing
+
           testCase "filtered EXISTS stops after the first match past the offset"
           <| fun _ ->
               let store = offsetTables ()

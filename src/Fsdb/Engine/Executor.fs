@@ -26188,15 +26188,34 @@ and private validateGroupedQuery
         | BinOp(Eq, left, right) -> addEquality (left, right) pairs
         | _ -> pairs
 
-    let isConstant expr = expressionColumns expr |> List.isEmpty
+    // ONLY_FULL_GROUP_BY accepts an equality to a constant or to an
+    // expression with an outer reference. This is a binding rule, not
+    // proof that an index probe can replace evaluation of the expression.
+    let fixesGroupColumn expression =
+        let outsideSource = function
+            | Col name -> not (Map.containsKey (name.ToLowerInvariant()) columnIndex)
+            | QualifiedCol(qualifier, _) -> not (Map.containsKey (qualifier.ToLowerInvariant()) qualifiers)
+            | _ -> false
+        let requiresExecution = function
+            | UserVariable _ | SystemVariable _ | AssignUserVariable _ -> true
+            | FuncCall(name, arguments) ->
+                match name.ToUpperInvariant() with
+                | "DATABASE" | "SCHEMA" | "VERSION" | "FOUND_ROWS" | "ROW_COUNT" | "CURRENT_ROLE" -> false
+                | "UNIX_TIMESTAMP" when not arguments.IsEmpty -> false
+                | _ -> not (isStatementStableFunction registry name)
+            | Subquery query -> query.From.IsSome || not (isUnconditionalScalar query)
+            | _ -> false
+        match expressionColumns expression with
+        | [] -> not (Expression.exists requiresExecution expression)
+        | references -> List.exists outsideSource references
 
     let rec singletonColumns expr found =
         match expr with
         | BinOp(And, left, right) -> singletonColumns right (singletonColumns left found)
         | BinOp(Eq, left, right) ->
             match tryColumnPosition left, tryColumnPosition right with
-            | Some position, None when isConstant right -> Set.add position found
-            | None, Some position when isConstant left -> Set.add position found
+            | Some position, None when fixesGroupColumn right -> Set.add position found
+            | None, Some position when fixesGroupColumn left -> Set.add position found
             | _ -> found
         | _ -> found
 
