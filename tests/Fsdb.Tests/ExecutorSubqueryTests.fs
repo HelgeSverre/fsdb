@@ -1729,6 +1729,37 @@ let tests =
                   Expect.isGreaterThan examined 6L "the slow log includes the inner candidates"
                   Expect.isLessThan examined 60L sql
 
+          testCase "filtered EXISTS preserves a collated text prefix and skips NULL equality keys"
+          <| fun _ ->
+              let store = newStore ()
+              let execute sql = TestSupport.Sql.expectOk (runDefault store sql) sql
+              execute "CREATE TABLE roots(id INT PRIMARY KEY,label VARCHAR(16) COLLATE utf8mb4_0900_ai_ci)"
+              execute "CREATE TABLE items(id INT PRIMARY KEY,label VARCHAR(16) COLLATE utf8mb4_0900_ai_ci,n INT,active INT,KEY by_label(label,n))"
+              execute "INSERT INTO roots VALUES(1,'blue'),(2,'green'),(3,NULL)"
+              execute "INSERT INTO items VALUES(1,'green',1,1),(2,'green',2,NULL),(3,'green',3,1)"
+              let child id =
+                  let label = if id % 2 = 0 then "BLUE" else "blüe"
+                  let active = if id % 3 = 0 then "NULL" else string (id % 2)
+                  $"({id},'{label}',{id},{active})"
+              execute ("INSERT INTO items VALUES " + ([ 10..309 ] |> List.map child |> String.concat ","))
+
+              execute "INSERT INTO items VALUES(400,NULL,3,1),(401,NULL,3,1),(402,NULL,3,1),(403,NULL,3,0)"
+              let check comparison active skip blueHit nullHit =
+                  let sql =
+                      $"SELECT p.id,EXISTS(SELECT 1 FROM items c WHERE c.label{comparison}p.label AND c.n>=1 AND c.active={active} ORDER BY c.id DESC LIMIT 1 OFFSET {skip}) AS hit FROM roots p ORDER BY p.id"
+                  let actual, examined = withExaminedRows (fun () -> runDefault store sql)
+                  let expected = [ [ Some "1"; Some blueHit ]; [ Some "2"; Some "0" ]; [ Some "3"; Some nullHit ] ]
+                  Expect.equal actual (ResultSet([ "id"; "hit" ], expected)) sql
+                  examined
+
+              // The two spellings occupy separate index slices. Only the
+              // second slice has active rows, and each slice has 150 entries.
+              Expect.isLessThan (check "=" 0 2 "1" "0") 40L "stop inside the first slice"
+              Expect.isLessThan (check "=" 1 2 "1" "0") 190L "continue to the second slice"
+              check "=" 1 99 "1" "0" |> ignore
+              check "=" 1 100 "0" "0" |> ignore
+              check "<=>" 1 2 "1" "1" |> ignore
+
           testCase "correlated EXISTS uses a complete inner equality key"
           <| fun _ ->
               let store = newStore ()

@@ -23352,7 +23352,7 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
                     let column = tryColumnDefForExpr outer expression
                     if isTextColumn column then
                         match tryCorrelatedOuterValue scope outer expression with
-                        | Some(VString _ as value) -> Some(expression, column, value)
+                        | Some(VString _ | VNull as value) -> Some(expression, column, value)
                         | _ -> None
                     else None
                 | _ -> None
@@ -23423,6 +23423,25 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
 
                 let allRangesCovered = intervals.Length = 1
                 let residualFilters = classified |> List.choose snd
+                let coversBounds (prefix: IndexOrderTerm list) =
+                    allRangesCovered && prefix.Length = pins.Length
+
+                // The index already applied the leading equalities using its
+                // stored collation. Only compile comparisons outside that prefix.
+                let filtersFor prefix =
+                    if coversBounds prefix then Some residualFilters
+                    else
+                        let pinned name = prefix |> List.exists (fun term -> equalsIgnoreCase term.Column name)
+                        let extraEqualities =
+                            pinResults |> List.choose (function
+                                | predicate, Some(name, _) when not (pinned name) -> Some predicate
+                                | _ -> None)
+                        let compile predicates =
+                            predicates |> List.map (trySilentIntegerFilter readFilterColumn filterBound) |> tryAllSome
+                        if allRangesCovered then
+                            compile extraEqualities |> Option.map (fun extra -> extra @ residualFilters)
+                        else
+                            compile (extraEqualities @ ranges @ unpinned)
 
                 intervals
                 |> List.collect (fun range ->
@@ -23431,33 +23450,26 @@ and private tryCorrelatedIntegerRangeAccess (outer: EvalContext) source whereExp
                         tryIndexPrefix table pinned suffix candidate.Terms
                         |> Option.filter (fun matched -> matched.PinnedCount > 0)
                         |> Option.bind (fun matched ->
-                            let terms = storageOrderTerms matched.Terms
-                            let prefixValues =
-                                matched.Terms
-                                |> List.take matched.PinnedCount
-                                |> List.map (fun term -> values.[term.Column.ToLowerInvariant()])
-
-                            Storage.tryOrderedEqualityPrefixRangeRowsInTableWith
-                                (equalsIgnoreCase candidate.Name)
-                                outer.Store
-                                table
-                                terms
-                                prefixValues
-                                range.Lower
-                                range.Upper
-                            |> Option.map (fun (count, rows) -> count, rows, allRangesCovered && matched.PinnedCount = pins.Length))))
-                |> List.sortBy (fun (count, _, covered) -> count, not covered)
+                            let prefix = List.take matched.PinnedCount matched.Terms
+                            let prefixValues = prefix |> List.map (fun term -> values.[term.Column.ToLowerInvariant()])
+                            // These pins come from ordinary equality. A NULL outer
+                            // value cannot match even a stored NULL.
+                            let lookup =
+                                if List.contains VNull prefixValues then Some(0, Seq.empty)
+                                else
+                                    Storage.tryOrderedEqualityPrefixRangeRowsInTableWith
+                                        (equalsIgnoreCase candidate.Name)
+                                        outer.Store
+                                        table
+                                        (storageOrderTerms matched.Terms)
+                                        prefixValues
+                                        range.Lower
+                                        range.Upper
+                            lookup |> Option.map (fun (count, rows) -> count, rows, prefix))))
+                |> List.sortBy (fun (count, _, prefix) -> count, not (coversBounds prefix))
                 |> List.tryHead
-                |> Option.map (fun (count, orderedRows, covered) ->
-                    // An extra equality or second range may fall outside the
-                    // chosen index. Recheck the full predicate only when every
-                    // comparison can run without conversions or side effects.
-                    let whereFilters =
-                        if covered then Some residualFilters
-                        else
-                            whereExpr
-                            |> Option.bind (trySilentIntegerFilter readFilterColumn filterBound)
-                            |> Option.map List.singleton
+                |> Option.map (fun (count, orderedRows, prefix) ->
+                    let whereFilters = filtersFor prefix
                     let filters = sourceFilters @ Option.defaultValue [] whereFilters
                     let filtered =
                         if filters.IsEmpty then orderedRows
