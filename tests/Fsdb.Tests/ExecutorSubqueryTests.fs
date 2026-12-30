@@ -1619,6 +1619,14 @@ let tests =
                       expectOffsetHits store (query "LIMIT 1 OFFSET 1") [ 2; 3; 4 ]
                       expectOffsetHits store (query "LIMIT 2,3") [ 3 ]
 
+          testCase "EXISTS grouping is redundant on a scan even without an offset"
+          <| fun _ ->
+              let store = offsetTables ()
+              for hint in [ ""; "IGNORE INDEX (by_key, by_key_n)" ] do
+                  for limit, hits in [ "", [ 1; 2; 3; 4 ]; " LIMIT 0", []; " LIMIT 3 OFFSET 0", [ 1; 2; 3; 4 ] ] do
+                      let sql = offsetQuery "c.id" hint ("GROUP BY c.n" + limit)
+                      expectOffsetHits store sql hits
+
           testCase "EXISTS offset retains grouping required by aggregates, HAVING, windows and rollup"
           <| fun _ ->
               let store = offsetTables ()

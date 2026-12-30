@@ -1091,7 +1091,7 @@ type private StatementMemo =
       HavingCountSelects: Dictionary<SelectStmt, HavingCountSelects>
       CountColumnPresence: Dictionary<SelectStmt, Dictionary<string * Expr, bool>>
       AggregateBindings: Dictionary<SelectStmt, AggregateBindingScope>
-      OffsetExistsSelects: Dictionary<SelectStmt, SelectStmt>
+      ExistsScans: Dictionary<SelectStmt, SelectStmt>
       InnerExistsProjections: Dictionary<SelectStmt, bool>
       ScopedExistsProjections: Dictionary<SelectStmt, Dictionary<obj, HashSet<obj>>>
       SourceFreeScalarShapes: Dictionary<SelectStmt, bool>
@@ -1149,7 +1149,7 @@ let private freshStatementMemo () =
       HavingCountSelects = Dictionary<SelectStmt, HavingCountSelects>(HashIdentity.Reference)
       CountColumnPresence = Dictionary<SelectStmt, Dictionary<string * Expr, bool>>(HashIdentity.Reference)
       AggregateBindings = Dictionary<SelectStmt, AggregateBindingScope>(HashIdentity.Reference)
-      OffsetExistsSelects = Dictionary<SelectStmt, SelectStmt>(HashIdentity.Reference)
+      ExistsScans = Dictionary<SelectStmt, SelectStmt>(HashIdentity.Reference)
       InnerExistsProjections = Dictionary<SelectStmt, bool>(HashIdentity.Reference)
       ScopedExistsProjections = Dictionary<SelectStmt, Dictionary<obj, HashSet<obj>>>(HashIdentity.Reference)
       SourceFreeScalarShapes = Dictionary<SelectStmt, bool>(HashIdentity.Reference)
@@ -9385,9 +9385,7 @@ and private evalExprCore (ctx: EvalContext) (expr: Expr) : Result<Value, EvalErr
             | _, _ ->
                 coerce castMode v
                 |> Result.mapError Storage.toMySqlError)
-    | Exists select ->
-        let ctx = expressionSubqueryContext ctx select
-        existsInput ctx select |> Result.bind (evalExists ctx)
+    | Exists select -> evalExists (expressionSubqueryContext ctx select) select
     | Subquery select ->
         let ctx = expressionSubqueryContext ctx select
         let shortcut =
@@ -11263,16 +11261,17 @@ and private evalRowOperand (ctx: EvalContext) (expr: Expr) : Result<RowOperand, 
         evalExpr ctx expr
         |> Result.map (fun value -> RowScalar(expr, tryColumnDefForExpr ctx expr, value))
 
-// With OFFSET, removing duplicate rows can change EXISTS. MySQL discards
-// DISTINCT and a GROUP BY with no aggregate, HAVING, window or rollup.
-// Do this before choosing an access path so a scan sees the same rows.
-and private prepareOffsetExists (outer: EvalContext) (select: SelectStmt) =
+// EXISTS discards DISTINCT and grouping that no aggregate, HAVING, window
+// or rollup needs. OFFSET counts the input rows in these cases. Bind the
+// grouping keys first so an invalid reference still reaches the normal error.
+and private prepareExistsScan (outer: EvalContext) (select: SelectStmt) =
+    let input = if select.Distinct then { select with Distinct = false } else select
     let positional = function Lit(VInt _ | VUInt _) -> true | _ -> false
     let needsBinding = not select.GroupBy.IsEmpty || List.exists (fst >> positional) select.OrderBy
-    if not needsBinding then Ok { select with Distinct = false }
+    if not needsBinding || not select.Ctes.IsEmpty then Ok input
     else
-        match if select.Ctes.IsEmpty then tryExpressionSourceContext outer select else None with
-        | None -> Ok { select with Distinct = false }
+        match tryExpressionSourceContext outer select with
+        | None -> Ok input
         | Some(columns, context) ->
             let projections = expandOrderProjections columns context.Qualifiers select.Projections
             let invalidPosition clause expression =
@@ -11292,24 +11291,22 @@ and private prepareOffsetExists (outer: EvalContext) (select: SelectStmt) =
                     |> Result.bind (validateUnevaluatedExpression false { context with Clause = GroupStatement })
                     |> Result.isOk
                 let discardGroups =
-                    select.Having.IsNone && not select.Rollup && select.Windows.IsEmpty
+                    not select.GroupBy.IsEmpty && select.Having.IsNone && not select.Rollup && select.Windows.IsEmpty
                     && not (select.Projections |> List.exists (_.Expression >> usesGroups))
                     && not (select.OrderBy |> List.exists (fst >> usesGroups))
                     && List.forall validKey select.GroupBy
-                Ok { select with Distinct = false; GroupBy = if discardGroups then [] else select.GroupBy }
+                if discardGroups then Ok { input with GroupBy = [] }
+                else Ok input
 
-and private existsInput (ctx: EvalContext) (select: SelectStmt) =
-    match tryLiteralOffset select.Offset with
-    | Some offset when offset > 0 && (select.Distinct || not select.GroupBy.IsEmpty || not select.OrderBy.IsEmpty) ->
-        let memo = (currentStatementMemo ()).OffsetExistsSelects
-        match memo.TryGetValue select with
-        | true, prepared -> Ok prepared
-        | _ ->
-            prepareOffsetExists ctx select
-            |> Result.map (fun prepared ->
-                memo.[select] <- prepared
-                prepared)
-    | _ -> Ok select
+and private existsScan (ctx: EvalContext) (select: SelectStmt) =
+    let memo = (currentStatementMemo ()).ExistsScans
+    match memo.TryGetValue select with
+    | true, prepared -> Ok prepared
+    | _ ->
+        prepareExistsScan ctx (existsEarlyExitSelect select)
+        |> Result.map (fun prepared ->
+            memo.[select] <- prepared
+            prepared)
 
 and private evalExists (ctx: EvalContext) (select: SelectStmt) =
     let indexed =
@@ -11319,11 +11316,13 @@ and private evalExists (ctx: EvalContext) (select: SelectStmt) =
     match indexed with
     | Some result -> result
     | None ->
-        match (runExpressionSubquery ctx select (existsEarlyExitSelect select)).Result with
-        | ResultSet(_, rows) -> Ok(boolToValue (not (List.isEmpty rows)))
-        | Err(code, message) -> Error(code, message)
-        | Affected _ -> Ok VNull
-        | MultipleResults _ -> Error nestedSubqueryResultsError
+        existsScan ctx select
+        |> Result.bind (fun query ->
+            match (runExpressionSubquery ctx select query).Result with
+            | ResultSet(_, rows) -> Ok(boolToValue (not (List.isEmpty rows)))
+            | Err(code, message) -> Error(code, message)
+            | Affected _ -> Ok VNull
+            | MultipleResults _ -> Error nestedSubqueryResultsError)
 
 and private existsEarlyExitSelect (select: SelectStmt) : SelectStmt =
     if select.Limit.IsNone
@@ -11735,12 +11734,12 @@ and private plainExistsProjection (projection: Projection) =
     | _ -> false
 
 and private tryCorrelatedExists (outer: EvalContext) (select: SelectStmt) : Result<Value, EvalError> option =
-    // OFFSET skips result rows. Once grouping has survived preparation,
-    // counting the underlying index entries cannot answer a nonzero skip.
+    // For a nonzero offset we need an exact row count. A HAVING predicate
+    // can filter groups. The probe below rejects aggregates and windows.
     let positiveLimit expression = tryLiteralRowCount expression |> Option.exists (fun limit -> limit > 0)
     match tryLiteralOffset select.Offset with
     | Some offset when Option.forall positiveLimit select.Limit
-                       && (offset = 0 || (select.GroupBy.IsEmpty && select.Having.IsNone)) ->
+                       && (offset = 0 || select.Having.IsNone) ->
         tryCountedExists outer select offset
     | _ -> None
 
@@ -12004,6 +12003,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                 | Col column when aliases |> List.exists (equalsIgnoreCase column) -> true
                 | _ -> Expression.children expression |> List.exists shadowsAlias
             match expression, FromItem.tryQualifier source with
+            | Lit(VInt _ | VUInt _), _ -> false // Validate ordinals against the expanded projection.
             | QualifiedCol(qualifier, column), Some sourceQualifier
                 when equalsIgnoreCase qualifier sourceQualifier && uniqueInnerColumn column -> true
             | Col column, _ when uniqueInnerColumn column && not (shadowsAlias expression) -> true
