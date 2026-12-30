@@ -63,9 +63,34 @@ with the offset. Equality at the boundary means false. An uncovered
 predicate such as `AND c.active = 1` still needs evaluation. The index
 alone would give parents 2 and 4 a false positive.
 
-The [timing comparison](../../benchmarks/results/2026-12-30-exists-offset.md)
-uses both paths. [Regression tests](../../tests/Fsdb.Tests/ExecutorSubqueryTests.fs)
-cover the answers, errors, and a bound on examined rows for the indexed forms.
+The [index count timings](../../benchmarks/results/2026-12-30-exists-offset.md)
+show the effect of using a count directly. The [filtered query timings](../../benchmarks/results/2026-12-30-filtered-exists.md)
+measure the cost of checking rows within the selected range.
+
+## Filters outside the index
+
+For a predicate such as `c.k=p.k AND c.n>=2 AND c.active=1`, the index
+on `(k,n)` narrows the search. When Fsdb can evaluate every remaining
+condition as a side-effect-free integer filter, it skips only the rows
+that pass that filter and stops at the next match. Duplicates count.
+Queries with a `HAVING` condition may need the full group count. If
+a comparison requires a conversion or an unsupported expression, the
+ordinary predicate evaluator remains responsible for the result.
+
+For text keys the equality prefix must use the stored collation.
+Under `utf8mb4_0900_ai_ci`, a lookup for `blue` can find both `BLUE`
+and `blüe` in different parts of the index. In the
+[regression fixture](../../tests/Fsdb.Tests/ExecutorSubqueryTests.fs)
+only the second spelling has active rows. With offset 2, the search for
+inactive rows examines 10 rows in total and the search for active rows
+examines 160. A null outer key cannot match ordinary equality. The
+null-safe comparison `<=>` can match stored nulls.
+
+The `802ce28d` build agreed with MySQL 8.4.11 on 3,420 combinations of
+bounds, filters, aggregate functions, derived sources and index hints,
+49 offset boundary cases, 132 text prefix cases and 540 additional
+text and null comparisons. Replaying the earlier SQL and prepared
+statement checks below also produced no differences.
 
 ## Differential checks
 

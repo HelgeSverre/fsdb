@@ -3,7 +3,8 @@
 A complete index count can answer whether a subquery has more than
 `OFFSET` matching rows. On this fixture the equality query took 11.29 ms
 and the integer interval took 2.74 ms. The extra `active` filter still
-requires checking rows. See the [MySQL examples](../../torture/findings/2026-12-30-exists-offset.md)
+requires checking rows. The [filtered comparison](2026-12-30-filtered-exists.md)
+measures how early the reader can stop. See the [MySQL examples](../../torture/findings/2026-12-30-exists-offset.md)
 for the treatment of duplicates and groups.
 
 ## Median time to fetch all 192 rows

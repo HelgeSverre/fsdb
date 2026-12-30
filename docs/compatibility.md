@@ -211,7 +211,9 @@ No single lane is treated as proof of complete MySQL compatibility.
   `EXISTS(SELECT DISTINCT 1 FROM child c WHERE c.k = p.k LIMIT 1 OFFSET 1)`.
   Adding `GROUP BY c.k HAVING 1` leaves a single group, so the same
   offset exhausts it. A complete index count can answer the first form.
-  See [the worked example and binding rules](../torture/findings/2026-12-30-exists-offset.md).
+  If an indexed range also needs a simple integer filter, Fsdb can stop
+  once it finds the first qualifying row past the offset. See the
+  [worked example and binding rules](../torture/findings/2026-12-30-exists-offset.md).
 - Indexed correlated lookups include audited scalar aggregates and ordered
   `LIMIT` queries over numeric, text, and temporal keys. Composite seeks can
   use an equality prefix followed by a range. Direct projections and selected
