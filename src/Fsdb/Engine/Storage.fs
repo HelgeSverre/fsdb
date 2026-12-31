@@ -1477,9 +1477,9 @@ let private catalogHasQualifiedForeignKeys (catalog: Catalog) =
 /// databases may still publish through their own slots while that pair changes.
 let private catalogHasQualifiedForeignKeysAffecting (catalog: Catalog) (databases: Set<string>) =
     catalog
-    |> Seq.exists (fun (KeyValue(childDatabase, tables)) ->
+    |> Map.exists (fun childDatabase tables ->
         tables
-        |> Seq.exists (fun (KeyValue(_, table)) ->
+        |> Map.exists (fun _ table ->
             table.ForeignKeys
             |> List.exists (fun foreignKey ->
                 match foreignKey.RefDatabase with
@@ -3143,7 +3143,7 @@ let private tryIndexKeyGroup (table: Table) (index: IndexDef) =
                   Directions = columns |> List.map (snd >> _.Direction)
                   Visible = index.Visible })
 
-let private uniqueKeyGroups (table: Table) : IndexKeyGroup list =
+let private resolveUniqueKeyGroups (table: Table) : IndexKeyGroup list =
     let primary =
         table.Indexes
         |> List.tryFind isPrimaryIndex
@@ -3168,22 +3168,10 @@ let private uniqueKeyGroups (table: Table) : IndexKeyGroup list =
 
     Option.toList primary @ fromIndexes
 
-/// A statement changing a unique secondary key can need a refreshed write view.
-let internal mayChangeSecondaryUniqueKey (table: Table) (assigns: ColumnDef -> bool) =
-    uniqueKeyGroups table
-    |> List.exists (fun group ->
-        not (group.Name.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase))
-        && (group.Indices |> List.exists (fun index ->
-            let column = table.Columns.[index]
-            column.Generated.IsSome || assigns column)))
-
-let private secondaryKeyGroups (table: Table) : IndexKeyGroup list =
+let private resolveSecondaryKeyGroups (table: Table) =
     table.Indexes
     |> List.filter (fun index -> index.Kind = BTree && not index.Unique)
     |> List.choose (tryIndexKeyGroup table)
-
-let private indexKeyGroups table =
-    uniqueKeyGroups table @ secondaryKeyGroups table
 
 let private supportsRangeAccess group =
     group.Transforms |> List.forall Option.isNone
@@ -3232,6 +3220,45 @@ let private maintainedOrderGroups columns groups =
 
 let private usesSecondaryOrder group =
     supportsRangeAccess group || supportsOrderedAccess group
+
+type private IndexGroups =
+    { Unique: IndexKeyGroup list
+      Secondary: IndexKeyGroup list
+      All: IndexKeyGroup list
+      Ordered: IndexKeyGroup list }
+
+    static member Empty = { Unique = []; Secondary = []; All = []; Ordered = [] }
+
+// Row updates share the two immutable definition lists. A new column order
+// or index definition needs new ordinals, even on a retained read view.
+let private groupsBySchema = ConditionalWeakTable<ColumnDef list, ConditionalWeakTable<IndexDef list, IndexGroups>>()
+
+let private indexGroups (table: Table) =
+    let byIndexes = groupsBySchema.GetOrCreateValue table.Columns
+    match byIndexes.TryGetValue table.Indexes with
+    | true, groups -> groups
+    | _ ->
+        byIndexes.GetValue(table.Indexes, fun _ ->
+            let unique = resolveUniqueKeyGroups table
+            let secondary = resolveSecondaryKeyGroups table
+            let all = unique @ secondary
+            { Unique = unique
+              Secondary = secondary
+              All = all
+              Ordered = maintainedOrderGroups table.Columns all |> List.filter usesSecondaryOrder })
+
+let private uniqueKeyGroups table = (indexGroups table).Unique
+let private secondaryKeyGroups table = (indexGroups table).Secondary
+let private indexKeyGroups table = (indexGroups table).All
+
+/// A statement changing a unique secondary key can need a refreshed write view.
+let internal mayChangeSecondaryUniqueKey (table: Table) (assigns: ColumnDef -> bool) =
+    uniqueKeyGroups table
+    |> List.exists (fun group ->
+        not (group.Name.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase))
+        && (group.Indices |> List.exists (fun index ->
+            let column = table.Columns.[index]
+            column.Generated.IsSome || assigns column)))
 
 let private rangeKeyGroups (table: Table) : IndexKeyGroup list =
     indexKeyGroups table |> List.filter supportsRangeAccess
@@ -3770,9 +3797,7 @@ let private rebuildSecondaryIndex (table: Table) : Map<string, KeyBuckets> =
     |> Map.ofList
 
 let private rebuildSecondaryOrder (table: Table) : SecondaryOrder =
-    indexKeyGroups table
-    |> maintainedOrderGroups table.Columns
-    |> List.filter usesSecondaryOrder
+    (indexGroups table).Ordered
     |> List.map (fun group ->
         let collations = group.Indices |> List.map (fun index -> table.Columns.[index].Collation)
 
@@ -3980,18 +4005,17 @@ type private UniqueKeyWriter(table: Table, groups: IndexKeyGroup list) =
 /// Changes every row index of `table` for the rows of one statement. Each
 /// index node is copied once however many rows touch it, and nothing is
 /// visible to other readers before `Publish`.
-type private RowIndexWriter(table: Table, uniqueGroups: IndexKeyGroup list, secondaryGroups: IndexKeyGroup list) =
+type private RowIndexWriter(table: Table, groups: IndexGroups) =
     let columns = table.Columns
-    let unique = UniqueKeyWriter(table, uniqueGroups)
-    let secondary = secondaryGroups |> List.map (fun group -> group, table.SecondaryIndex.[group.Name].ToBuilder())
-
+    let unique = UniqueKeyWriter(table, groups.Unique)
+    let secondary =
+        groups.Secondary
+        |> List.map (fun group -> group, table.SecondaryIndex.[group.Name].ToBuilder())
     let ordered =
-        uniqueGroups @ secondaryGroups
-        |> maintainedOrderGroups columns
-        |> List.filter usesSecondaryOrder
+        groups.Ordered
         |> List.map (fun group -> group, table.SecondaryOrder.[group.Name].Entries.ToBuilder())
 
-    new(table) = RowIndexWriter(table, uniqueKeyGroups table, secondaryKeyGroups table)
+    new(table) = RowIndexWriter(table, indexGroups table)
 
     /// The row that holds a unique key after the changes made so far.
     member _.FindOwner group key = unique.FindOwner group key
@@ -4116,8 +4140,9 @@ let private mergeRowChanges dbName (baseTable: Table) (batchTable: Table) (liveT
     let released = if changes.Length > 1 then Array.zeroCreate changes.Length else Array.empty
     let conflict () = raise (LockWaitTimeout dbName)
     let rows = liveTable.RowsArray.ToBuilder()
-    let uniqueGroups = uniqueKeyGroups liveTable
-    let indexes = RowIndexWriter liveTable
+    let groups = indexGroups liveTable
+    let uniqueGroups = groups.Unique
+    let indexes = RowIndexWriter(liveTable, groups)
     let mutable sourceRowIds = Map.empty
 
     let collides rowId row =
@@ -9951,18 +9976,11 @@ let private foreignKeyRestrict catalog childAddress foreignKey =
     ForeignKeyRestrict(database, table, foreignKey)
 
 let private referencingForeignKeys (catalog: Catalog) (parent: TableAddress) : (TableAddress * ForeignKeyDef) list =
-    catalog
-    |> Map.toList
-    |> List.collect (fun (childDatabase, database) ->
-        database
-        |> Map.toList
-        |> List.collect (fun (childTable, table) ->
-            table.ForeignKeys
-            |> List.choose (fun foreignKey ->
-                if referencedTableAddress childDatabase foreignKey = parent then
-                    Some(tableAddress childDatabase childTable, foreignKey)
-                else
-                    None)))
+    [ for KeyValue(childDatabase, database) in catalog do
+          for KeyValue(childTable, table) in database do
+              for foreignKey in table.ForeignKeys do
+                  if referencedTableAddress childDatabase foreignKey = parent then
+                      yield tableAddress childDatabase childTable, foreignKey ]
 
 let private retargetForeignKeys
     (oldParent: TableAddress)
@@ -12930,8 +12948,8 @@ let private insertCore
     (finish: int -> Value[] -> Result<Value[], StorageError>)
     : Result<Database * InsertOutcome, StorageError> =
     let table = Map.find tableKey db
-    let uniqueGroups = uniqueKeyGroups table
-    let secondaryGroups = secondaryKeyGroups table
+    let groups = indexGroups table
+    let uniqueGroups = groups.Unique
 
     let reservationCount = generatedAutoValueCount mode generateAutoOnZero table idxs deferred rowsIn
     let firstReserved, reservedAutoNext =
@@ -12984,7 +13002,7 @@ let private insertCore
 
     let rows = table.RowsArray.ToBuilder()
 
-    let indexes = RowIndexWriter(table, uniqueGroups, secondaryGroups)
+    let indexes = RowIndexWriter(table, groups)
     let step rowNumber stateResult (rowValues: Value list) =
         stateResult
         |> Result.bind (fun state ->
@@ -13423,12 +13441,10 @@ let internal insertRowsIgnorePreparedWithOrdinal
     insertRowsPreparedCore true deferred prepare finish store dbName tableName columns rowsIn
 
 let private referencingForeignKeysInDatabase (db: Database) (parentKey: string) : (string * ForeignKeyDef) list =
-    db
-    |> Map.toList
-    |> List.collect (fun (childKey, childTbl) ->
-        childTbl.ForeignKeys
-        |> List.filter (fun fk -> fk.RefDatabase.IsNone && normalizeTableName fk.RefTable = parentKey)
-        |> List.map (fun fk -> childKey, fk))
+    [ for KeyValue(childKey, child) in db do
+          for fk in child.ForeignKeys do
+              if fk.RefDatabase.IsNone && normalizeTableName fk.RefTable = parentKey then
+                  yield childKey, fk ]
 
 /// Finds the child rows that reference any of `parentRows`, in row-store
 /// order. Columns stored alike share one key encoding, so the child's index
@@ -14263,13 +14279,12 @@ let private validateCatalogForeignKeys (baseCatalog: Catalog) (catalog: Catalog)
 
 let private canMergePointUpdate tableKey rowIds (baseDb: Database) (batchDb: Database) (liveDb: Database) =
     let unchangedOtherTables =
-        Set.union (keysOf baseDb) (keysOf batchDb)
-        |> Set.forall (fun key ->
+        baseDb.Count = batchDb.Count
+        && Map.forall (fun key original ->
             key = tableKey
-            || match Map.tryFind key baseDb, Map.tryFind key batchDb with
-               | Some baseTable, Some batchTable -> obj.ReferenceEquals(baseTable, batchTable)
-               | None, None -> true
-               | _ -> false)
+            || match Map.tryFind key batchDb with
+               | Some staged -> obj.ReferenceEquals(original, staged)
+               | None -> false) baseDb
 
     match Map.tryFind tableKey baseDb, Map.tryFind tableKey batchDb with
     | Some baseTable, Some batchTable when sameTableSchema baseTable batchTable && unchangedOtherTables ->
@@ -14279,9 +14294,8 @@ let private canMergePointUpdate tableKey rowIds (baseDb: Database) (batchDb: Dat
 
               for _, foreignKey in referencingForeignKeysInDatabase liveDb tableKey do
                   yield! foreignKey.RefColumns ]
-            |> List.map (resolveColumn baseTable.Columns)
 
-        match protectedColumns |> traverse id with
+        match protectedColumns |> traverse (resolveColumn baseTable.Columns) with
         | Error _ -> false
         | Ok indices ->
             rowIds
@@ -15533,8 +15547,8 @@ let private updateRowsCore
         virtualWriteGuard store dbName tableName
         |> Result.bind (fun () -> tryGetTable dbName db tableName)
         |> Result.bind (fun table ->
-            let uniqueGroups = uniqueKeyGroups table
-            let secondaryGroups = secondaryKeyGroups table
+            let groups = indexGroups table
+            let uniqueGroups = groups.Unique
             let checkFks = store.ForeignKeyChecks
             let mode = temporalCoercionMode store
             let coerceRow =
@@ -15563,7 +15577,7 @@ let private updateRowsCore
             // Failed statements discard the private builders, keeping
             // partial page rewrites outside the published catalog.
             let builder = table.RowsArray.ToBuilder()
-            let indexes = RowIndexWriter table
+            let indexes = RowIndexWriter(table, groups)
 
             let step acc (rowId, row) =
                 acc
@@ -15963,7 +15977,7 @@ type private ReplayMutation =
       After: Value[] option }
 
 let private replayIndexWriter (store: Store) table =
-    if store.MaintainsRowIndexes then RowIndexWriter table else RowIndexWriter(table, [], [])
+    if store.MaintainsRowIndexes then RowIndexWriter table else RowIndexWriter(table, IndexGroups.Empty)
 
 let private applyReplayMutations (store: Store) (table: Table) (mutations: ReplayMutation list) =
     if mutations.IsEmpty then

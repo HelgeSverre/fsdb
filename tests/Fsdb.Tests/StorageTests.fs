@@ -4171,6 +4171,51 @@ let tests =
                     Expect.equal expanded.Count 25 "converging paths expand each transaction once"
                     Expect.isTrue (expanded.Values |> Seq.forall ((=) 1)) "no transaction is revisited through another predecessor"
 
+                testCase "a point update preserves a disjoint writer's row and secondary keys"
+                <| fun _ ->
+                    let session =
+                        TestSupport.Sql.sessionWith
+                            [ "CREATE TABLE counters(id INT PRIMARY KEY, n INT NOT NULL, KEY by_n(n))"
+                              "INSERT INTO counters VALUES (1, 0), (2, 0)" ]
+                    let store = session.Store
+                    let original = store.Catalog.[defaultDatabase].["counters"]
+                    let first = Seq.head original.RowsArray.Indexed
+                    let update (row: Value[]) =
+                        // Publish another row between reading the original root and replacing it.
+                        let other = Session.create 2 store
+                        let _, result = QueryHandler.handle other "UPDATE counters SET n=10 WHERE id=2"
+                        Expect.equal result (Executor.Affected 1UL) "the second writer commits first"
+                        Ok [| row.[0]; VInt 20L |]
+
+                    let result = updateRows store defaultDatabase "counters" (Some [ first ]) (fun _ -> Ok true) update
+                    Expect.equal result (Ok 1) "the first writer merges its row"
+                    let idsAt n =
+                        let bound = Some(VInt n, true)
+                        let lookup =
+                            trySecondaryRangeLookup store defaultDatabase "counters" "n" bound bound
+                            |> Option.defaultWith (fun () -> failtest "expected the n index")
+                        Expect.equal lookup.RangeIndexName "by_n" "lookup uses the secondary index"
+                        lookup.RangeRows.Value |> List.map (fun (_, row) -> row.[0])
+                    Expect.isEmpty (idsAt 0L) "both original entries were removed"
+                    Expect.equal (idsAt 10L) [ VInt 2L ] "the second writer's key survives"
+                    Expect.equal (idsAt 20L) [ VInt 1L ] "the first writer publishes its key"
+                    Expect.isTrue
+                        (original.RowsArray.Indexed |> Seq.forall (fun (_, row) -> row.[1] = VInt 0L))
+                        "the old read view retains the original rows"
+
+                testCase "index projections follow both column positions and index definitions"
+                <| fun _ ->
+                    let session =
+                        TestSupport.Sql.sessionWith
+                            [ "CREATE TABLE counters(id INT PRIMARY KEY, n INT NOT NULL, KEY by_n(n))" ]
+                    let table = session.Store.Catalog.[defaultDatabase].["counters"]
+                    let secondary table = orderedIndexKeyColumns table |> List.tryFind (fst >> (=) "by_n")
+                    let byCount = Some("by_n", [ "n" ])
+                    Expect.equal (secondary table) byCount "the initial index resolves n"
+                    Expect.equal (secondary { table with Columns = List.rev table.Columns }) byCount "n moves to a new ordinal"
+                    Expect.isNone (secondary { table with Indexes = [] }) "dropping the index keeps the same columns"
+                    Expect.equal (secondary table) byCount "a retained schema still resolves its own keys"
+
                 testCase "holding one database's writer lock does not block another database"
                 <| fun _ ->
                     let store = create ()
