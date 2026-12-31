@@ -328,6 +328,7 @@ module DurabilityRunner =
         =
         task {
             let gate = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let firstCommit = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
             let workers =
                 [| for worker in 0 .. options.Workers - 1 ->
@@ -350,12 +351,19 @@ module DurabilityRunner =
                                    try
                                        do! executeOperation connection options.TimeoutSeconds worker operationId
                                        acknowledged.TryAdd(operationId, 0uy) |> ignore
+                                       firstCommit.TrySetResult() |> ignore
                                    with _ ->
                                        ambiguous.TryAdd(operationId, 0uy) |> ignore
                                        connected <- false
                        } |]
 
             gate.SetResult()
+
+            // A cold server can spend the entire crash window opening
+            // connections and compiling its first transaction.
+            if cycle < options.OperationsPerWorker then
+                do! firstCommit.Task.WaitAsync(TimeSpan.FromSeconds(float options.TimeoutSeconds))
+
             let delay = 60 + int ((options.Seed + uint64 cycle * 37UL) % 140UL)
             do! Task.Delay delay
             return workers
@@ -498,6 +506,14 @@ module DurabilityRunner =
                 do! executeAcknowledgedOperation options connection -phase operationId attempted acknowledged
                 afterStamp <- snapshotStamp path
                 offset <- offset + 1
+
+            // The commit that triggers rotation can return before the
+            // background snapshot replaces the old file.
+            let timeout = TimeSpan.FromSeconds(float options.TimeoutSeconds)
+            let wait = Stopwatch.StartNew()
+            while afterStamp = beforeStamp && wait.Elapsed < timeout do
+                do! Task.Delay 25
+                afterStamp <- snapshotStamp path
 
             let afterHash =
                 if afterStamp = beforeStamp then beforeHash else snapshotHash path

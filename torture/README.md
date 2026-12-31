@@ -150,10 +150,11 @@ Run the crash/restart durability lane without Docker or a MySQL oracle:
 ```
 
 Each operation writes a paired transaction journal and performs an insert,
-update, delete, or replacement against paired state tables. The harness kills
-the server during every work phase, restarts it against the same data
-directory, and distinguishes acknowledged commits from commits whose reply was
-lost. Recovery must retain every acknowledgement, preserve the mutation's
+update, delete, or replacement against paired state tables. In each phase
+with work, the crash timer starts after the first acknowledged commit.
+The harness kills the server, restarts it against the same data directory,
+and distinguishes acknowledged commits from commits whose reply was lost.
+Recovery must retain every acknowledgement, preserve the mutation's
 expected state, never expose one side of a transaction, and never invent an
 operation.
 
