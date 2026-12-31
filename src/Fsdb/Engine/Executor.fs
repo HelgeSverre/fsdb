@@ -4423,6 +4423,14 @@ let private bindOrderExpressionWith (columnIndex: Map<string, int list>) resolve
 let private bindOrderExpression columnIndex qualifiers projections =
     bindOrderExpressionWith columnIndex (fun name -> tryOrderProjectionNamed columnIndex qualifiers projections name |> Option.map _.Expression)
 
+let private resolveBoundOrderExpression columnIndex qualifiers projections expression =
+    match resolveOrderPosition projections expression with
+    | Col name as column ->
+        tryOrderProjectionNamed columnIndex qualifiers projections name
+        |> Option.map _.Expression
+        |> Option.defaultValue column
+    | key -> bindOrderExpression columnIndex qualifiers projections key
+
 let private boolToValue (b: bool) : Value = VInt(if b then 1L else 0L)
 
 /// MySQL folds LIKE one character at a time: `ä` matches `a`, but `æ` does
@@ -8425,6 +8433,70 @@ let private orderedValuesForColumns (table: Table) (columnIndices: int list) (co
             let ordered = columnIndices |> List.choose (fun columnIndex -> Map.tryFind columnIndex byColumn)
             if sameLength ordered columnIndices then Some ordered else None)
 
+let private tryCompileCountCondition registry nullableArgument alwaysPresent expression =
+    // Bind each COUNT once. The two inputs differ when a matched row has a NULL value.
+    let (|CountValue|_|) = function
+        | FuncCall(name, [ argument ]) when equalsIgnoreCase name "COUNT"
+                                            && Functions.isUnmodifiedBuiltinAggregate name registry ->
+            if nullableArgument = Some argument then Some snd
+            elif alwaysPresent argument then Some fst
+            else None
+        | _ -> None
+    let integerLiteral = function
+        | Lit(VInt value) -> Some(decimal value)
+        | Lit(VUInt value) -> Some(decimal value)
+        | _ -> None
+    // Once both counts reach StableAt, further matches cannot change
+    // the predicate. Keep one row to distinguish an absent group.
+    let condition threshold (readCount: int * int -> int) predicate =
+        { StableAt = int (max 1M (min threshold (decimal System.Int32.MaxValue)))
+          Matches = readCount >> predicate }
+
+    let comparison operator readCount literal =
+        integerLiteral literal
+        |> Option.bind (fun bound ->
+            let compare threshold test =
+                condition threshold readCount (fun value -> test (decimal value) bound) |> Some
+            match operator with
+            | Eq | NullSafeEq -> compare (bound + 1M) (=)
+            | Neq -> compare (bound + 1M) (<>)
+            | Lt -> compare bound (<)
+            | Lte -> compare (bound + 1M) (<=)
+            | Gt -> compare (bound + 1M) (>)
+            | Gte -> compare bound (>=)
+            | _ -> None)
+    let rec compile = function
+        | Not expression ->
+            compile expression
+            |> Option.map (fun test -> { test with Matches = test.Matches >> not })
+        | IsTrue(CountValue read) | CountValue read -> Some(condition 1M read (fun n -> n > 0))
+        | IsFalse(CountValue read) -> Some(condition 1M read (fun n -> n = 0))
+        | IsNull(CountValue read) -> Some(condition 1M read (fun _ -> false))
+        | IsNotNull(CountValue read) -> Some(condition 1M read (fun _ -> true))
+        | Between(CountValue read, lower, upper) ->
+            match integerLiteral lower, integerLiteral upper with
+            | Some lower, Some upper ->
+                let threshold = if lower > upper then 1M else upper + 1M
+                Some(condition threshold read (fun n -> lower <= decimal n && decimal n <= upper))
+            | _ -> None
+        | In(CountValue read, candidates) ->
+            candidates |> List.map integerLiteral |> tryAllSome
+            |> Option.map (fun bounds ->
+                let largest = List.fold max 0M bounds
+                condition (largest + 1M) read (fun n -> List.contains (decimal n) bounds))
+        | BinOp((And | Or) as op, left, right) ->
+            match compile left, compile right with
+            | Some a, Some b ->
+                let predicate counts =
+                    if op = And then a.Matches counts && b.Matches counts
+                    else a.Matches counts || b.Matches counts
+                Some { StableAt = max a.StableAt b.StableAt; Matches = predicate }
+            | _ -> None
+        | BinOp(operator, CountValue read, bound) -> comparison operator read bound
+        | BinOp(operator, bound, CountValue read) -> comparison (reverseComparison operator) read bound
+        | _ -> None
+    compile expression
+
 // The evaluator belongs to the recursive execution group below; its builtin
 // allowlist is fixed across statements and should not be rebuilt per probe.
 let private plannerFoldableBuiltins =
@@ -11323,13 +11395,7 @@ and private discardGroupedExistsOrder (context: EvalContext) projections (select
         let columns, qualifiers = context.ColumnIndex, context.Qualifiers
         let validateAggregate = orderAggregateValidator context.Store context.Registry context.DbName columns qualifiers select
         let checkKey (index, (expression, _)) =
-            let bound =
-                match resolveOrderPosition projections expression with
-                | Col name as column ->
-                    tryOrderProjectionNamed columns qualifiers projections name
-                    |> Option.map _.Expression
-                    |> Option.defaultValue column
-                | key -> bindOrderExpression columns qualifiers projections key
+            let bound = resolveBoundOrderExpression columns qualifiers projections expression
             validateUnevaluatedOperand { context with Clause = OrderClause } bound
             |> Result.bind (fun () -> validateAggregate (index, bound))
         validateOrderAliases columns qualifiers projections select.OrderBy
@@ -11803,8 +11869,7 @@ and private plainExistsProjection (projection: Projection) =
     | _ -> false
 
 and private tryCorrelatedExists (outer: EvalContext) (select: SelectStmt) : Result<Value, EvalError> option =
-    // For a nonzero offset we need an exact row count. A HAVING predicate
-    // can filter groups. The probe below rejects aggregates and windows.
+    // With HAVING, OFFSET skips surviving groups instead of input rows.
     let positiveLimit expression = tryLiteralRowCount expression |> Option.exists (fun limit -> limit > 0)
     match tryLiteralOffset select.Offset with
     | Some offset when Option.forall positiveLimit select.Limit
@@ -11841,83 +11906,11 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                         |> Option.map (fun _ -> argument))
                 | _ -> None
         | _ -> None
-    let supportedCount = function
-        | FuncCall(name, [ argument ]) ->
-            equalsIgnoreCase name "COUNT"
-            && (nullableCountArgument = Some argument
-                || countArgumentAlwaysPresentForSelect outer.Store outer.DbName select argument)
-            && Functions.isUnmodifiedBuiltinAggregate name outer.Registry
-        | _ -> false
-    let isNullableCount = function
-        | FuncCall(_, [ argument ]) -> nullableCountArgument = Some argument
-        | _ -> false
-    let countValue expression (matchedRows, nonNullRows) =
-        if isNullableCount expression then nonNullRows else matchedRows
-    let countHavingUsesMatchedRows =
-        select.Having
-        |> Option.exists (Expression.exists (function
-            | FuncCall(name, [ argument ]) ->
-                equalsIgnoreCase name "COUNT"
-                && countArgumentAlwaysPresentForSelect outer.Store outer.DbName select argument
-            | _ -> false))
-    let integerLiteral = function
-        | Lit(VInt value) -> Some(decimal value)
-        | Lit(VUInt value) -> Some(decimal value)
-        | _ -> None
-    // Once both counts reach StableAt, further matches cannot change
-    // the predicate. Keep one row to distinguish an absent group.
-    let condition threshold predicate =
-        { StableAt = int (max 1M (min threshold (decimal System.Int32.MaxValue)))
-          Matches = predicate }
-    let comparison operator count literal =
-        integerLiteral literal
-        |> Option.bind (fun bound ->
-            let compare threshold test =
-                condition threshold (fun counts -> test (decimal (countValue count counts)) bound) |> Some
-            match operator with
-            | Eq | NullSafeEq -> compare (bound + 1M) (=)
-            | Neq -> compare (bound + 1M) (<>)
-            | Lt -> compare bound (<)
-            | Lte -> compare (bound + 1M) (<=)
-            | Gt -> compare (bound + 1M) (>)
-            | Gte -> compare bound (>=)
-            | _ -> None)
-    let rec countHaving = function
-        | Not expression ->
-            countHaving expression
-            |> Option.map (fun test -> { test with Matches = test.Matches >> not })
-        | IsTrue count
-        | (FuncCall _ as count) when supportedCount count ->
-            Some(condition 1M (fun counts -> countValue count counts > 0))
-        | IsFalse count when supportedCount count ->
-            Some(condition 1M (fun counts -> countValue count counts = 0))
-        | IsNull count when supportedCount count -> Some(condition 1M (fun _ -> false))
-        | IsNotNull count when supportedCount count -> Some(condition 1M (fun _ -> true))
-        | Between(count, lower, upper) when supportedCount count ->
-            match integerLiteral lower, integerLiteral upper with
-            | Some lower, Some upper ->
-                let predicate counts =
-                    let value = decimal (countValue count counts)
-                    value >= lower && value <= upper
-                Some(condition (if lower > upper then 1M else upper + 1M) predicate)
-            | _ -> None
-        | In(count, candidates) when supportedCount count ->
-            candidates |> List.map integerLiteral |> tryAllSome
-            |> Option.map (fun bounds ->
-                let largest = List.fold max 0M bounds
-                condition (largest + 1M) (fun counts -> List.contains (decimal (countValue count counts)) bounds))
-        | BinOp((And | Or) as op, left, right) ->
-            match countHaving left, countHaving right with
-            | Some a, Some b ->
-                let predicate counts =
-                    if op = And then a.Matches counts && b.Matches counts
-                    else a.Matches counts || b.Matches counts
-                Some { StableAt = max a.StableAt b.StableAt; Matches = predicate }
-            | _ -> None
-        | BinOp(operator, count, bound) when supportedCount count -> comparison operator count bound
-        | BinOp(operator, bound, count) when supportedCount count -> comparison (reverseComparison operator) count bound
-        | _ -> None
-    let countHaving = select.Having |> Option.bind countHaving
+    let alwaysPresent = countArgumentAlwaysPresentForSelect outer.Store outer.DbName select
+    let countHaving =
+        select.Having |> Option.bind (tryCompileCountCondition outer.Registry nullableCountArgument alwaysPresent)
+    let passesHaving condition matched nonNull =
+        (select.GroupBy.IsEmpty || matched > 0) && condition.Matches (matched, nonNull)
     let membershipHaving = select.Having.IsNone || countHaving.IsSome
     // A literal projection cannot introduce aggregate/non-grouped binding errors
     // that the membership shortcut would otherwise skip.
@@ -11981,9 +11974,14 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
         else
             // An ungrouped HAVING with no matched-row COUNT needs only the
             // nullable count. Otherwise COUNT(*) also establishes group existence.
+            let needsMatchedRows =
+                not select.GroupBy.IsEmpty
+                || (select.Having |> Option.exists (Expression.exists (function
+                    | FuncCall(name, [ argument ]) when equalsIgnoreCase name "COUNT" -> alwaysPresent argument
+                    | _ -> false)))
             let matchedRows =
-                if select.GroupBy.IsEmpty && not countHavingUsesMatchedRows then Some(Ok 0L)
-                else tryDecorrelatedMatchCount outer countSelects.Matched
+                if needsMatchedRows then tryDecorrelatedMatchCount outer countSelects.Matched
+                else Some(Ok 0L)
             matchedRows
             |> Option.bind (fun matchedResult ->
                 tryDecorrelatedMatchCount outer countSelects.Nullable
@@ -11995,9 +11993,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
                              && nonNull <= int64 System.Int32.MaxValue ->
                         countHaving
                         |> Option.map (fun condition ->
-                            Ok(boolToValue
-                                ((select.GroupBy.IsEmpty || matched > 0L)
-                                 && condition.Matches (int matched, int nonNull))))
+                            Ok(boolToValue (passesHaving condition (int matched) (int nonNull))))
                     | _ -> None))
 
     match select.From with
@@ -12189,8 +12185,7 @@ and private tryCountedExists (outer: EvalContext) (select: SelectStmt) offset : 
             | None ->
                 let fromCount count =
                     match countHaving with
-                    | Some condition ->
-                        (select.GroupBy.IsEmpty || count > 0) && condition.Matches (count, count)
+                    | Some condition -> passesHaving condition count count
                     | None -> count > offset
 
                 tryCorrelatedEqualityCount outer source select.Where
@@ -18489,15 +18484,7 @@ and private joinSortInput store registry dbName (select: SelectStmt) whereExpres
                 qualifiers |> Map.toSeq |> Seq.tryPick (fun (qualifier, (columns, offset)) ->
                     if index >= offset && index < offset + columns.Length then Some qualifier else None))
 
-        let resolveOrder expression =
-            match resolveOrderPosition projections expression with
-            | Col name as column ->
-                tryOrderProjectionNamed columnIndex qualifiers projections name
-                |> Option.map _.Expression
-                |> Option.defaultValue column
-            | expression -> bindOrderExpression columnIndex qualifiers projections expression
-
-        let keys = select.OrderBy |> List.map (fst >> resolveOrder)
+        let keys = select.OrderBy |> List.map (fst >> resolveBoundOrderExpression columnIndex qualifiers projections)
         if keys |> List.exists (timestampColumnPosition context >> Option.isSome) |> not then StoredRows
         else
             let qualify expression =
