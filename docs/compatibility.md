@@ -214,6 +214,14 @@ No single lane is treated as proof of complete MySQL compatibility.
   If an indexed range also needs a simple integer filter, Fsdb can stop
   once it finds the first qualifying row past the offset. See the
   [worked example and binding rules](../torture/findings/2026-12-30-exists-offset.md).
+- In a correlated `EXISTS`, `HAVING COUNT(*) = 0` can pass when no
+  children match. Adding `GROUP BY c.k` leaves no group in that case.
+  If `c.k = p.k` fixes the group and the remaining filter can be checked
+  without conversions or side effects, an indexed probe can stop at the
+  first match. For `HAVING COUNT(*) >= 3` it can stop at the third.
+  Fsdb still checks names and operand widths in a redundant grouped
+  `ORDER BY` before discarding the sort. See the
+  [count examples and measurements](../benchmarks/results/2026-12-31-count-having.md).
 - Indexed correlated lookups include audited scalar aggregates and ordered
   `LIMIT` queries over numeric, text, and temporal keys. Composite seeks can
   use an equality prefix followed by a range. Direct projections and selected

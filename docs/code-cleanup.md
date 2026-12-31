@@ -565,3 +565,40 @@ matrix and the width and effects evidence above.
 
 All changes are private to the executor. No public symbol, stored format
 or configuration needs migration.
+
+Three reviewers rotated across discovery, challenge and verification in
+each sweep. The module review started at `84f16427` and checked the new
+private helpers and their callers at `e8dbed3b` (code `fd736d8e`). It
+found no remaining copy of the retired resolvers, extra count adapter
+or lost fallback. No consumer outside the executor needed an edit.
+
+### Verification of B1–B2 and C1–C3
+
+The local builds used .NET SDK 10.0.401 on macOS 15.6 arm64. The
+[benchmark](../benchmarks/results/2026-12-31-count-having.md) uses the
+same two Release assemblies as the contract comparison. The SHA-256
+digests identify the loaded engine even when the harness ran at a later
+documentation revision.
+
+| Local artifact | `Fsdb.dll` SHA-256 |
+| --- | --- |
+| Release before, `d8282649` | `a6ea41e51c319a50618020186596eb18f43bc389fe4d7fa77f854087ab96fcb9` |
+| Release after, `fd736d8e` | `e2bf6b56fa0dd92a715165b89a63ab0f2ef5cead481cb9c5975f7306bdb02612` |
+| Debug integration, `e8dbed3b` | `3b014d00f6e59f813de1089da7335516af0408939526e7d3a5ae31d3ce0e97b4` |
+
+| Check | Result |
+| --- | --- |
+| `just check` | All 4,542 Debug tests passed, with no skips or build warnings. |
+| `just package-check` | The Release package consumer returned 42. |
+| B1–B2 and C1–C3 SQL replay | All 5,967 captured outcomes, including warnings and 545 expected errors, agreed between the Debug build before the refactor and Release after it. The 104 slow-log probes also returned identical row counts. The focused grouped case dropped from 2,162 rows examined at baseline to 18. |
+| MySQL 8.4.11 replay | The same statements had 494 differences on the baseline. The remaining 107 concern filter and `VERSION()` warnings. No rows or captured errors differed. These comparisons include repeated commands and do not cover all protocol metadata. |
+| Release torture `suite`, 30-second timeout | All four generated scenarios passed, including 356 probes and 102 DML cases. |
+| Release torture `contracts`, 30-second timeout | Both builds exited 2 on the same MySQL instance. All 19,207 steps in 153 cases had the same outcome after normalizing generated schema names. Both engines restored state for every case. |
+
+The nine contract differences that remain cover identifier case, quoted
+names and a warning for an unresolved optimizer hint. An earlier run on
+another instance of the same image had three additional differences in
+[`mixed-type-join-in`](../torture/findings/2026-12-15-numeric-join-order.md).
+Only the MySQL rows changed in those steps. Fsdb returned identical
+results on all three runs. No entries were added to the known-gaps
+ledger.
