@@ -3629,6 +3629,66 @@ let tests =
 
                     Expect.isTrue (first.Wait(System.TimeSpan.FromSeconds 5.)) "the first writer resumes after acknowledgement"
 
+                testCase "a second autocommit update can enqueue the same row while the first flush waits"
+                <| fun _ ->
+                    let session =
+                        TestSupport.Sql.sessionWith
+                            [ "CREATE TABLE counters(id INT PRIMARY KEY, n INT NOT NULL, KEY by_n(n))"
+                              "INSERT INTO counters VALUES (1, 0)" ]
+                    let store = session.Store
+                    use flushing = new System.Threading.ManualResetEventSlim()
+                    use resume = new System.Threading.ManualResetEventSlim()
+                    use followerWaiting = new System.Threading.ManualResetEventSlim()
+                    let timeout = System.TimeSpan.FromSeconds 5.
+                    let written = ResizeArray<CommitEvent>()
+                    let flush batches =
+                        if written.Count = 0 then
+                            flushing.Set()
+                            resume.Wait()
+                        for batch in batches do written.AddRange batch
+                    let queue = GroupCommit.Queue<CommitEvent list>(8, flush, ignore)
+                    store.Durability.Sink <-
+                        Some
+                            { DataDirectory = "test"
+                              Enqueue =
+                                  fun events ->
+                                      let acknowledge = queue.Enqueue events
+                                      fun () ->
+                                          if flushing.IsSet then followerWaiting.Set()
+                                          acknowledge ()
+                              EnqueueCheckpoint = fun () -> queue.EnqueueCheckpoint()
+                              EnqueueShutdownCheckpoint = fun () -> queue.EnqueueCheckpoint() }
+
+                    let increment connection =
+                        System.Threading.Tasks.Task.Run(fun () ->
+                            QueryHandler.handle (Session.create connection store) "UPDATE counters SET n=n+1 WHERE id=1" |> snd)
+                    let first = increment 2
+                    let started = flushing.Wait timeout
+                    let second = increment 3
+                    let overlapped, completedEarly =
+                        try
+                            let waiting = followerWaiting.Wait timeout
+                            waiting, first.IsCompleted || second.IsCompleted
+                        finally
+                            resume.Set()
+
+                    for task in [ first; second ] do
+                        Expect.isTrue (task.Wait timeout) "writer completed"
+                        Expect.equal task.Result (Executor.Affected 1UL) "one row updated"
+                    Expect.isTrue started "the first writer starts flushing"
+                    Expect.isTrue overlapped "the next writer reaches the WAL queue before the first flush finishes"
+                    Expect.isFalse completedEarly "both writers wait for durability"
+                    let increments =
+                        written
+                        |> Seq.map (function
+                            | RowsUpdatedById(_, _, [ change ]) -> change.Before.[1], change.After.[1]
+                            | event -> failtestf "unexpected event %A" event)
+                    Expect.sequenceEqual increments [ VInt 0L, VInt 1L; VInt 1L, VInt 2L ] "ordered row images"
+                    Expect.equal
+                        (QueryHandler.handle session "SELECT n FROM counters WHERE id=1" |> snd)
+                        (Executor.ResultSet([ "n" ], [ [ Some "2" ] ]))
+                        "both acknowledged increments are visible"
+
                 testCase "transaction events enter durability before a later database publication"
                 <| fun _ ->
                     let store = withUsersTable ()

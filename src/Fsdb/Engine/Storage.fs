@@ -1600,12 +1600,14 @@ let private overlayChangedTables (original: Database) (updated: Database) (curre
             | None, None -> published
             | Some _, None -> Map.remove key published)
 
-/// Applies `f` to `dbName`'s current table map and swaps the result into
-/// that database's own `Database ref` cell, under that cell's own lock (see
-/// below). A completely
-/// disjoint slot per database (see `Store.Databases`'s doc) means a write to
-/// database A never even touches, let alone blocks on, database B's slot —
-/// cross-database writes can't contend by construction.
+type private Publication<'a> = Result<'a * (unit -> unit), StorageError>
+
+let private finishPublication (published: Publication<'a>) =
+    published |> Result.map (fun (result, acknowledge) ->
+        acknowledge ()
+        result)
+
+/// Each database publishes its immutable roots under its own slot lock.
 let private withDatabasePublishing
     (store: Store)
     (dbName: string)
@@ -1640,11 +1642,7 @@ let private withDatabasePublishing
 
                         Ok(result, prepareResultEvents store eventsOf result))
 
-        match published with
-        | Error error -> Error error
-        | Ok(result, acknowledge) ->
-            acknowledge ()
-            Ok result
+        finishPublication published
 
 let private withDatabase store dbName f =
     withDatabasePublishing store dbName (fun _ -> []) f
@@ -1721,11 +1719,7 @@ let private withReferentialCatalogPublishing
                             publishExistingCatalog store slots updatedCatalog
                             result, prepareResultEvents store eventsOf result))
 
-            match published with
-            | Error error -> Error error
-            | Ok(result, acknowledge) ->
-                acknowledge ()
-                Ok result
+            finishPublication published
 
     withReferentialSchemaLock access store publish
 
@@ -14798,9 +14792,9 @@ let private withPointUpdateDatabase
     (rowIds: RowId list)
     (eventsOf: 'a -> CommitEvent list)
     (refresh: unit -> bool)
-    (claimKeys: Database * 'a -> (Database * 'a -> Result<'a, StorageError>) -> Result<'a, StorageError>)
+    (claimKeys: Database * 'a -> (Database * 'a -> Publication<'a>) -> Publication<'a>)
     (operation: Database -> Result<Database * 'a, StorageError>)
-    : Result<'a, StorageError> =
+    : Publication<'a> =
     match store.Databases.TryGetValue dbName with
     | false, _ -> Error(NoSuchDatabase dbName)
     | true, slot ->
@@ -14850,10 +14844,7 @@ let private withPointUpdateDatabase
                     | false, _ -> Error(NoSuchDatabase dbName)
                 else publishInto slot
 
-            published
-            |> Result.map (fun acknowledge ->
-                acknowledge ()
-                result)))
+            published |> Result.map (fun acknowledge -> result, acknowledge)))
 
 type private UniqueKeyMove =
     { Change: RowUpdate
@@ -14981,15 +14972,17 @@ let private validateMovedUniqueKeys currentCatalog groups =
         | Some error -> Error error
         | None -> Ok()
 
-let private withWriteLockOwner (store: Store) body =
-    match store.TransactionLocks with
-    | Some owner -> body owner
-    | None ->
-        // An autocommit statement keeps one wait-graph identity across its
-        // row locks and destination keys.
-        let owner = createTransactionLockContext (store.NextLockOwnerId())
-        try body owner
-        finally releaseAllLockStripes owner
+let private publishWithWriteLocks (store: Store) publish =
+    // Enqueue in publication order. Once queued, a later writer can use the
+    // new row while the first flush runs. Transaction locks outlive the statement.
+    let published =
+        match store.TransactionLocks with
+        | Some owner -> publish owner
+        | None ->
+            let owner = createTransactionLockContext (store.NextLockOwnerId())
+            try publish owner
+            finally releaseAllLockStripes owner
+    finishPublication published
 
 let private withOwnedWriteLocks owner store database table rowIds keys body =
     withWriteLocksForContext (Some owner) (Fsdb.Limits.statementLockWaitTimeout ()) true
@@ -15172,8 +15165,7 @@ let private withStagedCatalogPublishing
 
                         publishExistingCatalog store slots merged
                         prepareResultEvents store eventsOf result))
-            acknowledge ()
-            Ok result)
+            Ok(result, acknowledge))
 
     let stage (slots: (string * Database ref) list) baseCatalog =
         match tryCatalogDatabase dbName baseCatalog with
@@ -15187,7 +15179,7 @@ let private withStagedCatalogPublishing
                         for name, slot in slots do
                             slot.Value <- overlayChangedTables baseCatalog.[name] batchCatalog.[name] slot.Value)
                     let acknowledge = prepareResultEvents store eventsOf result
-                    fun () -> acknowledge (); Ok result
+                    fun () -> Ok(result, acknowledge)
                 | keys -> publishAfterKeyWait baseCatalog batchCatalog result keys)
 
     let withSlots body =
@@ -15274,7 +15266,7 @@ let private deleteRowsCore
         |> List.ofSeq
 
     let result =
-        withWriteLockOwner store (fun owner ->
+        publishWithWriteLocks store (fun owner ->
             let rec claim keys prepared publish =
                 match keys with
                 | [] -> publish prepared
@@ -15420,7 +15412,7 @@ and internal upsertRowsWithOrdinalChecked
         let result =
             captureIndexExpressionError (fun () ->
                 withIndexExpressionDiagnostics store (fun () ->
-                    withWriteLockOwner store (fun owner ->
+                    publishWithWriteLocks store (fun owner ->
                         let claimKeys groups batch publish =
                             withUpdateKeyClaims owner store groups (fun () ->
                                 match validateMovedUniqueKeys (currentUpdateCatalog store) groups, rowsIn with
@@ -15700,7 +15692,7 @@ let private updateRowsCore
 
     let result =
         captureIndexExpressionError (fun () ->
-            withIndexExpressionDiagnostics store (fun () -> withWriteLockOwner store publish))
+            withIndexExpressionDiagnostics store (fun () -> publishWithWriteLocks store publish))
 
     match result with
     | Ok batch -> Ok batch.Changes.Length
