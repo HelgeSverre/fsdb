@@ -1,0 +1,13 @@
+engine,case,iterations,allocated_bytes,verified_total
+base,direct-1,2000,208387152,8000
+base,rebase-1,2000,248230944,16000
+base,sql-1,2000,430242440,20000
+base,direct-64,2000,263508664,28000
+base,rebase-64,2000,436615344,36000
+base,sql-64,2000,339907824,40000
+candidate,direct-1,2000,167691960,8000
+candidate,rebase-1,2000,208290256,16000
+candidate,sql-1,2000,402916368,20000
+candidate,direct-64,2000,204841600,28000
+candidate,rebase-64,2000,265545408,36000
+candidate,sql-64,2000,300697352,40000
