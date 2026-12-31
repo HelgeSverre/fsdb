@@ -11,9 +11,10 @@ dotnet add package Fsdb
 ```
 
 Add `--version` with a specific published version to pin a dependency.
-If your SDK reports `NU1605` for `FSharp.Core`, use an SDK that supplies the
-required version or update the implicit package reference in your F# project.
-Fsdb 0.1.9 requires `FSharp.Core` 10.1.404 or later.
+If your SDK reports `NU1605` for `FSharp.Core`, check **Dependencies** on
+the NuGet page for your Fsdb version. Use an SDK that supplies the required
+version or update the implicit reference in your F# project. For example,
+if the minimum version is 10.1.404, add the following to the project file.
 
 ```xml
 <ItemGroup>
