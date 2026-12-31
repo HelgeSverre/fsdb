@@ -704,10 +704,15 @@ path. Recovery applies every row change first and then builds each key index
 once.
 
 Concurrent commits use a bounded group-commit queue. Commits that arrive
-while a flush is in progress share the next append and `fsync`, while each
-client is acknowledged only after that batch is durable. An explicit
-checkpoint passes through the same queue as a barrier, so truncation cannot
-overtake a published WAL event.
+during a flush share the next append and `fsync`. Each client receives
+success only after its batch is durable. An explicit checkpoint passes
+through the same queue as a barrier, so truncation cannot overtake a
+published WAL event.
+
+An autocommit update can release its row and key locks once it has
+published the change and queued the WAL record. Another writer can then
+update the same row while the first flush is still running. Explicit
+transactions keep their locks across statements.
 
 The `wal_group_commit_queue_capacity` option controls producer backpressure.
 
