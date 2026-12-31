@@ -7,11 +7,14 @@ open System.Threading
 open System.Threading.Tasks
 open MySqlConnector
 
-let engine, port, pass, pointReads =
+type Mode = Updates | PointReads | Scheduling
+
+let engine, port, pass, mode =
     match fsi.CommandLineArgs |> Array.skip 1 with
-    | [| engine; port; pass |] -> engine, uint32 port, int pass, false
-    | [| engine; port; pass; "point-reads" |] -> engine, uint32 port, int pass, true
-    | _ -> failwith "Usage: dotnet fsi native-write-contention.fsx -- ENGINE PORT PASS [point-reads]"
+    | [| engine; port; pass |] -> engine, uint32 port, int pass, Updates
+    | [| engine; port; pass; "point-reads" |] -> engine, uint32 port, int pass, PointReads
+    | [| engine; port; pass; "scheduling" |] -> engine, uint32 port, int pass, Scheduling
+    | _ -> failwith "Usage: dotnet fsi native-write-contention.fsx -- ENGINE PORT PASS [point-reads|scheduling]"
 
 CultureInfo.CurrentCulture <- CultureInfo.InvariantCulture
 
@@ -36,6 +39,16 @@ let execute (connection: MySqlConnection) sql =
 let sum (connection: MySqlConnection) =
     use command = new MySqlCommand("SELECT SUM(age) FROM users", connection)
     Convert.ToInt64(command.ExecuteScalar())
+
+type Measurement =
+    { Latencies: float[]
+      Completions: int[]
+      Retries: int
+      Seconds: float }
+
+    member m.Count = m.Latencies.Length
+    member m.Throughput = float m.Count / m.Seconds
+    member m.Percentile fraction = m.Latencies[int (ceil (fraction * float m.Count)) - 1]
 
 let phase workers seconds operation =
     use ready = new CountdownEvent(workers)
@@ -78,9 +91,11 @@ let phase workers seconds operation =
         start.Set()
         Task.WaitAll(tasks |> Array.map (fun task -> task :> Task))
         timer.Stop()
-        let samples = tasks |> Array.collect (fun task -> fst task.Result |> Seq.toArray) |> Array.sort
-        let retries = tasks |> Array.sumBy (fun task -> snd task.Result)
-        samples, retries, timer.Elapsed.TotalSeconds
+        let samples, retries = tasks |> Array.map _.Result |> Array.unzip
+        { Latencies = samples |> Array.collect _.ToArray() |> Array.sort
+          Completions = samples |> Array.map _.Count
+          Retries = Array.sum retries
+          Seconds = timer.Elapsed.TotalSeconds }
     finally
         connections |> Array.iter _.Dispose()
 
@@ -101,13 +116,41 @@ let readPoint (connection: MySqlConnection) _ (rng: Random) =
 let measurePointReads () =
     let workers = if pass % 2 = 0 then [ 16; 1 ] else [ 1; 16 ]
     for count in workers do
-        let _, warmRetries, _ = phase count 1.5 readPoint
-        let samples, retries, elapsed = phase count 6.0 readPoint
-        if warmRetries <> 0 || retries <> 0 || samples.Length = 0 then
+        let warm = phase count 1.5 readPoint
+        let measured = phase count 6.0 readPoint
+        if warm.Retries <> 0 || measured.Retries <> 0 || measured.Count = 0 then
             failwithf "Invalid point-read sample with %d workers" count
 
-        let p99 = samples[int (ceil (0.99 * float samples.Length)) - 1]
-        printfn "%s,%d,%d,%.3f,%.6f,%d" engine pass count (float samples.Length / elapsed) p99 samples.Length
+        printfn "%s,%d,%d,%.3f,%.6f,%d" engine pass count measured.Throughput (measured.Percentile 0.99) measured.Count
+
+let measureUpdates observer =
+    let counts = if mode = Scheduling then [ 1; 8; 16 ] else [ 1; 16 ]
+    let lanes = List.allPairs counts [ false; true ]
+    for workers, hot in (if pass % 2 = 0 then List.rev lanes else lanes) do
+        let previous = sum observer
+        let warm = phase workers 1.5 (update hot)
+        let afterWarmup = sum observer
+        let measured = phase workers 6.0 (update hot)
+        let warmCommitted = afterWarmup - previous
+        let committed = sum observer - afterWarmup
+        let lane = if hot then "hot-row" else "disjoint"
+        let status =
+            if warmCommitted <> int64 warm.Count || committed <> int64 measured.Count then "mismatch"
+            elif measured.Count = 0 then "no-completions"
+            elif mode = Scheduling && Array.contains 0 measured.Completions then "starved"
+            else "ok"
+        let metric format value = if status = "ok" then sprintf format (value ()) else ""
+        let latency p = metric "%.6f" (fun () -> measured.Percentile p)
+        let throughput = metric "%.3f" (fun () -> measured.Throughput)
+        // Keep the peer comparison CSV unchanged outside scheduling runs.
+        let extra =
+            if mode = Scheduling then
+                let perWorker = measured.Completions |> Array.map string |> String.concat ";"
+                sprintf ",%s,%s,%d,%s" (latency 0.50) (latency 0.95) warm.Retries perWorker
+            else ""
+        printfn "%s,%d,%d,%s,%s,%s,%s,%d,%d,%d,%d,%d%s"
+            engine pass workers lane status throughput (latency 0.99) measured.Retries
+            warm.Count warmCommitted measured.Count committed extra
 
 let admin = connect ()
 let database = $"write_peers_{pass}"
@@ -116,38 +159,20 @@ execute admin $"CREATE DATABASE {database}" |> ignore
 try
     settings.Database <- database
     use observer = connect ()
-    let nameColumn = if pointReads then ", name VARCHAR(40) NOT NULL" else ""
+    let nameColumn = if mode = PointReads then ", name VARCHAR(40) NOT NULL" else ""
     execute observer $"CREATE TABLE users (id INT PRIMARY KEY, age INT NOT NULL{nameColumn}, KEY ix_age(age))" |> ignore
 
     for first in 1..250..10000 do
         let row id =
-            if pointReads then $"({id},0,'{pointName id}')"
+            if mode = PointReads then $"({id},0,'{pointName id}')"
             else $"({id},0)"
 
         let values = [ first .. first + 249 ] |> List.map row |> String.concat ","
         execute observer $"INSERT INTO users VALUES {values}" |> ignore
 
-    if pointReads then measurePointReads ()
-    else
-        let lanes = [ 1, false; 1, true; 16, false; 16, true ]
-        for workers, hot in (if pass % 2 = 0 then List.rev lanes else lanes) do
-            let previous = sum observer
-            let warm, _, _ = phase workers 1.5 (update hot)
-            let afterWarmup = sum observer
-            let samples, retries, elapsed = phase workers 6.0 (update hot)
-            let warmCommitted = afterWarmup - previous
-            let committed = sum observer - afterWarmup
-            let lane = if hot then "hot-row" else "disjoint"
-            let status, throughput, latency =
-                if warmCommitted <> int64 warm.Length || committed <> int64 samples.Length then
-                    "mismatch", "", ""
-                elif samples.Length = 0 then
-                    "no-completions", "", ""
-                else
-                    let p99 = samples[int (ceil (0.99 * float samples.Length)) - 1]
-                    "ok", sprintf "%.3f" (float samples.Length / elapsed), sprintf "%.6f" p99
-            printfn "%s,%d,%d,%s,%s,%s,%s,%d,%d,%d,%d,%d"
-                engine pass workers lane status throughput latency retries warm.Length warmCommitted samples.Length committed
+    match mode with
+    | PointReads -> measurePointReads ()
+    | Updates | Scheduling -> measureUpdates observer
 finally
     execute admin $"DROP DATABASE {database}" |> ignore
     admin.Dispose()
