@@ -151,20 +151,14 @@ module DurabilityRunner =
 
     let private startServer dataDirectory defaultsFile port =
         task {
-            let assemblyPath = typeof<Fsdb.Storage.Store>.Assembly.Location
-            let executableName = if OperatingSystem.IsWindows() then "Fsdb.exe" else "Fsdb"
-            let executable = Path.Combine(Path.GetDirectoryName assemblyPath, executableName)
-
-            if not (File.Exists executable) then
-                failwithf "fsdb executable was not copied beside %s" assemblyPath
-
-            let startInfo = ProcessStartInfo()
-            startInfo.FileName <- executable
-            startInfo.WorkingDirectory <- Path.GetDirectoryName executable
+            let cliAssembly = typeof<Fsdb.Program.Arguments>.Assembly.Location
+            let startInfo = ProcessStartInfo("dotnet")
+            startInfo.WorkingDirectory <- Path.GetDirectoryName cliAssembly
             startInfo.UseShellExecute <- false
             startInfo.RedirectStandardOutput <- true
             startInfo.RedirectStandardError <- true
-            [| "--listen"
+            [| cliAssembly
+               "--listen"
                "127.0.0.1"
                "--port"
                string port
