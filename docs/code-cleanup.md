@@ -548,3 +548,20 @@ at `d8282649`. Checks at `524fea48` prompted the sort-effect and operand
 shape comparisons. At `2ab01bf2`, `just test --filter-test-list 'correlated subqueries' --sequenced --no-spinner`
 passed all 127 cases in Debug on macOS arm64, SDK 10.0.401. The compiled
 `Fsdb.dll` had SHA-256 `80865ed98935cfe6c4e6fc6ef192080bcc6de981097521f63f1edf6692ddf99c`.
+
+### Ownership and review
+
+The final correctness review at `84f16427` covered predicate boundaries,
+grouped name binding, unevaluated operand shapes, cancellation and repeated
+probes against the same 127-test snapshot. It retained the 3,150 comparison
+matrix and the width and effects evidence above.
+
+| Private owner | Caller knowledge and decision |
+| --- | --- |
+| `resolveBoundOrderExpression` | `fd736d8e` shares ordinal and alias resolution between the new discarded sort and the existing timestamp join planner. Removing it would duplicate binding. Group direction selection already receives bound expressions and keeps its narrower resolver. |
+| `tryCompileCountCondition` | `fd736d8e` replaces the local COUNT recognition, argument checks and repeated expression matching in `tryCountedExists`. Each leaf chooses the matched or non-null input. The compiler owns the predicate and cutoff. The caller owns group existence and can defer the matched-row check to the nullable path. |
+| `tryCorrelatedIntegerRangeAccess` | Existing range coverage still distinguishes complete counts, filtered rows and candidates. The filtered iterator owns cancellation. Full scalar counts retain their own loop because they can also consume unfiltered index rows. |
+| `validateUnevaluatedOperand` | Nested shape matching is shared by the existing group-key and null-comparison validators and the new discarded sort. The shape check is independent of row values. The statement memo retains binding results only for the prepared scan. |
+
+All changes are private to the executor. No public symbol, stored format
+or configuration needs migration.
