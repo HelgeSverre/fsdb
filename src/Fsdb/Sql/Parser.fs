@@ -564,8 +564,12 @@ let private scanComments (rewrite: bool) (stripOrdinaryComments: bool) (sourcePo
 
     (if isNull output then None else Some(output.ToString())), List.ofSeq optimizerHints
 
-let private rewriteVersionComments stripOrdinaryComments options sql =
-    scanComments true stripOrdinaryComments None options sql |> fst |> Option.get
+let private rewriteVersionComments stripOrdinaryComments options (sql: string) =
+    if sql.Contains("/*", StringComparison.Ordinal)
+       || (stripOrdinaryComments && (sql.Contains '#' || sql.Contains("--", StringComparison.Ordinal))) then
+        scanComments true stripOrdinaryComments None options sql |> fst |> Option.get
+    else
+        sql
 
 let stripVersionCommentsWithOptions (options: ParserOptions) (sql: string) : string =
     rewriteVersionComments true options sql
@@ -593,13 +597,15 @@ let internal queryBlockSourceOffset options (sql: string) position =
         (expandVersionComments options (sql.Substring(0, position))).Length
     else position
 
+let private blankStatement = ws >>. (eof >>% true <|>% false)
+
 /// True when `sql` is nothing but whitespace/comments — real MySQL treats
 /// that as a harmless no-op (`Query OK, 0 rows affected`), not a syntax
 /// error, which matters once a version-gated comment above strips down to
 /// nothing on its own line (a routine shape in mysqldump preambles).
 let isBlank (sql: string) : bool =
-    match run (ws .>> eof) sql with
-    | Success _ -> true
+    match run blankStatement sql with
+    | Success(blank, _, _) -> blank
     | Failure _ -> false
 
 /// A punctuation token (`(`, `,`, `=`, ...) followed by whitespace.

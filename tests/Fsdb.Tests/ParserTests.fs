@@ -1115,6 +1115,10 @@ let tests =
                 <| fun _ ->
                     Expect.isTrue (isBlank "  /* trailing comment */ ") "comment-only"
                     Expect.isTrue (isBlank "-- just a line comment") "line-comment-only"
+                    Expect.isTrue (isBlank " # first\n/* second */ \r\n") "mixed comments"
+                    Expect.isFalse (isBlank "/* incomplete") "malformed block comment"
+                    Expect.isFalse (isBlank "  --1") "a minus sign can start an expression"
+                    Expect.isFalse (isBlank "# header\n UPDATE t SET n=n+1") "SQL after a comment"
                     Expect.isFalse (isBlank "SELECT 1") "real statement"
 
                 testCase "keywords are case-insensitive"
